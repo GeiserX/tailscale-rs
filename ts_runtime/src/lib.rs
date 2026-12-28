@@ -49,6 +49,7 @@ mod failure;
 /// Fallback TCP handler registry (`tsnet.Server.RegisterFallbackTCPHandler` parity).
 pub mod fallback_tcp;
 mod forwarder_actor;
+mod forwarder_limits;
 /// Client-side Funnel ingress termination (`tsnet`'s `ListenFunnel` data path).
 pub mod funnel;
 pub mod health;
@@ -56,6 +57,7 @@ pub mod health;
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
 mod key_handoff;
+mod latest;
 mod magic_dns;
 pub use magic_dns::DnsQueryResult;
 /// What the crate's benches reach inside it. Not API: see the module docs.
@@ -111,7 +113,7 @@ pub use health::{
 pub use ipn_bus::{
     IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
 };
-pub use peer_state::PeerState;
+pub use peer_state::{PeerState, SessionProtocol};
 pub use proxymap::WhoIsProto;
 pub use status::{
     BackendState, EngineStatus, FileTarget, Location, NetcheckReport, PeerTraffic, RegionLatency,
@@ -580,6 +582,8 @@ impl Runtime {
             config.tcp_receive_buffer_size,
             configured_mtu,
         );
+        // Go passes the MTU of its TUN device, real or not, to wireguard-go.
+        env.overlay_mtu = netstack_config.mtu;
 
         let dataplane = DataplaneActor::spawn(env.clone());
         security.watch(&dataplane);
@@ -623,6 +627,7 @@ impl Runtime {
         let forwarder = ForwarderActor::spawn((
             env.clone(),
             netstack_config.clone(),
+            config.forward_memory,
             forwarder_up,
             forwarder_down,
         ));
@@ -792,7 +797,7 @@ impl Runtime {
                         endpoints: endpoints.clone(),
                     })
                     .await?;
-                let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
+                let (queue, from_tun) = dataplane::overlay_queue();
                 let sockets = NetstackActor::spawn((
                     env.clone(),
                     netstack_config,
@@ -869,7 +874,11 @@ impl Runtime {
         // Starting it after control publishes could deadlock its second Register behind
         // delivery to its first subscription while on_start cannot drain its mailbox.
         let sock = direct.ask(direct::SockHandle).await?;
-        let latency = derp_latency::DerpLatencyMeasurer::spawn((env.clone(), sock));
+        let latency = derp_latency::DerpLatencyMeasurer::spawn((
+            env.clone(),
+            sock,
+            home_region_tx.subscribe(),
+        ));
         security.watch(&latency);
         security.ready(&latency).await?;
 
@@ -1435,6 +1444,8 @@ impl Runtime {
 
         let counted = self.dataplane.ask(dataplane::EnginePeers).await;
         status::join_traffic(&mut peers_with_ids, &counted.unwrap_or_default());
+        let protocols = self.env.peer_states.protocols().await;
+        status::join_protocols(&mut peers_with_ids, &protocols);
 
         let state = self.device_state();
         let backend_state = BackendState::new(&state, usable);
@@ -1800,8 +1811,10 @@ impl Runtime {
     /// client accepts the logout, the map poll stays stopped whether or not the expiry request
     /// succeeds. If the client's command queue is full, the runner returns
     /// [`ts_control::LogoutError::NetworkError`] at once: the logout was not submitted, the map
-    /// poll keeps running, and no expiry request was sent. So an error never confirms
-    /// deregistration. The caller shuts the runtime down after a logout either way (with
+    /// poll keeps running, and no expiry request was sent. So an error does not confirm
+    /// deregistration, except [`ts_control::LogoutError::CacheClearFailed`]: control expired the
+    /// key, but the saved network map is still on disk, and another logout before the shutdown
+    /// retries its removal. The caller shuts the runtime down after a logout either way (with
     /// [`graceful_shutdown`](Self::graceful_shutdown)); the logout does not do it, and does not
     /// touch the on-disk node key. The kameo delegated-reply send error is flattened the same way
     /// as `fetch_id_token`: a handler error carries the real [`ts_control::LogoutError`]; any other
@@ -4541,6 +4554,33 @@ mod tests {
             &ts_control::TransportMode::Netstack,
             false
         ));
+    }
+
+    /// The tunnel pads no packet past the MTU of the overlay interface: the configured one in TUN mode,
+    /// and else the default, as the netstack uses.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn the_tunnel_gets_the_mtu_of_the_overlay_interface() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: Some(1420),
+        });
+        for (transport_mode, want) in [(tun, 1420), (ts_control::TransportMode::Netstack, 1280)] {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                transport_mode,
+                ..Default::default()
+            };
+            let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            let mtu = runtime.dataplane.ask(dataplane::test_support::TunnelMtu);
+            assert_eq!(mtu.await.unwrap(), want);
+            runtime
+                .graceful_shutdown(Some(Duration::from_secs(5)))
+                .await;
+        }
     }
 
     /// Without that the kernel would get what a peer outside tailnet lock sends to the peerAPI.

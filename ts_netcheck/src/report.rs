@@ -347,6 +347,7 @@ pub struct NetcheckClient {
     last: Option<Report>,
     last_full: Option<Instant>,
     last_derp_activity: LastDerpActivity,
+    home_derp: HomeDerp,
     socket: Option<Arc<dyn ProbeSocket>>,
 }
 
@@ -359,6 +360,16 @@ impl core::fmt::Debug for LastDerpActivity {
         f.debug_tuple("LastDerpActivity")
             .field(&self.0.is_some())
             .finish()
+    }
+}
+
+/// The caller's actual current home DERP region (Go `makeProbePlan`, `#13969`).
+#[derive(Default)]
+struct HomeDerp(Option<Box<dyn Fn() -> Option<RegionId> + Send + Sync>>);
+
+impl core::fmt::Debug for HomeDerp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("HomeDerp").field(&self.0.is_some()).finish()
     }
 }
 
@@ -389,6 +400,12 @@ impl NetcheckClient {
         last_heard: impl Fn(RegionId) -> Option<Instant> + Send + Sync + 'static,
     ) {
         self.last_derp_activity = LastDerpActivity(Some(Box::new(last_heard)));
+    }
+
+    /// Give the client the node's actual current home DERP region so STUN probing always probes
+    /// it (with 4 tries) and does not stop early before it answers (`netcheck.go` `makeProbePlan`).
+    pub fn set_home_derp(&mut self, home: impl Fn() -> Option<RegionId> + Send + Sync + 'static) {
+        self.home_derp = HomeDerp(Some(Box::new(home)));
     }
 
     /// Return the most recently produced [`Report`], if any.
@@ -450,12 +467,13 @@ impl NetcheckClient {
             self.last_full = Some(now_mono);
         }
 
-        let prev_preferred = self
-            .last
-            .as_ref()
-            .and_then(|r| r.preferred_derp)
-            .and_then(core::num::NonZeroU32::new)
-            .map(RegionId);
+        let prev_preferred = self.home_derp.0.as_ref().and_then(|f| f()).or_else(|| {
+            self.last
+                .as_ref()
+                .and_then(|r| r.preferred_derp)
+                .and_then(core::num::NonZeroU32::new)
+                .map(RegionId)
+        });
 
         let mut report =
             probe_once(map, config, do_full, prev_preferred, self.socket.as_ref()).await?;
@@ -514,9 +532,12 @@ impl NetcheckClient {
         now_utc: DateTime<Utc>,
     ) {
         let prev_derp = self
-            .last
+            .home_derp
+            .0
             .as_ref()
-            .and_then(|r| r.preferred_derp)
+            .and_then(|f| f())
+            .map(|id| id.0.get())
+            .or_else(|| self.last.as_ref().and_then(|r| r.preferred_derp))
             .filter(|&rid| {
                 core::num::NonZeroU32::new(rid)
                     .map(RegionId)
@@ -651,6 +672,10 @@ struct StunState {
     /// The generation of the socket that the mapping fields of `report` describe.
     mapped_socket: Option<u64>,
     enough_regions: usize,
+    /// The current home region when it has at least one STUN target in this probe plan.
+    /// Early-stop waits until this region has answered (or the normal STUN limit expires) so a
+    /// single lost packet to the home cannot cut off its retransmit.
+    home_region: Option<u32>,
     stop_tx: Option<tokio::sync::oneshot::Sender<Duration>>,
 }
 
@@ -723,7 +748,11 @@ impl StunState {
             }
         }
 
-        if self.report.region_latency.len() >= self.enough_regions
+        let home_answered = self
+            .home_region
+            .is_none_or(|rid| self.report.region_latency.contains_key(&rid));
+        if home_answered
+            && self.report.region_latency.len() >= self.enough_regions
             && let Some(tx) = self.stop_tx.take()
         {
             let max_lat = self
@@ -773,7 +802,7 @@ async fn probe_once(
 
     // Phase 1: UDP STUN probing (unless only_tcp_443).
     if !config.only_tcp_443 {
-        let targets = collect_stun_targets(map, config.enable_ipv6);
+        let targets = collect_stun_targets(map, config.enable_ipv6, prev_preferred);
         let has_explicit_bind = config.bind.is_explicit();
         let shared = shared.filter(|_| !has_explicit_bind);
 
@@ -787,6 +816,9 @@ async fn probe_once(
             };
 
             if !targets.is_empty() {
+                let home_region = prev_preferred
+                    .map(|id| id.0.get())
+                    .filter(|&rid| targets.iter().any(|t| t.region_id == rid));
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                 let state = Arc::new(Mutex::new(StunState {
                     report: base_report,
@@ -794,6 +826,7 @@ async fn probe_once(
                     got_ep4: None,
                     mapped_socket: None,
                     enough_regions: config.complete_threshold.max(1),
+                    home_region,
                     stop_tx: Some(stop_tx),
                 }));
 
@@ -911,14 +944,21 @@ struct StunTarget {
     delay: Duration,
 }
 
-fn collect_stun_targets(map: &DerpMap, enable_ipv6: bool) -> Vec<StunTarget> {
+fn collect_stun_targets(
+    map: &DerpMap,
+    enable_ipv6: bool,
+    home: Option<RegionId>,
+) -> Vec<StunTarget> {
     let mut targets = Vec::new();
     for (&id, region) in map {
         if region.info.no_measure_no_home || region.servers.is_empty() {
             continue;
         }
         let rid = id.0.get();
-        for attempt in 0..3usize {
+        // Go `makeProbePlan` (`netcheck.go:514-518`, `#13969`): always probe the home region with
+        // 4 tries so a single lost packet does not flip-flop the home region.
+        let tries = if home == Some(id) { 4usize } else { 3usize };
+        for attempt in 0..tries {
             let server = &region.servers[attempt % region.servers.len()];
             let Some(stun_port) = server.stun_port else {
                 continue;
@@ -1032,6 +1072,10 @@ async fn shared_recv_loop(
     while let Some(reply) = replies.recv().await {
         if let Some((tx_id, mapped)) = stun::parse_binding_response(&reply.packet) {
             let mut guard = state.lock().await;
+            // The send may have waited for the socket. That is no latency of the region.
+            if let Some((_, sent_at)) = guard.in_flight.get_mut(&tx_id) {
+                *sent_at = reply.sent;
+            }
             guard.record_stun_reply(tx_id, mapped, reply.generation, reply.received);
         }
     }
@@ -1118,6 +1162,7 @@ mod tests {
                     name: format!("Region {id}"),
                     code: format!("r{id}"),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers,
             },
@@ -1336,6 +1381,8 @@ mod tests {
         sent: std::sync::atomic::AtomicUsize,
         /// A socket that is closed, so that a send never ends.
         closed: bool,
+        /// How long a send waits for the socket.
+        wait: Duration,
     }
 
     impl ProbeSocket for ScriptedSocket {
@@ -1352,12 +1399,15 @@ mod tests {
                 if self.closed {
                     return core::future::pending().await;
                 }
+                tokio::time::sleep(self.wait).await;
+                let sent = Instant::now();
                 let mut script = self.script.lock().unwrap();
                 if let Some((generation, mapped)) = script.pop_front() {
                     self.generation.store(generation, SeqCst);
                     let reply = ProbeReply {
                         packet: stun::encode_binding_response(tx_id, mapped.parse().unwrap()),
                         generation,
+                        sent,
                         received: Instant::now(),
                     };
                     replies.send(reply).unwrap();
@@ -1429,6 +1479,19 @@ mod tests {
 
         let (report, _) = report_from(scripted(&[(1, A), (1, B)]), 2).await;
         assert_eq!(report.mapping_varies_by_dest_ip, Some(true), "a hard NAT");
+    }
+
+    /// The time that a probe waits for the socket, as during a rebind, is no latency.
+    #[tokio::test]
+    async fn a_wait_for_the_shared_socket_is_no_latency() {
+        let wait = Duration::from_millis(200);
+        let waiting = ScriptedSocket {
+            wait,
+            ..scripted(&[(1, A)])
+        };
+        let (report, _) = report_from(waiting, 1).await;
+        let latency = report.region_latency[&1];
+        assert!(latency < wait / 4, "{latency:?}");
     }
 
     /// Two mappings of two sockets say nothing about the NAT.
@@ -1680,6 +1743,51 @@ mod tests {
         );
     }
 
+    /// Without UDP, regions are measured over HTTPS. One that control marks with the old `Avoid` flag
+    /// is not (Go `net/netcheck/netcheck.go:1007`).
+    #[tokio::test]
+    async fn https_fallback_leaves_out_a_region_to_avoid() {
+        let mut ports = Vec::new();
+        let mut hits = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            ports.push(listener.local_addr().unwrap().port());
+            let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            hits.push(hit.clone());
+            tokio::spawn(async move {
+                // Each connection closes at once, so the probe fails without a wait.
+                while listener.accept().await.is_ok() {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        let region = |id: usize| {
+            serde_json::json!({
+                "RegionID": id, "RegionCode": "r", "RegionName": "R", "Avoid": id == 1,
+                "Nodes": [{
+                    "Name": "n", "RegionID": id, "HostName": "derp.test", "IPv4": "127.0.0.1",
+                    "IPv6": "none", "STUNPort": -1, "DERPPort": ports[id - 1],
+                }],
+            })
+        };
+        let json = serde_json::json!({ "Regions": { "1": region(1), "2": region(2) } }).to_string();
+        let map: ts_control_serde::DerpMap<'_> = serde_json::from_str(&json).unwrap();
+        let map: DerpMap = ts_control::convert_derp_map(&map).collect();
+
+        let config = ReportConfig {
+            captive_portal_check: false,
+            ..Default::default()
+        };
+        run_report(&map, &config).await.unwrap();
+        let hits: Vec<bool> = hits
+            .iter()
+            .map(|hit| hit.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        assert_eq!(hits, [false, true], "only region 2 is measured");
+    }
+
     /// The start of an earlier report does not count for measurements the caller folds in itself.
     #[tokio::test]
     async fn an_earlier_report_start_does_not_keep_a_silent_region() {
@@ -1737,5 +1845,211 @@ mod tests {
         let (v4, v6) = r.get_global_addrs();
         assert_eq!(v4, vec![a, c]);
         assert!(v6.is_empty());
+    }
+
+    /// One lost STUN packet to the current home region must not let the early-stop after 3 other
+    /// answers cut off the home's retransmit and move the home region.
+    #[tokio::test(start_paused = true)]
+    async fn lost_first_stun_to_home_waits_for_retransmit_and_keeps_home() {
+        #[derive(Debug)]
+        struct LossyHomeSocket {
+            home_port: u16,
+            home_probes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl ProbeSocket for LossyHomeSocket {
+            fn send_probe(
+                &self,
+                tx_id: stun::TxId,
+                _request: &[u8],
+                server: SocketAddr,
+                replies: &tokio::sync::mpsc::UnboundedSender<ProbeReply>,
+            ) -> core::pin::Pin<
+                Box<dyn core::future::Future<Output = std::io::Result<()>> + Send + '_>,
+            > {
+                let replies = replies.clone();
+                let is_home = server.port() == self.home_port;
+                let home_probes = self.home_probes.clone();
+                Box::pin(async move {
+                    if is_home {
+                        let attempt = home_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempt == 0 {
+                            // Drop the first packet to the home region.
+                            return Ok(());
+                        }
+                    }
+                    let sent = Instant::now();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let packet = stun::encode_binding_response(
+                            tx_id,
+                            "198.51.100.1:41641".parse().unwrap(),
+                        );
+                        drop(replies.send(ProbeReply {
+                            packet,
+                            generation: 1,
+                            sent,
+                            received: Instant::now(),
+                        }));
+                    });
+                    Ok(())
+                })
+            }
+
+            fn generation(&self) -> u64 {
+                1
+            }
+        }
+
+        let map: DerpMap = [1u32, 2, 3, 4]
+            .map(|rid| {
+                let server = make_server(
+                    IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                    IpUsage::Disable,
+                    Some(3470 + rid as u16),
+                    false,
+                );
+                make_region(rid, vec![server])
+            })
+            .into_iter()
+            .collect();
+
+        let home_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sock = Arc::new(LossyHomeSocket {
+            home_port: 3471,
+            home_probes: home_probes.clone(),
+        });
+        let mut client = NetcheckClient::new().with_probe_socket(sock);
+        client.set_home_derp(|| Some(RegionId(core::num::NonZeroU32::new(1).unwrap())));
+
+        let config = ReportConfig {
+            only_stun: true,
+            enable_ipv6: false,
+            captive_portal_check: false,
+            skip_external_network: true,
+            complete_threshold: 3,
+            stun_probe_timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+
+        let report = client.get_report(&map, &config).await.unwrap();
+        assert!(
+            report.region_latency.contains_key(&1),
+            "home region 1 must be probed until its retransmit answers: {:?}",
+            report.region_latency
+        );
+        assert_eq!(
+            report.preferred_derp,
+            Some(1),
+            "one lost packet to home must not move the home region"
+        );
+        assert!(
+            home_probes.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "home must have been retransmitted"
+        );
+    }
+
+    /// A home region that stays completely dead must still receive 4 tries, end at the normal
+    /// STUN limit, and be replaced by a reachable region.
+    #[tokio::test(start_paused = true)]
+    async fn dead_home_ends_at_stun_limit_and_moves_home() {
+        #[derive(Debug)]
+        struct DeadHomeSocket {
+            home_port: u16,
+            home_probes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl ProbeSocket for DeadHomeSocket {
+            fn send_probe(
+                &self,
+                tx_id: stun::TxId,
+                _request: &[u8],
+                server: SocketAddr,
+                replies: &tokio::sync::mpsc::UnboundedSender<ProbeReply>,
+            ) -> core::pin::Pin<
+                Box<dyn core::future::Future<Output = std::io::Result<()>> + Send + '_>,
+            > {
+                let replies = replies.clone();
+                let is_home = server.port() == self.home_port;
+                let home_probes = self.home_probes.clone();
+                Box::pin(async move {
+                    if is_home {
+                        home_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    let sent = Instant::now();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let packet = stun::encode_binding_response(
+                            tx_id,
+                            "198.51.100.1:41641".parse().unwrap(),
+                        );
+                        drop(replies.send(ProbeReply {
+                            packet,
+                            generation: 1,
+                            sent,
+                            received: Instant::now(),
+                        }));
+                    });
+                    Ok(())
+                })
+            }
+
+            fn generation(&self) -> u64 {
+                1
+            }
+        }
+
+        let map: DerpMap = [1u32, 2, 3, 4]
+            .map(|rid| {
+                let server = make_server(
+                    IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                    IpUsage::Disable,
+                    Some(3470 + rid as u16),
+                    false,
+                );
+                make_region(rid, vec![server])
+            })
+            .into_iter()
+            .collect();
+
+        let home_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sock = Arc::new(DeadHomeSocket {
+            home_port: 3471,
+            home_probes: home_probes.clone(),
+        });
+        let mut client = NetcheckClient::new().with_probe_socket(sock);
+        client.set_home_derp(|| Some(RegionId(core::num::NonZeroU32::new(1).unwrap())));
+
+        let stun_limit = Duration::from_secs(1);
+        let config = ReportConfig {
+            only_stun: true,
+            enable_ipv6: false,
+            captive_portal_check: false,
+            skip_external_network: true,
+            complete_threshold: 3,
+            stun_probe_timeout: stun_limit,
+            ..Default::default()
+        };
+
+        let start = tokio::time::Instant::now();
+        let report = client.get_report(&map, &config).await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            home_probes.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "home region must be probed 4 times before giving up"
+        );
+        assert!(
+            elapsed >= stun_limit,
+            "dead home must wait until the normal STUN limit ({stun_limit:?}), finished in {elapsed:?}"
+        );
+        assert!(!report.region_latency.contains_key(&1));
+        assert!(
+            matches!(report.preferred_derp, Some(2..=4)),
+            "dead home must be replaced by a reachable region, got {:?}",
+            report.preferred_derp
+        );
     }
 }

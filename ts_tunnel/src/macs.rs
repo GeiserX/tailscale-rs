@@ -147,8 +147,8 @@ struct CookieSecret {
 ///
 /// `binding` is the return-routability material — whatever identifies where the initiation came
 /// from, so that a cookie issued for one origin is worthless to another. wireguard-go binds to the
-/// datagram's source address; this engine binds to the underlay peer the datagram was attributed
-/// to (see [`crate::Endpoint::recv_from`]).
+/// datagram's source address; this engine binds to the way the datagram came
+/// ([`crate::Path`], see [`crate::Endpoint::recv_from`]).
 ///
 /// The secret rotates every [`COOKIE_ROTATION_TIME`] (Go `CookieRefreshTime`), which bounds how
 /// long an issued cookie stays usable — the same two minutes the initiator side keeps a received

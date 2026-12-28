@@ -1,3 +1,8 @@
+---
+title: "Tailscale in Rust: security caveats, MSRV and platforms"
+description: "The cryptography is unaudited and the API can change. Minimum Rust version, supported Linux, macOS and Windows targets, and the limits of TUN mode."
+---
+
 # Caveats, versioning and platform support
 
 ## Caveats
@@ -144,7 +149,16 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 - **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
   tailnet sets the `magicdns-aaaa` attribute. DNS servers with an IPv6 address in the tailnet
   or behind a subnet router are used without `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
-  IPv6 DNS server needs it, except public ones that are asked over HTTPS.
+  IPv6 DNS server needs it, except public ones that are asked over HTTPS. In TUN mode an IPv6 DNS
+  server on the local network is asked directly while an exit node is in use and LAN access is on. In
+  netstack mode that is so only if the exit node does not carry IPv6.
+- **DNS servers on the local network.** With an exit node in use and LAN access on, the host asks a DNS
+  server outside the tunnel only while the address is in a subnet of one of its interfaces. The node
+  checks that before it connects, and again before it sends the question over TCP. The check looks only
+  at the addresses. It does not identify the network. If the host changes to another network that has
+  the same subnet, questions go to that address on the new network, and so can a question that still
+  waits for its TCP retry. A moment also remains between the check and the sending, and a question can
+  go out on another network in that moment. This is so for IPv4 too.
 
 ### Carrying IPv6 for other nodes
 
@@ -207,6 +221,28 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   the tailnet's records, routes and DNS servers. They never ask the resolver of the host. With
   `accept_dns` off, `dial` finds only the names of nodes.
 - **Not available:** `listen_service` and `register_fallback_tcp_handler`.
+
+### Packets that wait in the node
+
+The node limits the memory for received packets that it has not handled yet. The numbers are our own. Go
+counts batches of packets instead of bytes.
+
+| Where packets wait | Limit | At the limit | Counter |
+| --- | --- | --- | --- |
+| Read from a UDP socket | 1024 datagrams | The node stops reading. The kernel holds what comes, and drops what does not fit | None in the node |
+| Before decryption, all peers and relays together | 4 MiB | The node stops reading from the sockets and the relays. It drops nothing for lack of room | None needed |
+| For the TUN device | 8 MiB | The newest packets for the device are dropped | `tun_device_queue_full_dropped_packets` |
+| For the sockets of the program, beside a TUN device | 8 MiB | The newest packets for these sockets are dropped | `tun_netstack_queue_full_dropped_packets` |
+| After decryption, for each network stack and for the TUN mode | 8 MiB each | The newest packets for that one are dropped | `dataplane_overlay_queue_full_dropped_packets` |
+
+A packet counts as at least 512 bytes. A single packet over the limit still passes if the queue is empty.
+
+- **A slow TUN device loses packets.** Go does not drop a packet for the device. When the queue of one
+  peer is full, the routine that reads that receive path waits, and every other peer whose packets
+  arrive on the same path waits with it. Here the other packets go on.
+- **A relay connection can close after a network change.** If the data plane takes nothing for 3 s after
+  the change, the connection closes, as in Go. Packets that were not read yet are lost. The home
+  connection is opened again at once, the others when they are needed.
 
 ### macOS: one node in TUN mode
 

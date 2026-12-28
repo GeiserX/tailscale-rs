@@ -1,3 +1,8 @@
+---
+title: "Tailscale features supported in Rust, and what is missing"
+description: "What tailscale-rs implements today, such as MagicDNS, subnet routers, exit nodes and Serve, and which features of the Go client it does not support."
+---
+
 # Status
 
 `tailscale-rs` is a work-in-progress. This page was last corrected against the code on 2026-12-22.

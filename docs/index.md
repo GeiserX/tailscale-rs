@@ -1,4 +1,6 @@
 ---
+title: "Unofficial Tailscale library for Rust, like Go's tsnet"
+description: "Join a tailnet from inside your Rust program and open TCP and UDP sockets to its nodes. An unstable, unaudited fork, not associated with Tailscale Inc."
 hide:
   - navigation
 ---

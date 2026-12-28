@@ -79,6 +79,28 @@ pub struct Config {
     pub raw_message_count: usize,
 }
 
+impl Config {
+    /// The receive and the send buffer of a TCP socket, in bytes.
+    pub(crate) fn tcp_rings(&self) -> (usize, usize) {
+        // Go v1.106.0 wgengine/netstack/netstack.go:319-328 and
+        // netstack_tcpbuf_default.go:13-16 cap receive growth at 8 MiB. smoltcp 0.14
+        // has no post-read resize API. Only an explicit override reserves a larger ring.
+        const MAX_RX: usize = 8 << 20;
+        let tx = self.tcp_buffer_size;
+        let rx = self
+            .tcp_receive_buffer_size
+            .filter(|&size| size != 0)
+            .map_or(tx, |size| size.min(MAX_RX));
+        (rx, tx)
+    }
+
+    /// The bytes that the buffers of one TCP socket take together.
+    pub fn tcp_socket_memory(&self) -> usize {
+        let (rx, tx) = self.tcp_rings();
+        rx.saturating_add(tx)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {

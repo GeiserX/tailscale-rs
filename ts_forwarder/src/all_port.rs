@@ -29,6 +29,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -36,7 +37,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::Semaphore;
 use ts_netstack_smoltcp::{
     CreateSocket,
     netcore::{
@@ -48,19 +48,12 @@ use ts_netstack_smoltcp::{
 use crate::{
     class::RouteTable,
     dialer::RealDialer,
+    flows::Flows,
     port_gate::{OpenRequests, PortGate, PortRef, Proto},
     syn_gate::Reply,
     tcp::{SpliceSpawner, run_tcp_port},
     udp::run_udp_port,
 };
-
-/// Maximum number of distinct ports that may have a live on-demand listener at once.
-///
-/// Without a cap a remote could scan all 65,535 ports and permanently materialize that many
-/// tasks + netstack sockets (remote FD/memory-exhaustion DoS). Once this many ports are active,
-/// SYNs/datagrams to *new* ports are dropped (no listener spawned) until a port is evicted.
-/// Dropping an over-cap port is fail-closed: nothing is dialed.
-pub(crate) const MAX_PORTS: usize = 1024;
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it
 /// is reaped (its task aborted and the port freed so a later packet can re-trigger it). Bounds
@@ -70,27 +63,6 @@ const PORT_IDLE: Duration = Duration::from_secs(120);
 /// How often the idle-port reaper runs (half [`PORT_IDLE`] to keep worst-case dormant lifetime
 /// near `PORT_IDLE` rather than double it).
 const PORT_REAP_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Process-wide cap on concurrent in-flight TCP splices summed across *all* on-demand ports.
-///
-/// The per-port [`MAX_INFLIGHT_SPLICES`](crate::tcp) (512) bounds one listener, but all-port mode
-/// can spawn up to [`MAX_PORTS`] (1024) listeners, so the per-port caps multiply: 1024 × 512 ≈
-/// 524,288 concurrent splices. At ~512 KiB of netstack buffers per flow (≈256 KiB per direction,
-/// see AGENTS.md) that is a ≈256 GiB ceiling — a port-sweeping peer in all-port mode could OOM the
-/// node. This shared cap bounds the *aggregate* instead. It is acquired in addition to (underneath)
-/// the per-port cap, so a single port still cannot exceed its own 512 even when the global budget
-/// is free. Sized to the AGENTS.md envelope — ~1000 concurrent TCP flows ≈ ~512 MB — rounded up to
-/// 2048 (a ≈1 GiB ceiling: generous but bounded, and 256× below the old ≈524K/≈256 GiB ceiling).
-const MAX_GLOBAL_TCP_SPLICES: usize = 2048;
-
-/// Process-wide cap on concurrent UDP flows summed across *all* on-demand ports.
-///
-/// The UDP analogue of [`MAX_GLOBAL_TCP_SPLICES`]: the per-port [`MAX_UDP_FLOWS`](crate::udp) (512)
-/// bounds one relay, but up to [`MAX_PORTS`] relays multiply it, so without a global cap a UDP
-/// port-sweep could materialize ≈524,288 real OS sockets (process-wide fd exhaustion). Set to 2048
-/// to match the TCP ceiling; the per-port 512 still applies underneath so a single port cannot hog
-/// the whole global budget.
-const MAX_GLOBAL_UDP_FLOWS: usize = 2048;
 
 /// Bookkeeping for one on-demand per-port listener owned by an all-port manager.
 struct PortEntry {
@@ -115,16 +87,11 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     splices: SpliceSpawner,
+    flows: Flows,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     // The raw observer both suppresses the unmatched-SYN RST and reveals each SYN's dst port.
     let raw = channel.raw_open(true, IpProtocol::Tcp).await?;
     tracing::debug!("tcp all-port manager listening (raw SYN observer)");
-
-    // One global flow semaphore shared across every on-demand port listener of this manager, so
-    // the aggregate in-flight splice count is capped regardless of how many ports go active. Each
-    // `run_tcp_port` gets a clone; a flow holds a global permit for its lifetime (in addition to
-    // the per-port cap). Bounds the per-port × MAX_PORTS multiplier (see [`MAX_GLOBAL_TCP_SPLICES`]).
-    let global_inflight = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
 
     // (port, exited) channel: a per-port listener task sends its port back when it exits so the
     // manager removes it from the active set (so a retransmit re-triggers it). See [`#2`].
@@ -143,31 +110,31 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
             packet = &mut recv => {
                 recv.set(raw.recv_bytes());
                 let packet = packet?;
-                let Some(port) = syn_dst_port(&packet) else {
+                let Some((peer, port)) = syn_dst_port(&packet) else {
                     continue;
                 };
                 if let Some(entry) = ports.get_mut(&port) {
                     entry.last = Instant::now();
                     continue;
                 }
-                if ports.len() >= MAX_PORTS {
-                    tracing::warn!(%port, "all-port: at max active tcp ports ({MAX_PORTS}); dropping new port");
+                let Some(permit) = flows.tcp_port(peer) else {
                     continue;
-                }
+                };
                 tracing::debug!(%port, "all-port: starting tcp listener on demand");
                 let channel = channel.clone();
                 let routes = routes.clone();
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
-                let global_inflight = global_inflight.clone();
+                let flows = flows.clone();
                 let splices = splices.clone();
+                // The task keeps the permit: the port counts until its listener is really gone.
                 let handle = tokio::spawn(async move {
                     if let Err(e) = run_tcp_port(
                         channel,
                         port,
                         routes,
                         dialer,
-                        Some(global_inflight),
+                        flows,
                         None,
                         splices,
                     )
@@ -176,6 +143,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
                     }
+                    drop(permit);
                     let _ = exit_tx.send(port);
                 })
                 .abort_handle();
@@ -207,14 +175,10 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     reject: Option<Reply>,
+    flows: Flows,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     let raw = channel.raw_open(true, IpProtocol::Udp).await?;
     tracing::debug!("udp all-port manager listening (raw datagram observer)");
-
-    // One global flow semaphore shared across every on-demand UDP relay of this manager (the UDP
-    // analogue of the TCP manager's `global_inflight`); caps aggregate concurrent UDP flows across
-    // all ports. See [`MAX_GLOBAL_UDP_FLOWS`].
-    let global_flows = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
@@ -231,31 +195,32 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
             packet = &mut recv => {
                 recv.set(raw.recv_bytes());
                 let packet = packet?;
-                let Some(port) = udp_dst_port(&packet) else {
+                let Some((peer, port)) = udp_dst_port(&packet) else {
                     continue;
                 };
                 if let Some(entry) = ports.get_mut(&port) {
                     entry.last = Instant::now();
                     continue;
                 }
-                if ports.len() >= MAX_PORTS {
-                    tracing::warn!(%port, "all-port: at max active udp ports ({MAX_PORTS}); dropping new port");
+                let Some(permit) = flows.udp_port(peer) else {
                     continue;
-                }
+                };
                 tracing::debug!(%port, "all-port: binding udp relay on demand");
                 let channel = channel.clone();
                 let routes = routes.clone();
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
-                let global_flows = global_flows.clone();
+                let flows = flows.clone();
                 let reject = reject.clone();
+                // The task keeps the permit: the port counts until its listener is really gone.
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_udp_port(channel, port, routes, dialer, Some(global_flows), reject, None, None).await
+                        run_udp_port(channel, port, routes, dialer, flows, reject, None, None).await
                     {
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
                     }
+                    drop(permit);
                     let _ = exit_tx.send(port);
                 })
                 .abort_handle();
@@ -284,8 +249,7 @@ const PORT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// for, tell the gate once it is registered (releasing the held packets), and tear down idle
 /// ports.
 ///
-/// Serves TCP and UDP together. The active-port cap ([`MAX_PORTS`]) and the global flow caps are
-/// the same as in raw-observer mode; the gate enforces the port cap before asking.
+/// Serves TCP and UDP together. The gate takes the room for a port from [`Flows`] before asking.
 ///
 /// Every listener is identified by a generation ([`PortRef`]) and owned by this function's
 /// `JoinSet`: dropping or cancelling the manager aborts all of them, and every way a listener can
@@ -300,11 +264,10 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
     mut requests: OpenRequests,
     splices: SpliceSpawner,
     reject: Option<Reply>,
+    flows: Flows,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     use ts_netstack_smoltcp::netcore::{Error, InternalErrorKind};
 
-    let global_tcp = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
-    let global_udp = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<PortRef>();
 
     // The current listener per port: its generation, abort handle and (UDP) live-flow count. A UDP
@@ -327,7 +290,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
         tracing::debug!(?proto, %port, generation, "all-port: opening listener for gated port");
         let live_flows = (proto == Proto::Udp).then(|| Arc::new(AtomicUsize::new(0)));
         let (channel, routes, dialer) = (channel.clone(), routes.clone(), dialer.clone());
-        let (global_tcp, global_udp) = (global_tcp.clone(), global_udp.clone());
+        let flows = flows.clone();
         let (port_live, ready_tx) = (live_flows.clone(), ready_tx.clone());
         let (splices, reject) = (splices.clone(), reject.clone());
         let abort = tasks.spawn(async move {
@@ -340,7 +303,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             port,
                             routes,
                             dialer,
-                            Some(global_tcp),
+                            flows,
                             Some(registered_tx),
                             splices,
                         )
@@ -352,7 +315,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             port,
                             routes,
                             dialer,
-                            Some(global_udp),
+                            flows,
                             reject,
                             Some(registered_tx),
                             port_live,
@@ -446,9 +409,9 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
     }
 }
 
-/// Parse a raw IPv4 packet and return its TCP destination port iff it is a connection-initiating
-/// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
-fn syn_dst_port(packet: &[u8]) -> Option<u16> {
+/// Parse a raw IPv4 packet and return its source and its TCP destination port iff it is a
+/// connection-initiating SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
+fn syn_dst_port(packet: &[u8]) -> Option<(IpAddr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Tcp {
         return None;
@@ -456,21 +419,21 @@ fn syn_dst_port(packet: &[u8]) -> Option<u16> {
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
     // A connection-initiating SYN has SYN set and ACK clear; only those need a fresh listener.
     if tcp.syn() && !tcp.ack() {
-        Some(tcp.dst_port())
+        Some((ip.src_addr().into(), tcp.dst_port()))
     } else {
         None
     }
 }
 
-/// Parse a raw IPv4 packet and return its UDP destination port. Non-UDP or malformed packets
-/// yield `None`.
-fn udp_dst_port(packet: &[u8]) -> Option<u16> {
+/// Parse a raw IPv4 packet and return its source and its UDP destination port. Non-UDP or malformed
+/// packets yield `None`.
+fn udp_dst_port(packet: &[u8]) -> Option<(IpAddr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Udp {
         return None;
     }
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;
-    Some(udp.dst_port())
+    Some((ip.src_addr().into(), udp.dst_port()))
 }
 
 #[cfg(test)]
@@ -520,7 +483,7 @@ mod tests {
     #[test]
     fn syn_dst_port_reads_connection_initiating_syn() {
         let pkt = ipv4(IpProtocol::Tcp, &tcp_segment(443, true, false));
-        assert_eq!(syn_dst_port(&pkt), Some(443));
+        assert_eq!(syn_dst_port(&pkt), Some(([10, 0, 0, 1].into(), 443)));
     }
 
     #[test]
@@ -543,7 +506,7 @@ mod tests {
     #[test]
     fn udp_dst_port_reads_dst_and_rejects_non_udp() {
         let pkt = ipv4(IpProtocol::Udp, &udp_datagram(53));
-        assert_eq!(udp_dst_port(&pkt), Some(53));
+        assert_eq!(udp_dst_port(&pkt), Some(([10, 0, 0, 1].into(), 53)));
         let tcp = ipv4(IpProtocol::Tcp, &tcp_segment(53, true, false));
         assert_eq!(udp_dst_port(&tcp), None);
         assert_eq!(udp_dst_port(&[0u8; 4]), None);
@@ -565,13 +528,24 @@ mod tests {
         runtime.block_on(send_while_the_reap_timer_fires(IpProtocol::Udp));
     }
 
-    async fn send_while_the_reap_timer_fires(proto: IpProtocol) {
+    /// A manager on its own netstack, not polled yet.
+    struct Manager {
+        run: std::pin::Pin<
+            Box<dyn Future<Output = Result<(), ts_netstack_smoltcp::netcore::Error>> + Send>,
+        >,
+        wire: ts_netstack_smoltcp::WakingPipe,
+        /// The port of each datagram. It is refused.
+        dials: tokio::sync::mpsc::UnboundedReceiver<u16>,
+        _routes: tokio::sync::watch::Sender<RouteTable>,
+        _splices: crate::tcp::SpliceTasks,
+    }
+
+    async fn manager(proto: IpProtocol, flows: Flows) -> Manager {
         use ts_netstack_smoltcp::{
             Netstack, WakingPipe, WakingPipeDev,
             netcore::{HasChannel, NetstackControl, smoltcp},
         };
 
-        /// Reports the port of each datagram, and refuses it.
         struct Report(tokio::sync::mpsc::UnboundedSender<u16>);
         impl RealDialer for Report {
             async fn dial_tcp(
@@ -585,13 +559,14 @@ mod tests {
                 &self,
                 _: crate::FlowClass,
                 dst: std::net::SocketAddr,
+                _: u16,
             ) -> Result<crate::DialedUdp, crate::DialError> {
                 self.0.send(dst.port()).unwrap();
                 Err(crate::DialError::NotAdvertised)
             }
         }
 
-        let (pipe, mut wire) = WakingPipe::unbounded();
+        let (pipe, wire) = WakingPipe::unbounded();
         let mut stack = Netstack::new(
             WakingPipeDev {
                 pipe,
@@ -604,33 +579,79 @@ mod tests {
         tokio::spawn(async move { stack.run_tokio().await });
         channel.set_any_ip(true).await.unwrap();
         let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
-        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
-        let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let (_routes, routes) = tokio::sync::watch::channel(routes);
+        let (dialed, dials) = tokio::sync::mpsc::unbounded_channel();
         let dialer = Arc::new(Report(dialed));
-        let splices = crate::tcp::SpliceTasks::default();
-        if proto == IpProtocol::Tcp {
-            tokio::spawn(run_tcp_all_ports(
-                channel,
-                routes,
-                dialer,
-                splices.spawner(),
-            ));
+        let _splices = crate::tcp::SpliceTasks::default();
+        let run: std::pin::Pin<Box<dyn Future<Output = _> + Send>> = if proto == IpProtocol::Tcp {
+            let splices = _splices.spawner();
+            Box::pin(run_tcp_all_ports(channel, routes, dialer, splices, flows))
         } else {
-            tokio::spawn(run_udp_all_ports(channel, routes, dialer, None));
+            Box::pin(run_udp_all_ports(channel, routes, dialer, None, flows))
+        };
+        Manager {
+            run,
+            wire,
+            dials,
+            _routes,
+            _splices,
         }
+    }
+
+    /// The first packet of a flow from 100.64.0.1 to `port`.
+    fn first_packet(proto: IpProtocol, port: u16) -> Vec<u8> {
+        let builder = etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64);
+        let mut packet = Vec::new();
+        if proto == IpProtocol::Tcp {
+            let syn = builder.tcp(20000, port, 1, 1000).syn();
+            syn.write(&mut packet, &[]).unwrap();
+        } else {
+            builder.udp(20000, port).write(&mut packet, b"hi").unwrap();
+        }
+        packet
+    }
+
+    /// A port has its socket until the task of its listener has ended, which is later than the end of the
+    /// manager. Until then it counts for the peer that opened it.
+    #[tokio::test(start_paused = true)]
+    async fn a_port_counts_until_its_listener_has_ended() {
+        for proto in [IpProtocol::Tcp, IpProtocol::Udp] {
+            let flows = Flows::default();
+            let held = || flows.ports_of([100, 64, 0, 1].into());
+            let mut manager = manager(proto, flows.clone()).await;
+            // Polled here and not in a task of its own, so that it ends right at the drop.
+            let mut run = async || {
+                let limit = Duration::from_millis(1);
+                let ended = tokio::time::timeout(limit, &mut manager.run).await;
+                assert!(ended.is_err(), "the {proto} manager ended");
+            };
+            run().await;
+            assert!(manager.wire.tx.try_send(&first_packet(proto, 1234)));
+            run().await;
+            assert_eq!(held(), 1, "{proto}");
+
+            drop(manager.run);
+            assert_eq!(held(), 1, "{proto}: the listener has not ended yet");
+            settle().await;
+            assert_eq!(held(), 0, "{proto}");
+        }
+    }
+
+    async fn send_while_the_reap_timer_fires(proto: IpProtocol) {
+        let Manager {
+            run,
+            mut wire,
+            mut dials,
+            _routes,
+            _splices,
+        } = manager(proto, Flows::default()).await;
+        tokio::spawn(run);
         settle().await;
 
         // The timer fires at the first steps of the way of a packet through the stack to the manager.
         for round in 0..60u16 {
             let port = 1000 + round;
-            let builder = etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64);
-            let mut packet = Vec::new();
-            if proto == IpProtocol::Tcp {
-                let syn = builder.tcp(20000, port, 1, 1000).syn();
-                syn.write(&mut packet, &[]).unwrap();
-            } else {
-                builder.udp(20000, port).write(&mut packet, b"hi").unwrap();
-            }
+            let packet = first_packet(proto, port);
             assert!(wire.tx.try_send(&packet));
             for _ in 0..round % 5 {
                 tokio::task::yield_now().await;
@@ -660,153 +681,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    /// Guard rails on the DoS caps: the active-port cap is bounded and the reaper runs at least
-    /// twice per idle window so worst-case dormant lifetime stays near `PORT_IDLE`, not double it.
+    /// The reaper runs at least twice per idle window, so the worst-case dormant lifetime of a port
+    /// stays near `PORT_IDLE`, not double it.
     #[test]
-    fn port_caps_are_bounded() {
-        // Cap must stay well below the full 1..=65535 range so a port scan can't materialize a
-        // listener per port (the DoS this guards against).
-        assert_eq!(MAX_PORTS, 1024);
-        // Reaper must run at least twice per idle window so worst-case dormant lifetime stays
-        // near PORT_IDLE rather than ~2x it.
-        assert!(PORT_REAP_INTERVAL <= PORT_IDLE / 2);
-    }
-
-    /// Sizing rationale for the global (cross-port) caps. They must be:
-    ///   - **bounded far below** the old per-port × MAX_PORTS product (the ≈524K / ≈256 GiB
-    ///     ceiling this whole change exists to close), and
-    ///   - **at least one per-port cap** (so a single busy port is never starved by the global
-    ///     budget), yet
-    ///   - **well under** that product (otherwise the global cap would be vacuous).
-    #[test]
-    fn global_caps_are_bounded_and_sized() {
-        let old_tcp_product = crate::tcp::MAX_INFLIGHT_SPLICES * MAX_PORTS;
-        let old_udp_product = crate::udp::MAX_UDP_FLOWS * MAX_PORTS;
-
-        // Documented values (a regression guard on the chosen ≈1 GiB ceiling).
-        assert_eq!(MAX_GLOBAL_TCP_SPLICES, 2048);
-        assert_eq!(MAX_GLOBAL_UDP_FLOWS, 2048);
-
-        // At least one per-port cap so a single port can fill its own 512 even when alone.
-        // (Compile-time invariants: these are pure-const comparisons.)
-        const { assert!(MAX_GLOBAL_TCP_SPLICES >= crate::tcp::MAX_INFLIGHT_SPLICES) };
-        const { assert!(MAX_GLOBAL_UDP_FLOWS >= crate::udp::MAX_UDP_FLOWS) };
-
-        // …but far below the unbounded per-port × MAX_PORTS product (256× headroom here).
-        assert!(MAX_GLOBAL_TCP_SPLICES < old_tcp_product);
-        assert!(MAX_GLOBAL_UDP_FLOWS < old_udp_product);
-        assert_eq!(old_tcp_product / MAX_GLOBAL_TCP_SPLICES, 256);
-        assert_eq!(old_udp_product / MAX_GLOBAL_UDP_FLOWS, 256);
-    }
-
-    /// The global semaphore caps the AGGREGATE flow count across ports, independently of the
-    /// per-port cap. Models the exact admission logic of `run_tcp_port`/`run_udp_port` — per-port
-    /// `try_acquire` first, then a shared global `try_acquire` — across two simulated ports, with
-    /// the global cap set BELOW `2 × per_port` so it must bite before either port reaches its own
-    /// per-port limit. Proves the global gate is what stops the (global+1)th flow, and that a flow
-    /// on a fresh port is refused too once the global budget is spent.
-    #[tokio::test]
-    async fn global_cap_bites_across_ports_independently_of_per_port() {
-        // Per-port cap is comfortably large; the global cap is the binding constraint here and is
-        // set below 2× per-port so neither port could hit it on its own.
-        const PER_PORT: usize = 4;
-        const GLOBAL: usize = 6; // < 2 * PER_PORT (8): a single port (max 4) can't exhaust it.
-
-        // One global semaphore shared across both ports (what the all-port manager creates once).
-        let global = Arc::new(Semaphore::new(GLOBAL));
-        // Each port owns its independent per-port semaphore (what `run_tcp_port` creates locally).
-        let port_a = Arc::new(Semaphore::new(PER_PORT));
-        let port_b = Arc::new(Semaphore::new(PER_PORT));
-
-        // Admit one flow exactly as the accept loop does: per-port first, then global. Returns the
-        // held permits on success (held = the flow is "in flight"); `None` models a dropped flow.
-        fn admit(
-            per_port: &Arc<Semaphore>,
-            global: &Arc<Semaphore>,
-        ) -> Option<(
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        )> {
-            let p = per_port.clone().try_acquire_owned().ok()?;
-            let g = global.clone().try_acquire_owned().ok()?;
-            Some((p, g))
-        }
-
-        let mut held = Vec::new();
-
-        // Open 3 flows on port A and 3 on port B = 6 total. Each port stays within its per-port cap
-        // (3 < 4), so every per-port acquire succeeds; all 6 fit the global budget exactly.
-        for _ in 0..3 {
-            held.push(admit(&port_a, &global).expect("port A flow within global budget"));
-        }
-        for _ in 0..3 {
-            held.push(admit(&port_b, &global).expect("port B flow within global budget"));
-        }
-        assert_eq!(
-            held.len(),
-            GLOBAL,
-            "global budget should be exactly full now"
-        );
-
-        // The 7th flow (global+1) on port A is refused by the GLOBAL gate, NOT the per-port gate:
-        // port A has used only 3 of its 4 per-port slots, so per-port still has room. The drop is
-        // purely the global cap biting — proving cross-port aggregation independent of per-port.
-        assert!(
-            port_a.clone().try_acquire_owned().is_ok(),
-            "per-port A still has a free slot (3 of 4 used) — so a drop here is the GLOBAL cap, not per-port"
-        );
-        assert!(
-            admit(&port_a, &global).is_none(),
-            "global cap must drop the (global+1)th flow even though per-port A has room"
-        );
-
-        // A flow on a FRESH, fully-idle port is ALSO refused: its per-port semaphore is untouched
-        // (all 4 slots free) yet the shared global budget is spent. Fail-closed at the global cap.
-        let port_c = Arc::new(Semaphore::new(PER_PORT));
-        assert!(
-            admit(&port_c, &global).is_none(),
-            "a flow on a fresh idle port must still be refused once the global budget is spent"
-        );
-
-        // Releasing one in-flight flow frees exactly one global slot, which a new flow can reuse —
-        // the cap tracks live flows, it is not a permanent counter.
-        held.pop();
-        assert!(
-            admit(&port_c, &global).is_some(),
-            "after one flow ends, the freed global slot admits a new flow"
-        );
-    }
-
-    /// No-regression: with `global = None` (the explicit-port path), admission falls through to the
-    /// per-port cap alone — there is no global gate, so a port may fill its full per-port budget and
-    /// nothing caps the aggregate beyond that. Mirrors how `forwarder.rs` passes `None`.
-    #[test]
-    fn no_global_cap_when_none_uses_per_port_only() {
-        const PER_PORT: usize = 4;
-        let port = Arc::new(Semaphore::new(PER_PORT));
-        let global: Option<Arc<Semaphore>> = None;
-
-        // Admit with an OPTIONAL global, exactly as `run_tcp_port` does: when `None`, only the
-        // per-port acquire gates the flow.
-        let admit = |per_port: &Arc<Semaphore>, global: &Option<Arc<Semaphore>>| {
-            let p = per_port.clone().try_acquire_owned().ok()?;
-            let g = match global {
-                Some(sem) => Some(sem.clone().try_acquire_owned().ok()?),
-                None => None,
-            };
-            Some((p, g))
-        };
-
-        // The port fills its full per-port budget with no global interference…
-        let mut held = Vec::new();
-        for _ in 0..PER_PORT {
-            held.push(admit(&port, &global).expect("within per-port cap, no global gate"));
-        }
-        assert_eq!(held.len(), PER_PORT);
-        // …and only the per-port cap stops the next flow (not any global gate).
-        assert!(
-            admit(&port, &global).is_none(),
-            "per-port cap still bounds the port when global is None"
-        );
+    fn idle_ports_are_reaped_in_time() {
+        const { assert!(PORT_REAP_INTERVAL.as_secs() * 2 <= PORT_IDLE.as_secs()) };
     }
 }

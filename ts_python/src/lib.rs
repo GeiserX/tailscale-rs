@@ -450,7 +450,9 @@ impl Device {
     /// "current_tailnet": ..., "client_version": ...}` where each node carries `stable_id`,
     /// `display_name`, `ipv4`, `ipv6`, `online`, `last_seen` (Unix seconds or `None`),
     /// `allowed_routes`, `is_exit_node`, `rx_bytes`, `tx_bytes`, `last_handshake` (Unix seconds or
-    /// `None`), and `in_engine`. `client_version` is `None` unless the device was connected with
+    /// `None`), `in_engine`, `protocol` and `last_protocol`. `protocol` is the protocol of the current
+    /// WireGuard session with a peer, and `last_protocol` stays after the session ends. Both are
+    /// `"wg-v1"`, `"wg-v1-ts-pqh-v1"` (a hybrid post-quantum handshake) or `None`. `client_version` is `None` unless the device was connected with
     /// `auto_update_check=True`.
     pub fn status<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let dev = self.dev.clone();
@@ -539,7 +541,8 @@ impl Device {
     /// One-shot snapshot of the current netmap peers (the current value of the netmap watch).
     ///
     /// Returns the list of peer nodes as of now. A node has the keys it has in `status()["peers"]`,
-    /// without the traffic counters (`rx_bytes`, `tx_bytes`, `last_handshake`, `in_engine`). Mirrors
+    /// without the traffic counters (`rx_bytes`, `tx_bytes`, `last_handshake`, `in_engine`) and the
+    /// session protocols (`protocol`, `last_protocol`). Mirrors
     /// reading the current value off `tsnet`'s `WatchIPNBus` subscription.
     pub fn netmap<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let dev = self.dev.clone();

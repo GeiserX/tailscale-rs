@@ -85,8 +85,33 @@ impl ControlKeyCache {
     }
 }
 
-/// Upper bound on the `/key` fetch before a dial. No candidate's own timeout covers it.
-const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Base dial allowance before adding the Noise handshake allowance (Go v1.106.8
+/// `control/ts2021/client.go:232-261`).
+const DIAL_BASE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra time added after the longest dial-plan candidate so the HTTP upgrade and Noise handshake
+/// can finish (Go v1.106.8 `control/ts2021/client.go:246-249`).
+const HANDSHAKE_EXTRA_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DIAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// End-to-end time limit for dialing control, completing the Noise handshake, reading any early
+/// payload, and starting HTTP/2. Uses Go's `ts2021.Client.dial` formula
+/// (`control/ts2021/client.go:232-261`): `max(5 s, max(start_delay + timeout)) + 5 s`, clamped to
+/// `[5 s, 60 s]` (10 s without a dial plan).
+fn dial_timeout(plan: &DialPlan) -> Duration {
+    let mut timeout = DIAL_BASE_TIMEOUT;
+    if let DialPlan::Plan(candidates) = plan {
+        for candidate in candidates {
+            let end = candidate.start_delay_sec.saturating_add(candidate.timeout);
+            if end > timeout {
+                timeout = end;
+            }
+        }
+    }
+    timeout
+        .saturating_add(HANDSHAKE_EXTRA_TIMEOUT)
+        .clamp(MIN_DIAL_TIMEOUT, MAX_DIAL_TIMEOUT)
+}
 
 /// Manages state for control dial plan and handles selection of successive dial candidates.
 pub struct ControlDialer {
@@ -290,40 +315,47 @@ impl ControlDialer {
     where
         F: Future<Output = Result<T, Error>>,
     {
-        let DialPlan::Plan(candidates) = &self.plan else {
-            return dial(None).await;
-        };
+        let overall = dial_timeout(&self.plan);
+        let run = async {
+            let DialPlan::Plan(candidates) = &self.plan else {
+                return dial(None).await;
+            };
 
-        let start = Instant::now();
-        let mut attempts = FuturesUnordered::new();
-        for candidate in candidates {
-            let dial = &dial;
-            attempts.push(async move {
-                let delay = candidate.start_delay_sec.saturating_sub(start.elapsed());
-                if !delay.is_zero() {
-                    sleep(delay).await;
-                }
-                // The timeout starts after the delay and covers the entire handshake
-                // (`client.go:129`).
-                let result = dial(Some(candidate.mode.clone()))
-                    .timeout(candidate.timeout)
-                    .await;
-                (&candidate.mode, result)
-            });
-        }
-
-        while let Some((mode, result)) = attempts.next().await {
-            match result {
-                Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(error)) => tracing::debug!(?mode, %error, "control candidate failed"),
-                Err(_) => tracing::debug!(?mode, "control candidate timed out"),
+            let start = Instant::now();
+            let mut attempts = FuturesUnordered::new();
+            for candidate in candidates {
+                let dial = &dial;
+                attempts.push(async move {
+                    let delay = candidate.start_delay_sec.saturating_sub(start.elapsed());
+                    if !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    // The timeout starts after the delay and covers the entire handshake
+                    // (`client.go:129`).
+                    let result = dial(Some(candidate.mode.clone()))
+                        .timeout(candidate.timeout)
+                        .await;
+                    (&candidate.mode, result)
+                });
             }
-        }
 
-        if !candidates.is_empty() {
-            tracing::debug!("every dial plan candidate failed; falling back to DNS");
-        }
-        dial(None).await
+            while let Some((mode, result)) = attempts.next().await {
+                match result {
+                    Ok(Ok(conn)) => return Ok(conn),
+                    Ok(Err(error)) => tracing::debug!(?mode, %error, "control candidate failed"),
+                    Err(_) => tracing::debug!(?mode, "control candidate timed out"),
+                }
+            }
+
+            if !candidates.is_empty() {
+                tracing::debug!("every dial plan candidate failed; falling back to DNS");
+            }
+            dial(None).await
+        };
+        run.timeout(overall).await.unwrap_or_else(|_| {
+            tracing::warn!(timeout = ?overall, "control connection timed out");
+            Err(Error::NetworkError(Operation::ConnectToControlServer))
+        })
     }
 
     /// Race every candidate of the plan through [`complete_connection`], falling back to
@@ -344,11 +376,13 @@ impl ControlDialer {
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
         // Go has the key before it dials, cached across races in its client-wide `serverNoiseKey`
-        // (`control/controlclient/direct.go:682-699,1719-1740`).
+        // (`control/controlclient/direct.go:682-699,1719-1740`). `fetch_control_key` bounds its own
+        // HTTP fetch to `KEY_FETCH_TIMEOUT`; this outer timeout also bounds waiting on the shared
+        // `ControlKeyCache` lock if an earlier caller's fetch is still in flight.
         let control_key = self
             .control_key
             .get_or_fetch(url, allow_http_key_fetch)
-            .timeout(KEY_FETCH_TIMEOUT)
+            .timeout(crate::tokio::KEY_FETCH_TIMEOUT)
             .await
             .map_err(|_| Error::NetworkError(Operation::ConnectToControlServer))??;
         let control_key = &control_key;
@@ -551,8 +585,32 @@ where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let control_key = crate::tokio::fetch_control_key(url, allow_http_key_fetch).await?;
-    let conn = open_ts2021(url, machine_keys, stream, &control_key, ControlTls::Default).await?;
-    finish(conn).await
+    complete_connection_with_key(url, machine_keys, stream, &control_key).await
+}
+
+async fn complete_connection_with_key<Io>(
+    url: &Url,
+    machine_keys: &ts_keys::MachineKeyPair,
+    stream: Io,
+    control_key: &MachinePublicKey,
+) -> Result<Http2<BytesBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let handshake = async {
+        let conn = open_ts2021(url, machine_keys, stream, control_key, ControlTls::Default).await?;
+        finish(conn).await
+    };
+    handshake
+        .timeout(crate::tokio::CONNECT_TIMEOUT)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                timeout = ?crate::tokio::CONNECT_TIMEOUT,
+                "control connection handshake timed out"
+            );
+            Err(Error::NetworkError(Operation::ConnectToControlServer))
+        })
 }
 
 /// Run the ts2021 upgrade and its Noise handshake over `stream`. `upgrade_url` picks TLS, with the key
@@ -1265,6 +1323,157 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, Error::NetworkError(Operation::ConnectToControlServer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_fallback_without_plan_times_out() {
+        let dialer = ControlDialer::default();
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            dialer.dial_with(async |_| pending::<Result<(), Error>>().await),
+        )
+        .await
+        .expect("unplanned DNS dial must time out");
+        assert_eq!(
+            res,
+            Err(Error::NetworkError(Operation::ConnectToControlServer))
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_fallback_after_plan_failure_times_out() {
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(FIRST, 0)]));
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            dialer.dial_with(async |mode| match mode {
+                Some(_) => Err(Error::NetworkError(Operation::ConnectToControlServer)),
+                None => pending::<Result<(), Error>>().await,
+            }),
+        )
+        .await
+        .expect("fallback DNS dial must time out");
+        assert_eq!(
+            res,
+            Err(Error::NetworkError(Operation::ConnectToControlServer))
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn complete_connection_times_out_on_stalled_stream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let request_seen = Arc::new(AtomicBool::new(false));
+        let request_seen_bg = Arc::clone(&request_seen);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut server_io);
+            let mut line = String::new();
+            let mut first = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if first.is_empty() {
+                    first = line.clone();
+                }
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            assert!(first.starts_with("POST /ts2021 "), "got {first:?}");
+            request_seen_bg.store(true, Ordering::SeqCst);
+            pending::<()>().await;
+        });
+
+        let url = Url::parse("http://control.example/").unwrap();
+        let machine_keys = ts_keys::MachineKeyPair::new();
+        let control_key = ts_keys::MachinePrivateKey::random().public_key();
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            complete_connection_with_key(&url, &machine_keys, client_io, &control_key),
+        )
+        .await
+        .expect("stalled complete_connection must time out");
+        server.abort();
+
+        assert!(
+            request_seen.load(Ordering::SeqCst),
+            "server must have received the upgrade request"
+        );
+        assert_eq!(
+            res.err(),
+            Some(Error::NetworkError(Operation::ConnectToControlServer))
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn dial_timeout_matches_go_bounds() {
+        assert_eq!(dial_timeout(&DialPlan::UseDns), Duration::from_secs(10));
+        assert_eq!(
+            dial_timeout(&DialPlan::Plan(vec![])),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            dial_timeout(&DialPlan::Plan(vec![candidate(FIRST, 2)])),
+            Duration::from_secs(17)
+        );
+        assert_eq!(
+            dial_timeout(&DialPlan::Plan(vec![candidate(FIRST, 100)])),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_dns_dial_within_limit_succeeds() {
+        let dialer = ControlDialer::default();
+        let start = Instant::now();
+        let res = dialer
+            .dial_with(async |_| {
+                sleep(Duration::from_secs(8)).await;
+                Ok("connected")
+            })
+            .await;
+        assert_eq!(res, Ok("connected"));
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+    }
+
+    /// A second caller waiting on the shared `ControlKeyCache` lock while an earlier fetch stalls
+    /// is bounded by the outer `KEY_FETCH_TIMEOUT` (30 s total, not 20 s wait + 30 s own fetch).
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_key_fetch_waiter_is_bounded_by_key_fetch_timeout() {
+        let cache = Arc::new(ControlKeyCache::default());
+        let url = Url::parse("http://control.example/").unwrap();
+        let cache_a = Arc::clone(&cache);
+        let url_a = url.clone();
+        let first = tokio::spawn(async move {
+            let res: Result<MachinePublicKey, Error> = cache_a
+                .get_or_try_init(&url_a, true, async || {
+                    sleep(Duration::from_secs(20)).await;
+                    Err(Error::NetworkError(Operation::ConnectToControlServer))
+                })
+                .await;
+            drop(res);
+        });
+        tokio::task::yield_now().await;
+
+        let start = Instant::now();
+        let second = cache
+            .get_or_try_init(&url, true, async || {
+                sleep(crate::tokio::KEY_FETCH_TIMEOUT).await;
+                Err(Error::NetworkError(Operation::ConnectToControlServer))
+            })
+            .timeout(crate::tokio::KEY_FETCH_TIMEOUT)
+            .await;
+        assert!(second.is_err(), "waiter must time out at 30 s total");
+        assert_eq!(start.elapsed(), crate::tokio::KEY_FETCH_TIMEOUT);
+        first.await.unwrap();
     }
 }
 

@@ -493,6 +493,10 @@ pub struct Env {
     /// peers with traffic, as Go magicsock does.
     pub peer_activity: crate::dataplane::PeerActivity,
 
+    /// The MTU of the overlay interface, which limits the padding of the tunnel's packets. It is fixed
+    /// for the life of the runtime.
+    pub(crate) overlay_mtu: usize,
+
     /// The WireGuard session state of each peer, held by one worker. The dataplane actor reports to
     /// it; the IPN bus has it send the states to the watchers that ask.
     pub(crate) peer_states: crate::peer_state::PeerStates,
@@ -517,6 +521,10 @@ pub struct Env {
     /// sources of packets by, written after it has their source filter. Before, a packet from an address
     /// can still come from the peer that had it in an earlier snapshot.
     pub(crate) source_filter_of: Arc<watch::Sender<u64>>,
+
+    /// Which node may send from an address, written by the dataplane together with its source filter
+    /// and read by the forwarder.
+    pub(crate) source_owners: crate::src_filter::SourceOwners,
 
     /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
     /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
@@ -812,11 +820,13 @@ impl Env {
             datapath_activity: crate::dataplane::DatapathActivity::new(),
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
+            overlay_mtu: crate::DEFAULT_OVERLAY_MTU.into(),
             peer_states: crate::peer_state::PeerStates::spawn(),
             peerapi_only_sources: Default::default(),
             send_path_changed: Arc::default(),
             installed_routes: Arc::new(watch::Sender::default()),
             source_filter_of: Arc::default(),
+            source_owners: Default::default(),
             tracker_inputs: Arc::default(),
             network_up: Arc::new(tokio::sync::Mutex::new(true)),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),

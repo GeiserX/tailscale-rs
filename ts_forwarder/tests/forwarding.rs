@@ -617,8 +617,15 @@ impl RealDialer for LoopbackInternetDialer {
         HostExitDialer.dial_tcp(FlowClass::Subnet, dst).await
     }
 
-    async fn dial_udp(&self, _class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
-        HostExitDialer.dial_udp(FlowClass::Subnet, dst).await
+    async fn dial_udp(
+        &self,
+        _class: FlowClass,
+        dst: SocketAddr,
+        src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
+        HostExitDialer
+            .dial_udp(FlowClass::Subnet, dst, src_port)
+            .await
     }
 }
 
@@ -1104,7 +1111,13 @@ async fn wide_ipv6_routes_lead_to_no_4via6_address() {
             self.0.send(("tcp", dst)).unwrap();
             Err(DialError::NotAdvertised)
         }
-        async fn dial_udp(&self, _: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+        async fn dial_udp(
+            &self,
+            _: FlowClass,
+            dst: SocketAddr,
+            src_port: u16,
+        ) -> Result<DialedUdp, DialError> {
+            assert_eq!(src_port, PEER_PORT);
             self.0.send(("udp", dst)).unwrap();
             Err(DialError::NotAdvertised)
         }
@@ -1178,7 +1191,12 @@ async fn ipv6_connect_fails_fast_when_the_host_cannot_dial() {
         ) -> Result<tokio::net::TcpStream, DialError> {
             Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())
         }
-        async fn dial_udp(&self, _: FlowClass, _: SocketAddr) -> Result<DialedUdp, DialError> {
+        async fn dial_udp(
+            &self,
+            _: FlowClass,
+            _: SocketAddr,
+            _: u16,
+        ) -> Result<DialedUdp, DialError> {
             unreachable!()
         }
     }
@@ -1251,7 +1269,7 @@ impl RealDialer for WaitingDialer {
         Ok(rx.await.unwrap())
     }
 
-    async fn dial_udp(&self, _: FlowClass, _: SocketAddr) -> Result<DialedUdp, DialError> {
+    async fn dial_udp(&self, _: FlowClass, _: SocketAddr, _: u16) -> Result<DialedUdp, DialError> {
         unreachable!()
     }
 }

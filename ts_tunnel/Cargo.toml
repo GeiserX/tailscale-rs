@@ -18,6 +18,7 @@ name = "ts_tunnel"
 ts_keys.workspace = true
 ts_packet.workspace = true
 ts_time.workspace = true
+ts_transport.workspace = true
 
 # Unconditionally required dependencies.
 aead.workspace = true

@@ -12,22 +12,32 @@ use super::{
 const NONE: PeerWireGuardState = PeerWireGuardState::None;
 
 /// What an endpoint's hook heard.
-struct Heard(Arc<Mutex<Vec<PeerWireGuardState>>>);
+struct Heard(Arc<Mutex<Vec<PeerSessionInfo>>>);
 
 impl Heard {
     fn by(ep: &mut Endpoint) -> Self {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let log = heard.clone();
-        ep.set_session_state_hook(move |peer, state| {
+        ep.set_session_state_hook(move |peer, info| {
             assert_eq!(peer, ID);
-            log.lock().unwrap().push(state);
+            log.lock().unwrap().push(info);
         });
         Self(heard)
     }
 
+    fn infos(&self) -> Vec<PeerSessionInfo> {
+        core::mem::take(&mut self.0.lock().unwrap())
+    }
+
     /// The states since the last call.
     fn take(&self) -> Vec<PeerWireGuardState> {
-        core::mem::take(&mut self.0.lock().unwrap())
+        self.infos().iter().map(|info| info.state).collect()
+    }
+
+    /// The states since the last call, and whether each is of a hybrid session.
+    fn kinds(&self) -> Vec<(PeerWireGuardState, bool)> {
+        let infos = self.infos();
+        infos.iter().map(|info| (info.state, info.hybrid)).collect()
     }
 }
 
@@ -118,6 +128,45 @@ fn a_new_private_key_expires_active_sessions() {
     assert!(!timers.is_pending(TimerKind::SessionExpired));
 }
 
+/// Both ends report the kind of the handshake that took place (wireguard-go `PeerSessionInfo.Hybrid`),
+/// also when a rekey changes only that. The setting alone changes nothing until then, and a state
+/// without a session is never hybrid.
+#[test]
+fn the_negotiated_kind_of_the_session_is_reported() {
+    fn set_hybrid(ep: &mut Endpoint, hybrid: bool) {
+        let old = &ep.peers[&ID].config;
+        let config = PeerConfig {
+            key: old.key,
+            psk: old.psk.clone(),
+            persistent_keepalive_interval: None,
+            hybrid,
+        };
+        ep.upsert_peer(ID, config);
+    }
+
+    let mut pair = Pair::new(None);
+    let (a, b) = (Heard::by(&mut pair.a), Heard::by(&mut pair.b));
+    let start = Instant::now();
+    for (round, hybrid) in [true, true, false, true].into_iter().enumerate() {
+        set_hybrid(&mut pair.a, hybrid);
+        set_hybrid(&mut pair.b, hybrid);
+        assert_eq!((a.kinds(), b.kinds()), (vec![], vec![]), "only a setting");
+        let init = initiate(&mut pair.a);
+        let at = start + REKEY_TIMEOUT * round as u32;
+        let answer = pair.b.recv_from_at(None, init, at);
+        pair.a.recv(packets(answer.to_peers));
+        let want = match round {
+            0 => vec![(Handshake, false), (Established, true)],
+            1 => vec![],
+            _ => vec![(Established, hybrid)],
+        };
+        assert_eq!(a.kinds(), want, "round {round}");
+        assert_eq!(b.kinds(), want[want.len().saturating_sub(1)..]);
+    }
+    pair.a.remove_peer(ID);
+    assert_eq!(a.kinds(), [(NONE, false)]);
+}
+
 /// A peer that is removed, or that changes its node key, ends in `None`: in Go it is another peer
 /// (`device/device.go:655-666`).
 #[test]
@@ -136,8 +185,12 @@ fn a_removed_or_replaced_peer_has_no_session() {
         persistent_keepalive_interval: None,
         hybrid: false,
     };
+    let old_key = pair.a.peers[&ID].config.key;
     pair.a.upsert_peer(ID, config);
-    assert_eq!(a.take(), [NONE]);
+    let [last] = a.infos()[..] else {
+        panic!("one report")
+    };
+    assert_eq!((last.state, last.key), (NONE, old_key));
     pair.a_sends();
     pair.a.remove_peer(ID);
     assert_eq!(a.take(), [Handshake, NONE]);

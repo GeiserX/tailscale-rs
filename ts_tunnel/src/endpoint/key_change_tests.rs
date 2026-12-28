@@ -10,7 +10,7 @@ use super::{
     },
     *,
 };
-use crate::{NodePrivateKey, Psk, messages::HandshakeInitiation};
+use crate::{NodePrivateKey, Psk};
 
 /// Install `key`'s private half on `ep`.
 fn rekey(ep: &mut Endpoint, key: NodeKeyPair) -> KeyChanged {
@@ -720,16 +720,12 @@ fn a_key_change_removes_the_peer_holding_the_new_key() {
 #[test]
 fn mac1_and_cookie_state_follow_the_key() {
     let (mut a, mut b) = pair();
-    let junk = (0..UNDER_LOAD_INITIATIONS).map(|id| {
-        let init = HandshakeInitiation {
-            sender_id: SessionId::from(id),
-            ..Default::default()
-        };
-        PacketMut::from(init.as_bytes())
-    });
-    a.recv_from(Some(ID), junk.collect::<Vec<_>>());
+    let flood = tests::flood(&a.my_key().public);
+    a.recv_from(tests::derp(ID), flood);
     let init = send(&mut b, b"x");
-    let reply = only(peer_out(a.recv_from(Some(ID), init.clone())));
+    let out = a.recv_from(tests::derp(ID), init.clone());
+    assert_eq!(out.cookie_replies.len(), 1);
+    let reply = &out.cookie_replies[0].1;
     assert!(matches!(
         Message::try_from(reply.as_ref()),
         Ok(Message::CookieReply(_))

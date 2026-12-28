@@ -67,7 +67,8 @@ pub use cert::{
 };
 #[cfg(feature = "acme")]
 pub use cert::{
-    PublishTxt, SetDnsPublisher, issue_cert_pair_via_setdns, issue_certificate_via_setdns,
+    DNS_SETTLE, PublishTxt, SetDnsPublisher, issue_cert_pair_via_setdns,
+    issue_certificate_via_setdns,
 };
 #[cfg(feature = "async_tokio")]
 pub use cert_cache::{

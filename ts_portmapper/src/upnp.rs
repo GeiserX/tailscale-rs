@@ -735,11 +735,21 @@ impl PortMappingEntry {
         proto_ok && remote_ok && client_ok && self.internal_port == internal_port.get() && desc_ok
     }
 
-    /// Whether this row could be ours: [`Self::is_ours`], with each field the router left out
-    /// taken as a match. A row with a field that proves another owner is never ours, whatever else
-    /// it lacks.
+    /// Whether this row of the whole table is ours. Unlike the answer to a question about one UDP
+    /// port, a row must name its protocol: without it, the rule can be a TCP rule.
+    fn row_is_ours(&self, internal_client: Ipv4Addr, internal_port: NonZeroU16) -> bool {
+        self.protocol.is_some() && self.is_ours(internal_client, internal_port)
+    }
+
+    /// Whether this row could be ours: [`Self::row_is_ours`], with each field that is missing, and
+    /// a protocol that is neither UDP nor TCP, taken as a match. A row with a field that proves
+    /// another owner is never ours, whatever else it lacks.
     fn may_be_ours(&self, internal_client: Ipv4Addr, internal_port: NonZeroU16) -> bool {
         let filled = Self {
+            protocol: self
+                .protocol
+                .clone()
+                .filter(|p| p.eq_ignore_ascii_case("TCP")),
             internal_client: self
                 .internal_client
                 .clone()
@@ -1438,15 +1448,16 @@ pub async fn delete_mapping<T: PxpTransport>(
 }
 
 /// Verify via `GetSpecificPortMappingEntry` that `external_port` still belongs to this client
-/// before sending `DeletePortMapping`. Used for any non-current confirmed target so a port later
-/// taken by another device is never deleted.
+/// before sending `DeletePortMapping`. Used for any non-current confirmed target and for each row of
+/// a table scan, so a rule of another device that took the port before this check is not deleted.
+/// Returns whether the rule was ours and is deleted.
 pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
     external_port: NonZeroU16,
     internal_port: NonZeroU16,
     deadline: Instant,
-) -> Result<(), UpnpError> {
+) -> Result<bool, UpnpError> {
     let self_ip = t.gateway().self_ip;
     let body = soap_get_specific_port_mapping_entry(service.kind.urn(), external_port);
     match soap_call(
@@ -1467,15 +1478,19 @@ pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
                 ));
             }
             if entry.is_ours(self_ip, internal_port) {
-                delete_mapping(t, service, external_port, deadline).await
+                // The check and the delete are two requests, and UPnP has no conditional delete. The
+                // router can give the port to another device between them. The check makes this time
+                // short, but it cannot rule it out.
+                delete_mapping(t, service, external_port, deadline).await?;
+                Ok(true)
             } else {
-                Ok(())
+                Ok(false)
             }
         }
         Err(UpnpError::SoapFault {
             code: UPNP_ERR_NO_SUCH_ENTRY,
             ..
-        }) => Ok(()),
+        }) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -1492,6 +1507,14 @@ pub(crate) enum VerifyOutcome {
     Absent,
 }
 
+/// The time limit for one port of a clean-up that has more to do before `deadline`: half of the time
+/// that is left. A port without an answer then leaves time for the others. An equal part for each port
+/// would be too short for a slow router with many rules.
+fn half_left(deadline: Instant) -> Instant {
+    let now = Instant::now();
+    now + deadline.saturating_duration_since(now) / 2
+}
+
 /// Prove that an unconfirmed UPnP mapping (whose create reply was lost) belongs to this client
 /// before deleting it.
 ///
@@ -1499,9 +1522,10 @@ pub(crate) enum VerifyOutcome {
 /// targets still held on `service`). For `WANIPConnection:2` (`AddAnyPortMapping`), performs a
 /// bounded `GetGenericPortMappingEntry` scan (at most [`MAX_GENERIC_ENTRIES`] entries within
 /// `deadline`), skipping malformed rows and collecting every exact match of ours not in
-/// `skip_ports` before deleting them. A row that could not be read, or a table longer than the
-/// bound, may hide another rule of ours: what was found is deleted, but the result is then an
-/// error, so the caller keeps the target and scans again.
+/// `skip_ports` before deleting them. A row without a readable protocol is not deleted, as it can be
+/// a TCP rule. Such a row, one that could not be read, a table longer than the bound, or one that
+/// changed or could not be checked before the delete, may hide another rule of ours: what was found
+/// is deleted, but the result is then an error, so the caller keeps the target and scans again.
 pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
@@ -1511,47 +1535,29 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     deadline: Instant,
 ) -> Result<VerifyOutcome, UpnpError> {
     let self_ip = t.gateway().self_ip;
+    let v2 = service.kind == ServiceKind::WanIp2;
+    let mut deleted = false;
+    // On V2 one port that cannot be checked does not keep the others open. An error is returned at
+    // the end, so the caller still keeps the target.
+    let mut failed = None;
 
     if !skip_ports.contains(&requested_port) {
-        let spec_body = soap_get_specific_port_mapping_entry(service.kind.urn(), requested_port);
-        match soap_call(
-            t,
-            service,
-            "GetSpecificPortMappingEntry",
-            &spec_body,
-            deadline,
-            None,
-        )
-        .await
-        {
-            Ok(xml) => {
-                let entry = parse_port_mapping_entry(&xml)?;
-                if !entry.is_complete() {
-                    return Err(UpnpError::BadHttp(
-                        "incomplete GetSpecificPortMappingEntry response".to_owned(),
-                    ));
-                }
-                if entry.is_ours(self_ip, internal_port) {
-                    delete_mapping(t, service, requested_port, deadline).await?;
-                    return Ok(VerifyOutcome::Deleted);
-                }
-                if service.kind != ServiceKind::WanIp2 {
-                    return Ok(VerifyOutcome::Absent);
-                }
-            }
-            Err(UpnpError::SoapFault {
-                code: UPNP_ERR_NO_SUCH_ENTRY,
-                ..
-            }) => {
-                if service.kind != ServiceKind::WanIp2 {
-                    return Ok(VerifyOutcome::Absent);
-                }
-            }
+        let until = if v2 { half_left(deadline) } else { deadline };
+        match verify_and_delete_specific(t, service, requested_port, internal_port, until).await {
+            Ok(ours) => deleted = ours,
+            Err(e) if v2 => failed = Some(e),
             Err(e) => return Err(e),
         }
-    } else if service.kind != ServiceKind::WanIp2 {
-        // V1 only ever asked for `requested_port`, which is already held as a confirmed target.
-        return Ok(VerifyOutcome::Absent);
+    }
+    // V1 only ever asked for `requested_port`. On V2 the rule here can be from an earlier create, and
+    // the router can have put the lost one at another port: read the whole table before the target
+    // goes.
+    if !v2 {
+        return Ok(if deleted {
+            VerifyOutcome::Deleted
+        } else {
+            VerifyOutcome::Absent
+        });
     }
 
     // WANIPConnection:2 (AddAnyPortMapping): scan GetGenericPortMappingEntry to locate every
@@ -1580,7 +1586,7 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
         {
             Ok(xml) => match parse_port_mapping_entry(&xml) {
                 Ok(entry) => match entry.external_port {
-                    Some(ext_port) if entry.is_ours(self_ip, internal_port) => {
+                    Some(ext_port) if entry.row_is_ours(self_ip, internal_port) => {
                         if !skip_ports.contains(&ext_port) && !to_delete.contains(&ext_port) {
                             to_delete.push(ext_port);
                         }
@@ -1602,15 +1608,31 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
         }
     }
 
-    let outcome = if to_delete.is_empty() {
-        VerifyOutcome::Absent
-    } else {
+    let outcome = if deleted || !to_delete.is_empty() {
         VerifyOutcome::Deleted
+    } else {
+        VerifyOutcome::Absent
     };
+    // The row is from the scan. The router can have given its port to another device since then. If
+    // the port is not ours any more, the table has changed, so it must be read again.
+    let mut changed = false;
+    let mut left = to_delete.len();
     for ext_port in to_delete {
-        delete_mapping(t, service, ext_port, deadline).await?;
+        left -= 1;
+        let until = if left > 0 {
+            half_left(deadline)
+        } else {
+            deadline
+        };
+        match verify_and_delete_specific(t, service, ext_port, internal_port, until).await {
+            Ok(ours) => changed |= !ours,
+            Err(e) => failed = failed.or(Some(e)),
+        }
     }
-    if saw_malformed || !reached_end {
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if saw_malformed || changed || !reached_end {
         return Err(UpnpError::BadHttp(
             "UPnP mapping table scan was inconclusive".to_owned(),
         ));

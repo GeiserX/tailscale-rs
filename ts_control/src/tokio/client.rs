@@ -139,10 +139,11 @@ impl CarriedNodeState {
         changed
     }
 
-    /// Record the home DERP region and the per-region latencies. Returns whether they changed.
+    /// Record the home DERP region and the per-region latencies. Returns whether the home region
+    /// changed — ignoring latency jitter, matching Go `NetInfo.BasicallyEqual`
+    /// (`tailcfg/tailcfg.go:1224-1245`, `wgengine/magicsock/magicsock.go:1110`).
     fn set_home_region(&mut self, id: ts_derp::RegionId, latencies: BTreeMap<String, f64>) -> bool {
-        let changed =
-            self.preferred_derp != Some(id) || self.derp_latency.as_ref() != Some(&latencies);
+        let changed = self.preferred_derp != Some(id);
         self.preferred_derp = Some(id);
         self.derp_latency = Some(latencies);
         changed
@@ -507,6 +508,40 @@ impl AsyncControlClient {
                 base_url: config.server_url.clone(),
                 handle,
                 netmap_cache: None,
+                _tasks: tasks,
+            },
+            statuses,
+            sideband,
+        )
+    }
+
+    /// Like [`unstarted_with_open_commands_for_test`](Self::unstarted_with_open_commands_for_test),
+    /// but constructs the real [`NetmapCacheWriter`] from `config.netmap_cache_dir` and answers
+    /// each `Logout` command using `respond`. For testing `ControlRunner::logout` without a
+    /// network server. Not API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn with_logout_responder_for_test(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        respond: impl Fn() -> Result<(), crate::tokio::LogoutError> + Send + Sync + 'static,
+    ) -> (Self, StatusReceiver, Sideband) {
+        let params = LoopParams::new(config, node_keys, None, Epoch::initial(), LoginGen::next());
+        let (mut client_loop, handle, statuses, sideband) = ClientLoop::new(params);
+        let netmap_cache = client_loop.shared.netmap_cache.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            while let Some(cmd) = client_loop.cmd_rx.recv().await {
+                if let ControlCommand::Logout { done, .. } = cmd {
+                    drop(done.send(respond()));
+                }
+            }
+        });
+        (
+            Self {
+                base_url: config.server_url.clone(),
+                handle,
+                netmap_cache,
                 _tasks: tasks,
             },
             statuses,
@@ -3198,6 +3233,35 @@ mod tests {
         assert!(ni.derp_latency.is_some(), "derp latency must persist too");
         assert_eq!(ni.working_udp, Some(true));
         assert_eq!(ni.mapping_varies_by_dest_ip, Some(true));
+    }
+
+    /// Ten latency measurements with moving RTTs and one unchanged home region must report only
+    /// one change (matching Go `NetInfo.BasicallyEqual`, `tailcfg/tailcfg.go:1224-1245`), while
+    /// still storing the latest latencies for the next real update.
+    #[test]
+    fn set_home_region_ignores_latency_jitter_for_same_home() {
+        let mut carried = CarriedNodeState::default();
+        let mut updates = 0usize;
+        for i in 0..10 {
+            let latency = (10 + i) as f64 / 1000.0;
+            let latencies = BTreeMap::from([("5-v4".to_owned(), latency)]);
+            if carried.set_home_region(region(5), latencies) {
+                updates += 1;
+            }
+        }
+        assert_eq!(
+            updates, 1,
+            "unchanged home region with moving latencies must trigger only the first update"
+        );
+        // Latest latency is retained in carried state for the next outgoing request.
+        let latest = carried
+            .derp_latency
+            .as_ref()
+            .and_then(|m| m.get("5-v4"))
+            .copied();
+        assert_eq!(latest, Some(0.019));
+        // Switching to a different home region triggers an update.
+        assert!(carried.set_home_region(region(7), BTreeMap::from([("7-v4".to_owned(), 0.008)])));
     }
 
     /// Control takes the endpoints of every endpoint update (a non-streaming, non-read-only map

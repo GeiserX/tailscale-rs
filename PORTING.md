@@ -1031,12 +1031,12 @@ No commit is new at this pin, so this list is the previous revision's, carried u
 re-checked: the seven commits in `023255e8a..e2ed43239`. One of them is §A row 147; the rest are here so the next
 revision does not re-derive them.
 
-- **`ipn/ipnlocal`: exceptions to the 4via6 target filter** (`f31cfaec3`) — **not ported.**
+- **`ipn/ipnlocal`: exceptions to the 4via6 target filter** (`f31cfaec3`) — **ported since.**
   Upstream added `TS_4VIA6_ALLOW_LOCAL`, an envknob of IPv4 ranges/prefixes/addresses that
   `viaTargetAllowed` consults *before* its loopback / multicast / unspecified / broadcast / CGNAT /
   link-local refusals, so a deployer can deliberately expose host-scoped addresses through a 4via6
-  subnet router. The filter itself is here: `dial_target` (`ts_forwarder/src/dialer.rs`) refuses those
-  targets for every dialer, and nothing can make an exception. The refusal is the sole check on the
+  subnet router. `dial_target` (`ts_forwarder/src/dialer.rs`) reads the same variable. The proxy
+  dialer makes no exception. The refusal is the sole check on the
   embedded IPv4 target, because the packet filter only ever sees the outer via address.
 - **`control/controlclient`: `mapSession` no longer runs in its own goroutine** (`4b60ec876`) —
   **not applicable**, and worth one sentence of *why* because it touches a swept core package. The
@@ -1318,10 +1318,10 @@ revision does not re-derive them.
   follows the peer, and a change counts from the next packet. Go's rules for flows that are open at a
   change hold here too: a TCP connection goes on, and a UDP or SCTP datagram gets in once this node
   has sent one on that flow while the peer was jailed. That flow state is kept when the mark goes
-  away, so a flow from an earlier jailed time can still count when the peer is jailed again. It is not
-  tied to a peer either: when this node changes from one jailed exit node to another, a datagram from
-  the new one gets in if it matches the addresses and ports of a flow that went out through the old
-  one. A refused SYN gets the shields-up reason.
+  away, so a flow from an earlier jailed time can still count when the peer is jailed again. Unlike
+  Go, each jailed flow is keyed by peer as well as tuple, so when this node changes from one jailed
+  exit node to another, a datagram from the new one does not ride a flow that went out through the
+  old one. A refused SYN gets the shields-up reason.
   One difference: Go lets a SYN to the peerAPI port past either filter (the peerAPI row below), so
   a jailed peer reaches the peerAPI of a Go node, and not of this one. Tests:
   `ts_dataplane/src/tests/jailed.rs` and

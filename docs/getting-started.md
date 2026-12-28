@@ -1,3 +1,8 @@
+---
+title: "Connect a Rust program to a Tailscale tailnet with Tokio"
+description: "Add geiserx_tailscale and Tokio to a Rust project, join a tailnet with an auth key and send UDP packets, or use the tsnet Server facade if you know Go."
+---
+
 # Getting started
 
 The following instructions are for Rust! For other languages, see the language-specific README:
@@ -6,8 +11,14 @@ The following instructions are for Rust! For other languages, see the language-s
 - [Elixir](https://github.com/GeiserX/tailscale-rs/blob/main/ts_elixir/README.md)
 - [Python](https://github.com/GeiserX/tailscale-rs/blob/main/ts_python/README.md)
 
-Add the crate with `cargo add geiserx_tailscale --rename tailscale`, which writes the current
-version into your `Cargo.toml`. The line it adds looks like this:
+Add the crate, and [Tokio](https://docs.rs/tokio), the async runtime it needs:
+
+```bash
+cargo add geiserx_tailscale --rename tailscale
+cargo add tokio --features macros,rt-multi-thread,time
+```
+
+This writes the current versions into your `Cargo.toml`. You can also write the lines yourself:
 
 <!-- x-release-please-start-version -->
 
@@ -15,6 +26,7 @@ version into your `Cargo.toml`. The line it adds looks like this:
 [dependencies]
 # Published as `geiserx_tailscale`; imported as `tailscale`.
 tailscale = { package = "geiserx_tailscale", version = "0.70.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
 <!-- x-release-please-end -->
@@ -24,6 +36,7 @@ tailscale = { package = "geiserx_tailscale", version = "0.70.0" }
 > ```toml
 > [dependencies]
 > tailscale = { package = "geiserx_tailscale", git = "https://github.com/GeiserX/tailscale-rs" }
+> tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 > ```
 
 Either way, you import it as `tailscale` (e.g. `use tailscale::Device;`) — the crate name on
@@ -55,7 +68,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ).await?;
 
     // Bind a UDP socket on this node's tailnet IP, port 1234
-    let sock = dev.udp_bind((dev.ipv4().await?, 1234).into()).await?;
+    let sock = dev.udp_bind((dev.ipv4_addr().await?, 1234).into()).await?;
 
     // Send a packet containing "ping" to 100.64.0.1:5678 once per second
     loop {

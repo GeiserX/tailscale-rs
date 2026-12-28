@@ -65,7 +65,10 @@ async fn direct_dialer_refuses_exit_egress_to_public_dst() {
 
     // The same structural refusal applies to UDP exit egress. `DialedUdp` (the Ok type) does not
     // implement `Debug`, so we match the error out rather than debug-printing the whole `Result`.
-    let err_udp = DirectDialer.dial_udp(FlowClass::ExitNode, dst).await.err();
+    let err_udp = DirectDialer
+        .dial_udp(FlowClass::ExitNode, dst, 0)
+        .await
+        .err();
     assert!(
         matches!(err_udp, Some(DialError::ExitEgressRefused)),
         "DirectDialer must refuse ExitNode UDP egress with ExitEgressRefused, got {err_udp:?}"
@@ -88,7 +91,10 @@ async fn direct_dialer_refuses_exit_dns_udp_no_special_case() {
     // Two public DNS resolvers on port 53; both must be refused as ordinary ExitNode UDP egress.
     for dst in ["8.8.8.8:53", "1.1.1.1:53"] {
         let dst: SocketAddr = dst.parse().unwrap();
-        let err = DirectDialer.dial_udp(FlowClass::ExitNode, dst).await.err();
+        let err = DirectDialer
+            .dial_udp(FlowClass::ExitNode, dst, 0)
+            .await
+            .err();
         assert!(
             matches!(err, Some(DialError::ExitEgressRefused)),
             "DirectDialer must refuse exit-node UDP:53 (DNS) exactly like any other UDP egress \
@@ -202,7 +208,7 @@ async fn proxy_dialer_udp_fails_closed() {
 
     let dst: SocketAddr = "1.1.1.1:53".parse().unwrap();
     // `DialedUdp` (the Ok type) is not `Debug`; match the error out instead of printing `Result`.
-    let err = dialer.dial_udp(FlowClass::ExitNode, dst).await.err();
+    let err = dialer.dial_udp(FlowClass::ExitNode, dst, 0).await.err();
     assert!(
         matches!(err, Some(DialError::ProxyUdpUnsupported)),
         "proxy UDP egress must fail closed with ProxyUdpUnsupported, got {err:?}"

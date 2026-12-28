@@ -58,6 +58,7 @@
 mod all_port;
 mod class;
 mod dialer;
+mod flows;
 mod forwarder;
 mod icmp_ping;
 mod ipv6_reject;
@@ -73,6 +74,7 @@ pub use dialer::{
     DialError, DialedUdp, DirectDialer, ExitDnsDialer, HostExitDialer, ProxyConfig,
     ProxyExitDialer, ProxyScheme, RealDialer,
 };
+pub use flows::FlowLimits;
 pub use forwarder::{Forwarder, PortSpec, RouteUpdater};
 pub use ipv6_reject::reject_ipv6;
 pub use port_gate::{Admit, PortGate};

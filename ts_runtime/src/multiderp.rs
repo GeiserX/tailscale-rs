@@ -33,11 +33,13 @@ use ts_dataplane::drop_oldest::{self, Stamp};
 use ts_derp::RegionId;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_magicsock::{DerpSource, MagicSock, RelayedDisco};
-use ts_transport::{PeerId, UnderlayTransport, UnderlayTransportExt, UnderlayTransportId};
+use ts_transport::{PeerId, UnderlayTransport, UnderlayTransportId};
 
 use crate::{
     Env, Error,
-    dataplane::{DataplaneActor, NewDerpTransport, UnderlayFromDataplane, UnderlayToDataplane},
+    dataplane::{
+        DataplaneActor, Intake, NewDerpTransport, UnderlayFromDataplane, UnderlayToDataplane,
+    },
     derp_latency::DerpLatencyMeasurement,
     peer_tracker::{PeerDb, PeerState},
 };
@@ -539,6 +541,19 @@ impl Redial {
     }
 }
 
+/// When the newest frame for the region was queued, sent or not: Go's `activeDerp.lastWrite`, which
+/// a send sets before the frame waits for the writer (`wgengine/magicsock/derp.go:363,378`).
+fn last_queued(
+    redial: &Redial,
+    from_dataplane: &UnderlayFromDataplane,
+    disco_rx: &drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
+) -> Option<Stamp> {
+    redial
+        .last_write
+        .max(from_dataplane.newest_queued())
+        .max(disco_rx.newest())
+}
+
 /// Whether something queued at `at` has waited too long to be sent, or to keep a region in use.
 fn expired(at: Stamp) -> bool {
     at.at.elapsed() >= DERP_INACTIVE_CLEANUP
@@ -737,8 +752,11 @@ async fn region_worker(
                     continue;
                 }
                 // A failed DERP dial or a broken DERP connection may mean our network conditions
-                // changed: ask DirectManager for a ReSTUN (Go v1.106.0
+                // changed: ask DirectManager for a ReSTUN + latency re-measure (Go v1.106.0
                 // derp/derphttp/derphttp_client.go:1195-1199, wgengine/magicsock/derp.go:586-588).
+                // Do not clear `derp_activity`: Go keeps the home region for 8 s after its last
+                // received frame so a brief blip does not churn the home relay
+                // (`health/health.go:808-827`, `net/netcheck/netcheck.go:1487-1522`).
                 if let Some(env) = &queues.recv_error_env
                     && let Err(pub_err) = env.publish(DerpRecvError { region: id }).await
                 {
@@ -1266,6 +1284,10 @@ trait DerpSession:
         node_key: NodePublicKey,
         msg: &[u8],
     ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send;
+    fn send_pong(
+        &self,
+        payload: [u8; 8],
+    ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send;
 }
 
 impl<Io> DerpSession for ts_derp::Client<Io>
@@ -1300,6 +1322,50 @@ where
     ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send {
         ts_derp::Client::send_one(self, node_key, msg)
     }
+
+    fn send_pong(
+        &self,
+        payload: [u8; 8],
+    ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send {
+        ts_derp::Client::send_pong(self, payload)
+    }
+}
+
+/// How many relayed disco pong replies wait on one connection. When it is full, the oldest one goes,
+/// whoever it is for, as in Go's queue of the region (`wgengine/magicsock/derp.go:329`,
+/// `wgengine/magicsock/magicsock.go:1772-1793`).
+const DERP_REPLY_QUEUE: usize = 32;
+
+/// How many pings of the server wait for their answer while a write is stuck. Go answers each one,
+/// with no limit (`wgengine/magicsock/derp.go:640-648`). This limit is not reached in practice: a
+/// server sends something to an idle client about once a minute (`derp/derp.go:41-44`), and a stuck
+/// write ends after [`DERP_WRITE_TIMEOUT`]. Go's own server sends keep-alives for that, no pings.
+const DERP_PONG_QUEUE: usize = 32;
+
+/// Maximum time a single DERP write may block before the writer task fails the connection so it
+/// can be closed and redialled even if the server keeps sending KeepAlive frames. A connection
+/// whose write timed out is never reused (avoiding partial frames on a live stream).
+const DERP_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Outbound work handed from the region loop to its dedicated writer task, one item in flight at a
+/// time so unsent packets and disco frames remain in the existing drop-oldest queues across stalls
+/// and reconnects (Go `wgengine/magicsock/magicsock.go:1773`, `derp.go:683-709`).
+enum DerpWriteCmd {
+    Packets(Stamp, NodePublicKey, Vec<ts_packet::PacketMut>),
+    Disco(Stamp, NodePublicKey, Vec<Vec<u8>>),
+}
+
+async fn write_with_timeout(
+    fut: impl Future<Output = Result<(), ts_derp::Error>>,
+) -> Result<(), ts_derp::Error> {
+    tokio::time::timeout(DERP_WRITE_TIMEOUT, fut)
+        .await
+        .map_err(|_| {
+            ts_derp::Error::IoFailure(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "DERP write timed out",
+            ))
+        })?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1345,10 +1411,9 @@ where
 
         tracing::trace!("establishing derp connection");
 
-        // Hold the client in an `Arc` so we can both wrap a clone with the PeerId<->NodeKey
-        // lookup (for dataplane traffic) and keep a raw handle for `send_one` (disco frames
-        // addressed directly by node public key, bypassing the PeerId mapping) and post-rebind
-        // pings.
+        // Hold the client in an `Arc` so reads, the dedicated writer task (Go `runDerpReader` +
+        // `runDerpWriter`), and post-rebind pings can run concurrently without a stalled write
+        // blocking the 120 s read deadline or rebind handling.
         let client = Arc::new(dial().await?);
         // The handshake read the server's first frame: this run worked, so the next failure backs
         // off from the bottom of the schedule even if a later inner-loop redial fails (Go
@@ -1356,13 +1421,73 @@ where
         *ever_connected = true;
         redial.connected_at = Some(tokio::time::Instant::now());
         let mut is_home = *home_derp_rx.borrow_and_update();
-        if is_home {
+
+        // Dedicated writer task aborted automatically on drop (whether this function exits on
+        // read timeout, rebind close, writer error, or shutdown cancellation).
+        //
+        // At most one packet/disco batch is in flight to the writer task (`writer_ready`); all
+        // remaining outbound frames stay in `from_dataplane` and `disco_rx`, which drop the oldest
+        // under backpressure and survive reconnects. `NotePreferred` has a `watch` slot and the
+        // answers to server pings a short queue, so neither blocks the read loop or waits behind
+        // data.
+        let (preferred_tx, mut preferred_rx) = watch::channel(is_home.then_some(true));
+        let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<[u8; 8]>(DERP_PONG_QUEUE);
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<DerpWriteCmd>(1);
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let writer_client = client.clone();
+        let mut writer_task = AbortOnDrop(tokio::spawn(async move {
             // Go v1.106.0 derp/derphttp/derphttp_client.go:482-487,643-648:
             // inform the server right after handshake when this region is our preferred home.
-            client.note_preferred(true).await?;
-        }
-        let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
+            let initial_pref = *preferred_rx.borrow_and_update();
+            if let Some(pref) = initial_pref {
+                write_with_timeout(writer_client.note_preferred(pref)).await?;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = preferred_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        let next_pref = *preferred_rx.borrow_and_update();
+                        if let Some(pref) = next_pref {
+                            write_with_timeout(writer_client.note_preferred(pref)).await?;
+                        }
+                    }
+                    payload = pong_rx.recv() => {
+                        let Some(payload) = payload else {
+                            return Ok(());
+                        };
+                        write_with_timeout(writer_client.send_pong(payload)).await?;
+                    }
+                    cmd = writer_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            return Ok(());
+                        };
+                        match cmd {
+                            DerpWriteCmd::Packets(at, key, pkts) => {
+                                if !expired(at) {
+                                    write_with_timeout(writer_client.send([(key, pkts)])).await?;
+                                }
+                            }
+                            DerpWriteCmd::Disco(at, key, frames) => {
+                                if !expired(at) {
+                                    for frame in frames {
+                                        write_with_timeout(writer_client.send_one(key, &frame)).await?;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = done_tx.try_send(());
+                    }
+                }
+            }
+        }));
+        let mut writer_ready = true;
+        let mut write_turn = WriteTurn::Data;
+        let mut pending_replies = ReplyQueue::default();
 
+        let mut intake = Intake::new(to_dataplane.clone());
         let mut rebind_ping: Option<AbortOnDrop<Result<(), ts_derp::Error>>> = None;
         let mut rebind_ping_needed = false;
 
@@ -1373,13 +1498,31 @@ where
             // does not keep this node connected to it (wgengine/magicsock/derp.go:997-1027).
             // The handshake can take that long too: then this closes at once, unless something newer
             // is queued.
-            let inactivity_timeout = redial
-                .last_write
+            let has_reply = !pending_replies.is_empty();
+            let has_disco = disco_rx.newest().is_some();
+            let has_data = from_dataplane.newest_queued().is_some();
+            // As in Go, the time counts from when a frame was queued, also for one that waits
+            // behind a stuck write: the region closes then, and does not wait for the write.
+            let inactivity_timeout = last_queued(redial, from_dataplane, disco_rx)
                 .filter(|_| !*home_derp_rx.borrow())
                 .map(|at| at.at + DERP_INACTIVE_CLEANUP);
 
+            let allow_reply = writer_ready
+                && allow_write(WriteTurn::Reply, write_turn, has_reply, has_disco, has_data);
+            let allow_disco = writer_ready
+                && allow_write(WriteTurn::Disco, write_turn, has_reply, has_disco, has_data);
+            let allow_data = writer_ready
+                && allow_write(WriteTurn::Data, write_turn, has_reply, has_disco, has_data);
+
             tokio::select! {
-                event = client.recv_event() => {
+                // While the dataplane has no room this reads nothing, so the server and its TCP
+                // connection hold what comes, control frames included, as in Go
+                // (wgengine/magicsock/derp.go:629-639). Everything else here goes on.
+                event = intake.read(client.recv_event()) => {
+                    let Some(event) = event else {
+                        tracing::error!(parent: &span, "underlay receive channel closed");
+                        break;
+                    };
                     match event? {
                         ts_derp::RecvEvent::PeerGone { peer, reason } => {
                             // Go v1.106.0 wgengine/magicsock/derp.go:652-666: log according to
@@ -1419,6 +1562,12 @@ where
                                 );
                             }
                         }
+                        ts_derp::RecvEvent::Ping(payload) => {
+                            // Best effort, as in Go (wgengine/magicsock/derp.go:640-648).
+                            if pong_tx.try_send(payload).is_err() {
+                                tracing::debug!(parent: &span, "too many server pings to answer");
+                            }
+                        }
                         ts_derp::RecvEvent::Packet(derp_node_src, pkt) => {
                             let Some(peer_id) = peer_id_for_node_key(peer_db, derp_node_src) else {
                                 continue;
@@ -1449,8 +1598,9 @@ where
                             // the one the ping arrived on — upstream answers on the same DERP address.
                             for (to, frame) in replies {
                                 tracing::trace!(parent: &span, %peer_id, "relaying disco reply over derp");
-                                redial.wrote(Stamp::now());
-                                client.send_one(to, &frame).await?;
+                                let now = Stamp::now();
+                                redial.wrote(now);
+                                pending_replies.push(now, to, frame);
                             }
 
                             if data.is_empty() {
@@ -1459,15 +1609,31 @@ where
 
                             tracing::trace!(parent: &span, %peer_id, len = data.len(), "packet from derp server");
 
-                            let Ok(()) = to_dataplane.send((peer_id, data)) else {
+                            if !intake.push((peer_id, None, data)) {
                                 tracing::error!(parent: &span, "underlay receive channel closed");
                                 break;
-                            };
+                            }
                         }
                     }
                 },
 
-                disco = disco_rx.recv_queued() => {
+                done = done_rx.recv(), if !writer_ready => {
+                    if done.is_some() {
+                        writer_ready = true;
+                    }
+                },
+
+                () = std::future::ready(()), if allow_reply => {
+                    if let Some((at, to, frame)) = pending_replies.pop()
+                        && !expired(at)
+                    {
+                        writer_ready = false;
+                        write_turn = WriteTurn::Reply.next();
+                        drop(writer_tx.try_send(DerpWriteCmd::Disco(at, to, vec![frame])));
+                    }
+                },
+
+                disco = disco_rx.recv_queued(), if allow_disco => {
                     let Some((at, (node_key, frames))) = disco else {
                         tracing::warn!(parent: &span, "disco relay queue closed");
                         break;
@@ -1478,13 +1644,13 @@ where
                     }
                     tracing::trace!(parent: &span, "relaying disco frame over derp");
                     redial.wrote(at);
-                    for frame in frames {
-                        client.send_one(node_key, &frame).await?;
-                    }
+                    writer_ready = false;
+                    write_turn = WriteTurn::Disco.next();
+                    drop(writer_tx.try_send(DerpWriteCmd::Disco(at, node_key, frames)));
                 },
 
-                from_net = from_dataplane.recv_queued() => {
-                    let Some((at, from_net)) = from_net else {
+                from_net = from_dataplane.recv_queued(), if allow_data => {
+                    let Some((at, (peer_id, pkts))) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
                         break;
                     };
@@ -1492,17 +1658,21 @@ where
                     if expired(at) {
                         continue;
                     }
-                    tracing::trace!(parent: &span, peer = %from_net.0, packets = from_net.1.len(), "packets to derp server");
+                    tracing::trace!(parent: &span, peer = %peer_id, packets = pkts.len(), "packets to derp server");
 
-                    from_dataplane.note_sent(from_net.0, &from_net.1);
+                    from_dataplane.note_sent(peer_id, &pkts);
                     redial.wrote(at);
-                    transport.send([from_net]).await?;
+                    if let Some(key) = ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(&PeerDbLookup(peer_db), peer_id) {
+                        writer_ready = false;
+                        write_turn = WriteTurn::Data.next();
+                        drop(writer_tx.try_send(DerpWriteCmd::Packets(at, key, pkts)));
+                    }
                 },
 
                 _ = option_timeout(inactivity_timeout) => {
+                    // A frame queued during the wait moves the deadline.
                     if !*home_derp_rx.borrow()
-                        && from_dataplane.newest_queued().is_none()
-                        && disco_rx.newest().is_none()
+                        && last_queued(redial, from_dataplane, disco_rx).is_none_or(expired)
                     {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
                         break;
@@ -1516,7 +1686,19 @@ where
                         is_home = new_home;
                         // Go v1.106.0 wgengine/magicsock/derp.go:291-293,
                         // derp/derphttp/derphttp_client.go:1154-1169.
-                        client.note_preferred(is_home).await?;
+                        preferred_tx.send_replace(Some(is_home));
+                    }
+                },
+
+                writer_res = &mut writer_task.0 => {
+                    match writer_res {
+                        Ok(Ok(())) => break,
+                        Ok(Err(e)) => return Err(e),
+                        Err(e) => {
+                            return Err(ts_derp::Error::IoFailure(std::io::Error::other(format!(
+                                "derp writer task failed: {e}"
+                            ))));
+                        }
                     }
                 },
 
@@ -1530,8 +1712,9 @@ where
                         break;
                     }
                     // Local IP is still on the default-route interface (or interface state is
-                    // unavailable): verify liveness with a 3 s DERP ping while `transport.recv`
-                    // keeps reading frames (Go v1.106.0 derp.go:928-939). A ping already in
+                    // unavailable): verify liveness with a 3 s DERP ping (Go v1.106.0
+                    // derp.go:928-939). The branch above reads the answer. As in Go, a connection
+                    // that waits for the dataplane all that time closes too. A ping already in
                     // flight from an earlier rebind is kept, not restarted, so a burst of rebinds
                     // never pushes a dead connection's close past 3 s after the first one; record
                     // that a newer rebind arrived so we probe again if the earlier ping succeeds.
@@ -1590,6 +1773,75 @@ where
         // the region (`closeDerpLocked`), so only home, or a new send, dials it again. A lost
         // connection returns an error instead and keeps `last_write`.
         redial.last_write = None;
+    }
+}
+
+/// Which of the three outbound write sources gets the next turn when more than one has work
+/// queued, so neither relayed disco replies nor our own outbound disco frames can crowd out relay
+/// data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteTurn {
+    Reply,
+    Disco,
+    Data,
+}
+
+impl WriteTurn {
+    fn next(self) -> Self {
+        match self {
+            Self::Reply => Self::Disco,
+            Self::Disco => Self::Data,
+            Self::Data => Self::Reply,
+        }
+    }
+}
+
+/// Whether `kind` may take the free writer slot this iteration.
+///
+/// When none of the three queues currently holds work, both async receivers (`Disco` and `Data`)
+/// stay enabled in `select!`. When at least one queue holds work, the first ready kind in cyclic
+/// order starting from `next` takes the slot.
+fn allow_write(
+    kind: WriteTurn,
+    next: WriteTurn,
+    has_reply: bool,
+    has_disco: bool,
+    has_data: bool,
+) -> bool {
+    if !has_reply && !has_disco && !has_data {
+        return kind != WriteTurn::Reply;
+    }
+    let ready = |k: WriteTurn| match k {
+        WriteTurn::Reply => has_reply,
+        WriteTurn::Disco => has_disco,
+        WriteTurn::Data => has_data,
+    };
+    let winner = [next, next.next(), next.next().next()]
+        .into_iter()
+        .find(|&k| ready(k));
+    winner == Some(kind)
+}
+
+/// The relayed disco pong replies that wait for their turn on one connection.
+#[derive(Default)]
+struct ReplyQueue {
+    entries: std::collections::VecDeque<(Stamp, NodePublicKey, Vec<u8>)>,
+}
+
+impl ReplyQueue {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push(&mut self, at: Stamp, to: NodePublicKey, frame: Vec<u8>) {
+        if self.entries.len() >= DERP_REPLY_QUEUE {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((at, to, frame));
+    }
+
+    fn pop(&mut self) -> Option<(Stamp, NodePublicKey, Vec<u8>)> {
+        self.entries.pop_front()
     }
 }
 
@@ -2855,6 +3107,7 @@ mod tests {
                 name: "r".to_string(),
                 code: "r".to_string(),
                 no_measure_no_home: false,
+                avoid: false,
             },
             servers,
         }
@@ -3930,6 +4183,10 @@ mod tests {
                 ts_packet::PacketMut::from(&[4u8; 32][..]),
             ))
         }
+
+        async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
     }
 
     /// What a dial of [`redial_region`] does.
@@ -3990,6 +4247,179 @@ mod tests {
             tokio::time::sleep(span).await;
             std::iter::from_fn(|| self.dials.try_recv().ok()).collect()
         }
+    }
+
+    /// A server that always has another frame of 512 KiB for us, up to 100, and says when a session
+    /// ends.
+    struct FloodSession {
+        frames: Arc<std::sync::atomic::AtomicUsize>,
+        from: NodePublicKey,
+        chatty: ChattySession,
+    }
+
+    const FLOOD_FRAME: usize = 512 * 1024;
+
+    impl UnderlayTransport for FloodSession {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            self.chatty.send(packet_batch).await
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            self.chatty.recv().await
+        }
+    }
+
+    impl DerpSession for FloodSession {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        /// The next frame that is read brings the answer.
+        async fn ping(&self, timeout: Duration) -> Result<(), ts_derp::Error> {
+            let read = || self.frames.load(std::sync::atomic::Ordering::SeqCst);
+            let before = read();
+            tokio::time::timeout(timeout, async {
+                while read() == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| ts_derp::Error::IoFailure(std::io::ErrorKind::TimedOut.into()))
+        }
+
+        async fn send_one(&self, to: NodePublicKey, msg: &[u8]) -> Result<(), ts_derp::Error> {
+            self.chatty.send_one(to, msg).await
+        }
+
+        async fn send_pong(&self, _: [u8; 8]) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            let n = self
+                .frames
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= 100 {
+                std::future::pending::<()>().await;
+            }
+            let mut frame = vec![4u8; FLOOD_FRAME];
+            frame[8..16].copy_from_slice(&n.to_be_bytes());
+            Ok(ts_derp::RecvEvent::Packet(self.from, frame.into()))
+        }
+    }
+
+    /// While the dataplane takes nothing, a connection reads no frames past the limit, so its server
+    /// has to wait. It goes on sending packets and disco frames, and it can be closed. All that it
+    /// read arrives in order when the dataplane is back, and then it reads on. What waited holds
+    /// nothing once the connection is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_derp_connection_waits_for_the_dataplane_and_still_sends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, mut received) = UnderlayToDataplane::for_test(activity);
+        let (_home, mut home_rx) = watch::channel(true);
+        let (rebind, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_link, mut link_rx) = watch::channel(Link::UP);
+        let (disco, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let (closed, mut closes) = mpsc::unbounded_channel();
+        let from = NodeKeyPair::new().public;
+        let mut peer_db = PeerDb::default();
+        let peer = peer_db.upsert(&relay_peer(from));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let read = frames.clone();
+        let task = tokio::spawn(async move {
+            run_derp_once_with(
+                region_id(7),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut link_rx,
+                &mut false,
+                &mut Redial::default(),
+                &RwLock::new(Some(Arc::new(peer_db))),
+                &RwLock::new(None),
+                &RwLock::new(HashMap::new()),
+                &AtomicBool::new(false),
+                || {
+                    let session = FloodSession {
+                        frames: frames.clone(),
+                        from,
+                        chatty: ChattySession {
+                            lost: false,
+                            send: Duration::ZERO,
+                            sent: sent_tx.clone(),
+                            closed: closed.clone(),
+                        },
+                    };
+                    async move { Ok(session) }
+                },
+            )
+            .await
+        });
+        let settle = async || tokio::time::sleep(Duration::from_secs(1)).await;
+        let fits = ts_dataplane::async_tokio::UNDERLAY_INPUT_BYTES / FLOOD_FRAME;
+
+        settle().await;
+        assert_eq!(read.load(Ordering::SeqCst), fits + 1);
+        for n in 0..3 {
+            let packet = PacketMut::from(&[n][..]);
+            route.send((peer, vec![packet])).unwrap();
+            disco.send((from, vec![vec![n]])).unwrap();
+            settle().await;
+            let sent: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+            assert_eq!(sent.len(), 2);
+            assert!(sent.contains(&Sent::Packet(n)) && sent.contains(&Sent::Disco(n)));
+        }
+        assert_eq!(read.load(Ordering::SeqCst), fits + 1);
+
+        for expected in 0..5 * fits {
+            let (from, _, packets) = received.recv().await.unwrap();
+            let n = usize::from_be_bytes(packets[0][8..16].try_into().unwrap());
+            assert_eq!((from, packets.len(), n), (peer, 1, expected));
+        }
+        settle().await;
+        assert_eq!(read.load(Ordering::SeqCst), 6 * fits + 1);
+
+        // A ping after a network change needs the reader for its answer. The connection stays if the
+        // dataplane takes a packet in time. If it takes none for 3 s, the connection closes, as in Go.
+        rebind.send_replace(RebindSignal::now(None));
+        settle().await;
+        received.recv().await.unwrap();
+        tokio::time::sleep(2 * REBIND_PING_TIMEOUT).await;
+        assert!(closes.try_recv().is_err());
+        rebind.send_replace(RebindSignal::now(None));
+        tokio::time::sleep(REBIND_PING_TIMEOUT - Duration::from_millis(100)).await;
+        assert!(closes.try_recv().is_err());
+        settle().await;
+        assert!(closes.try_recv().is_ok());
+
+        // The network is gone from under the connection, which waits: it closes and a new one reads.
+        assert!(closes.try_recv().is_err());
+        rebind.send_replace(RebindSignal::now(Some(vec!["192.0.2.1".parse().unwrap()])));
+        settle().await;
+        assert!(closes.try_recv().is_ok());
+
+        task.abort();
+        let mut left = 0;
+        while received.recv().await.is_some() {
+            left += 1;
+        }
+        assert_eq!(left, fits);
     }
 
     fn redial_region(dial: Dial) -> RedialRegion {
@@ -4550,6 +4980,10 @@ mod tests {
 
         async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
             std::future::pending().await
+        }
+
+        async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+            Ok(())
         }
     }
 
@@ -5333,6 +5767,10 @@ mod tests {
         ) -> Result<(), ts_derp::Error> {
             Ok(())
         }
+
+        async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
     }
 
     /// Connecting as home sends `NotePreferred(true)` right after handshake, and subsequent
@@ -5819,6 +6257,10 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+            Ok(())
         }
     }
 
@@ -7021,6 +7463,1444 @@ mod tests {
                 .expect("closing dataplane queue during offline pause must exit worker")
                 .unwrap();
         }
+    }
+
+    /// A blocked DERP write (simulating a full TCP send buffer to a non-reading server) must not
+    /// stall the 120 s read deadline, rebind handling, or clean shutdown (no leaked writer task).
+    #[tokio::test(start_paused = true)]
+    async fn blocked_derp_write_does_not_stall_read_deadline_rebind_or_shutdown() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct StallingDerp {
+            local_addr: Option<SocketAddr>,
+            write_started: Arc<tokio::sync::Notify>,
+            write_dropped: Arc<AtomicBool>,
+        }
+
+        impl UnderlayTransport for StallingDerp {
+            type PeerKey = NodePublicKey;
+            type Error = ts_derp::Error;
+
+            async fn send(
+                &self,
+                _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+            ) -> Result<(), Self::Error> {
+                struct DropFlag(Arc<AtomicBool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _guard = DropFlag(self.write_dropped.clone());
+                self.write_started.notify_one();
+                std::future::pending().await
+            }
+
+            async fn recv(
+                &self,
+            ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+                std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                    .await
+            }
+        }
+
+        impl DerpSession for StallingDerp {
+            fn local_addr(&self) -> Option<SocketAddr> {
+                self.local_addr
+            }
+
+            async fn ping(&self, timeout: Duration) -> Result<(), ts_derp::Error> {
+                tokio::time::sleep(timeout).await;
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ping timed out").into())
+            }
+
+            async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "read timed out").into())
+            }
+
+            async fn send_one(
+                &self,
+                _node_key: NodePublicKey,
+                _msg: &[u8],
+            ) -> Result<(), ts_derp::Error> {
+                struct DropFlag(Arc<AtomicBool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _guard = DropFlag(self.write_dropped.clone());
+                self.write_started.notify_one();
+                std::future::pending().await
+            }
+
+            async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+        }
+
+        // Subtest 1: blocked write does not stall the 120 s read deadline and triggers redial.
+        {
+            let (_config_tx, config_rx) = watch::channel(RegionConfig {
+                region: Some(region_on(9, "a.example")),
+                withdrawals: 0,
+                keys: Arc::new(NodeKeyPair::new()),
+                changed_at: None,
+            });
+            let (_home_tx, home_rx) = watch::channel(true);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+            let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+            let (disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            let (_net_tx, net_rx) = watch::channel(Link {
+                up: true,
+                back_at: None,
+                lost_at: None,
+            });
+            let peer_db: Arc<RwLock<Option<Arc<PeerDb>>>> = Arc::new(RwLock::new(None));
+            let direct_sock: Arc<RwLock<Option<Arc<MagicSock>>>> = Arc::new(RwLock::new(None));
+            let observed: Arc<RwLock<HashMap<PeerId, RegionId>>> =
+                Arc::new(RwLock::new(HashMap::new()));
+            let connected = Arc::new(AtomicBool::new(false));
+            let dials = Arc::new(AtomicUsize::new(0));
+            let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+            let write_started = Arc::new(tokio::sync::Notify::new());
+            let write_dropped = Arc::new(AtomicBool::new(false));
+
+            // Queue a disco frame so the writer blocks immediately on the first connection.
+            drop(disco_tx.send((
+                ts_keys::NodePrivateKey::random().public_key(),
+                vec![vec![1, 2, 3]],
+            )));
+
+            let dials_c = dials.clone();
+            let ws_c = write_started.clone();
+            let wd_c = write_dropped.clone();
+            let task = tokio::spawn(region_worker(
+                region_id(9),
+                RegionQueues {
+                    config: config_rx,
+                    spawned_after: 0,
+                    shutdown: shutdown_rx,
+                    up: {
+                        // Move up into RegionQueues.
+                        let _ = &mut up;
+                        up
+                    },
+                    down,
+                    home_derp: home_rx,
+                    disco: disco_rx,
+                    recv_error_env: None,
+                    rebind_check: watch::channel(RebindSignal::default()).1,
+                    network_up: net_rx,
+                    ever_connected: false,
+                    redial: Redial::default(),
+                },
+                async move |_region: &DerpRegion,
+                            _keys: &NodeKeyPair,
+                            queues: &mut RegionQueues| {
+                    let n = dials_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = dial_tx.send(n);
+                    let ws = ws_c.clone();
+                    let wd = wd_c.clone();
+                    run_derp_once_with(
+                        region_id(9),
+                        &queues.down,
+                        &mut queues.up,
+                        &mut queues.home_derp,
+                        &mut queues.disco,
+                        &mut queues.rebind_check,
+                        &mut queues.network_up,
+                        &mut queues.ever_connected,
+                        &mut queues.redial,
+                        &peer_db,
+                        &direct_sock,
+                        &observed,
+                        &connected,
+                        || {
+                            let ws = ws.clone();
+                            let wd = wd.clone();
+                            async move {
+                                Ok(StallingDerp {
+                                    local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                    write_started: ws,
+                                    write_dropped: wd,
+                                })
+                            }
+                        },
+                    )
+                    .await
+                },
+            ));
+
+            assert_eq!(dial_rx.recv().await, Some(1));
+            write_started.notified().await;
+
+            // Advance past the 120 s read deadline: the stalled connection must close and redial.
+            tokio::time::advance(Duration::from_secs(125)).await;
+            let second_dial = tokio::time::timeout(Duration::from_secs(10), dial_rx.recv())
+                .await
+                .expect("stalled DERP write must not prevent 120 s read timeout and redial");
+            assert_eq!(second_dial, Some(2));
+            assert!(
+                write_dropped.load(Ordering::SeqCst),
+                "blocked writer task must be aborted on reconnect"
+            );
+
+            shutdown_tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("shutdown must not hang on blocked write")
+                .unwrap();
+        }
+
+        // Subtest 2: blocked write does not delay rebind close and immediate redial.
+        {
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+            let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+            let (_home_tx, mut home_rx) = watch::channel(true);
+            let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+            let (_net_tx, mut net_rx) = watch::channel(Link {
+                up: true,
+                back_at: None,
+                lost_at: None,
+            });
+            let mut ever_connected = false;
+            let mut redial = Redial::default();
+            let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+            let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+            let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+            let connected = AtomicBool::new(false);
+            let write_started = Arc::new(tokio::sync::Notify::new());
+            let write_dropped = Arc::new(AtomicBool::new(false));
+            let dials = Arc::new(AtomicUsize::new(0));
+            let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+
+            drop(disco_tx.send((
+                ts_keys::NodePrivateKey::random().public_key(),
+                vec![vec![9, 9]],
+            )));
+
+            let ws = write_started.clone();
+            let wd = write_dropped.clone();
+            let dials_c = dials.clone();
+            let run = run_derp_once_with(
+                region_id(9),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut net_rx,
+                &mut ever_connected,
+                &mut redial,
+                &peer_db,
+                &direct_sock,
+                &observed,
+                &connected,
+                || {
+                    let n = dials_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = dial_tx.send(n);
+                    let ws = ws.clone();
+                    let wd = wd.clone();
+                    async move {
+                        Ok(StallingDerp {
+                            local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                            write_started: ws,
+                            write_dropped: wd,
+                        })
+                    }
+                },
+            );
+            tokio::pin!(run);
+
+            tokio::select! {
+                res = &mut run => panic!("run ended before rebind: {res:?}"),
+                () = write_started.notified() => {}
+            }
+            assert_eq!(dial_rx.recv().await, Some(1));
+
+            // Rebind with a different local IP -> must close and redial immediately, not wait 120 s.
+            rebind_tx.send_replace(RebindSignal {
+                at: Some(Stamp::now()),
+                local_ips: Some(vec!["198.51.100.2".parse().unwrap()]),
+            });
+            let redialed = tokio::select! {
+                res = &mut run => panic!("run ended unexpectedly: {res:?}"),
+                got = tokio::time::timeout(Duration::from_secs(1), dial_rx.recv()) => {
+                    got.expect("rebind signal must close and redial immediately even while write is blocked")
+                }
+            };
+            assert_eq!(redialed, Some(2));
+            // Let the aborted writer task run its drop on the executor.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                write_dropped.load(Ordering::SeqCst),
+                "blocked writer task must be aborted on rebind close"
+            );
+        }
+    }
+
+    /// Under a stalled write: (1) pushing 100 disco frames drops the oldest and keeps the newest
+    /// (matching Go `magicsock.go:1773`), and (2) pushing 5 frames then resetting the connection
+    /// delivers the unsent frames on the next connection (matching Go `derp.go:683-709`).
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_keeps_newest_disco_frames_and_preserves_unsent_on_reset() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct GatedDerp {
+            gate: Arc<tokio::sync::Notify>,
+            block_first: Arc<AtomicBool>,
+            started: Arc<tokio::sync::Notify>,
+            sent: Arc<std::sync::Mutex<Vec<u8>>>,
+            fail_read: Arc<tokio::sync::Notify>,
+        }
+
+        impl UnderlayTransport for GatedDerp {
+            type PeerKey = NodePublicKey;
+            type Error = ts_derp::Error;
+
+            async fn send(
+                &self,
+                _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            async fn recv(
+                &self,
+            ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+                std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                    .await
+            }
+        }
+
+        impl DerpSession for GatedDerp {
+            fn local_addr(&self) -> Option<SocketAddr> {
+                None
+            }
+
+            async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+                self.fail_read.notified().await;
+                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset").into())
+            }
+
+            async fn send_one(
+                &self,
+                _node_key: NodePublicKey,
+                msg: &[u8],
+            ) -> Result<(), ts_derp::Error> {
+                if self.block_first.swap(false, Ordering::SeqCst) {
+                    self.started.notify_one();
+                    self.gate.notified().await;
+                }
+                self.sent.lock().unwrap().push(msg[0]);
+                Ok(())
+            }
+
+            async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+        }
+
+        // Part 1: 100 disco frames while write is stalled -> drops oldest, keeps newest (100).
+        {
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+            let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+            let (_home_tx, mut home_rx) = watch::channel(true);
+            let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+            let (_net_tx, mut net_rx) = watch::channel(Link {
+                up: true,
+                back_at: None,
+                lost_at: None,
+            });
+            let mut ever_connected = false;
+            let mut redial = Redial::default();
+            let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+            let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+            let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+            let connected = AtomicBool::new(false);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let block_first = Arc::new(AtomicBool::new(true));
+            let started = Arc::new(tokio::sync::Notify::new());
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fail_read = Arc::new(tokio::sync::Notify::new());
+            let peer = ts_keys::NodePrivateKey::random().public_key();
+
+            // First frame triggers the stall.
+            drop(disco_tx.send((peer, vec![vec![0]])));
+
+            let run = run_derp_once_with(
+                region_id(9),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut net_rx,
+                &mut ever_connected,
+                &mut redial,
+                &peer_db,
+                &direct_sock,
+                &observed,
+                &connected,
+                || {
+                    let g = gate.clone();
+                    let bf = block_first.clone();
+                    let st = started.clone();
+                    let se = sent.clone();
+                    let fr = fail_read.clone();
+                    async move {
+                        Ok(GatedDerp {
+                            gate: g,
+                            block_first: bf,
+                            started: st,
+                            sent: se,
+                            fail_read: fr,
+                        })
+                    }
+                },
+            );
+            tokio::pin!(run);
+
+            tokio::select! {
+                res = &mut run => panic!("ended early: {res:?}"),
+                () = started.notified() => {}
+            }
+
+            // Push 100 frames while frame 0 is stalled in the writer.
+            for i in 1u8..=100 {
+                drop(disco_tx.send((peer, vec![vec![i]])));
+            }
+            // Let the select loop poll while stalled.
+            tokio::select! {
+                res = &mut run => panic!("ended early: {res:?}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+
+            // Unblock the writer and let queued frames drain.
+            gate.notify_one();
+            tokio::select! {
+                res = &mut run => panic!("ended early: {res:?}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+
+            let got = sent.lock().unwrap().clone();
+            assert_eq!(
+                got.last().copied(),
+                Some(100),
+                "stalled write must drop oldest and keep the newest disco frame (100), got {got:?}"
+            );
+        }
+
+        // Part 2: 5 frames then a connection reset -> unsent frames go out on the next connection.
+        {
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+            let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+            let (_home_tx, mut home_rx) = watch::channel(true);
+            let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+            let (_net_tx, mut net_rx) = watch::channel(Link {
+                up: true,
+                back_at: None,
+                lost_at: None,
+            });
+            let mut ever_connected = false;
+            let mut redial = Redial::default();
+            let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+            let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+            let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+            let connected = AtomicBool::new(false);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let block_first = Arc::new(AtomicBool::new(true));
+            let started = Arc::new(tokio::sync::Notify::new());
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fail_read = Arc::new(tokio::sync::Notify::new());
+            let dials = Arc::new(AtomicUsize::new(0));
+            let peer = ts_keys::NodePrivateKey::random().public_key();
+
+            drop(disco_tx.send((peer, vec![vec![1]])));
+
+            {
+                let run = run_derp_once_with(
+                    region_id(9),
+                    &down,
+                    &mut up,
+                    &mut home_rx,
+                    &mut disco_rx,
+                    &mut rebind_rx,
+                    &mut net_rx,
+                    &mut ever_connected,
+                    &mut redial,
+                    &peer_db,
+                    &direct_sock,
+                    &observed,
+                    &connected,
+                    || {
+                        let n = dials.fetch_add(1, Ordering::SeqCst);
+                        let g = gate.clone();
+                        // Only the first connection blocks.
+                        let bf = if n == 0 {
+                            block_first.clone()
+                        } else {
+                            Arc::new(AtomicBool::new(false))
+                        };
+                        let st = started.clone();
+                        let se = sent.clone();
+                        let fr = fail_read.clone();
+                        async move {
+                            Ok(GatedDerp {
+                                gate: g,
+                                block_first: bf,
+                                started: st,
+                                sent: se,
+                                fail_read: fr,
+                            })
+                        }
+                    },
+                );
+                tokio::pin!(run);
+
+                tokio::select! {
+                    res = &mut run => panic!("ended early: {res:?}"),
+                    () = started.notified() => {}
+                }
+
+                // Queue frames 2..=5 while frame 1 is stalled on connection 1.
+                for i in 2u8..=5 {
+                    drop(disco_tx.send((peer, vec![vec![i]])));
+                }
+                tokio::select! {
+                    res = &mut run => panic!("ended early: {res:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+
+                // Trigger connection 1 reset; run_derp_once_with returns Err(ConnectionReset).
+                fail_read.notify_one();
+                let err = (&mut run).await;
+                assert!(err.is_err(), "connection reset must end run 1");
+            }
+
+            // Now dial connection 2 on the same disco_rx: frames 2..=5 must all go out!
+            let run2 = run_derp_once_with(
+                region_id(9),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut net_rx,
+                &mut ever_connected,
+                &mut redial,
+                &peer_db,
+                &direct_sock,
+                &observed,
+                &connected,
+                || {
+                    let g = gate.clone();
+                    let st = started.clone();
+                    let se = sent.clone();
+                    let fr = fail_read.clone();
+                    async move {
+                        Ok(GatedDerp {
+                            gate: g,
+                            block_first: Arc::new(AtomicBool::new(false)),
+                            started: st,
+                            sent: se,
+                            fail_read: fr,
+                        })
+                    }
+                },
+            );
+            tokio::pin!(run2);
+            tokio::select! {
+                res = &mut run2 => panic!("run2 ended early: {res:?}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+
+            let got = sent.lock().unwrap().clone();
+            assert_eq!(
+                got,
+                vec![2, 3, 4, 5],
+                "unsent frames from connection 1 must be delivered on connection 2"
+            );
+        }
+    }
+
+    /// A connection whose writes wait for a permit of `gate`. It reads the given events, then
+    /// nothing, and counts how often the region loop asks for the next one.
+    struct GatedWriter {
+        gate: Arc<tokio::sync::Semaphore>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        events: Arc<std::sync::Mutex<std::collections::VecDeque<ts_derp::RecvEvent>>>,
+        pongs: Arc<std::sync::Mutex<Vec<[u8; 8]>>>,
+    }
+
+    impl UnderlayTransport for GatedWriter {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn recv(
+            &self,
+        ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                .await
+        }
+    }
+
+    impl DerpSession for GatedWriter {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = self.events.lock().unwrap().pop_front();
+            match next {
+                Some(event) => Ok(event),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send_one(
+            &self,
+            _node_key: NodePublicKey,
+            _msg: &[u8],
+        ) -> Result<(), ts_derp::Error> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.acquire().await.unwrap().forget();
+            Ok(())
+        }
+
+        async fn send_pong(&self, payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+            self.pongs.lock().unwrap().push(payload);
+            Ok(())
+        }
+    }
+
+    /// Run a region that is not the home and whose first write never ends. A second frame is queued
+    /// after 30 s, and with `fed` another one every 30 s from then on. Returns after how many
+    /// seconds its connection closed, with the error if it ended with one. Its loop must stay quiet all the time.
+    async fn stuck_region(fed: bool) -> (u64, Result<(), ts_derp::Error>) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(false);
+        let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+
+        let run = run_derp_once_with(
+            region_id(9),
+            &down,
+            &mut up,
+            &mut home_rx,
+            &mut disco_rx,
+            &mut rebind_rx,
+            &mut net_rx,
+            &mut ever_connected,
+            &mut redial,
+            &peer_db,
+            &direct_sock,
+            &observed,
+            &connected,
+            async || {
+                Ok(GatedWriter {
+                    gate: gate.clone(),
+                    writes: writes.clone(),
+                    reads: reads.clone(),
+                    events: Arc::default(),
+                    pongs: Arc::default(),
+                })
+            },
+        );
+        tokio::pin!(run);
+
+        let queue = || {
+            let to = ts_keys::NodePrivateKey::random().public_key();
+            drop(disco_tx.send((to, vec![vec![1, 2, 3]])));
+        };
+        queue();
+        while writes.load(Ordering::SeqCst) == 0 {
+            tokio::select! {
+                biased;
+                res = &mut run => panic!("ended early: {res:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+
+        for second in 1..=300 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if second == 30 || (fed && second % 30 == 0) {
+                queue();
+            }
+            let before = reads.load(Ordering::SeqCst);
+            for _ in 0..20 {
+                tokio::select! {
+                    biased;
+                    res = &mut run => return (second, res),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            // Closed on purpose: the region waits for its next frame, so `run` goes on.
+            if !connected.load(Ordering::Relaxed) {
+                return (second, Ok(()));
+            }
+            let turns = reads.load(Ordering::SeqCst) - before;
+            assert!(
+                turns < 5,
+                "{turns} turns in second {second} with nothing to do"
+            );
+        }
+        panic!("the connection never closed");
+    }
+
+    /// A stuck write with a frame behind it does not keep the loop busy, and the region closes as
+    /// idle 60 s after the last frame was queued, as in Go
+    /// (`wgengine/magicsock/derp.go:363,997-1027`).
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_region_with_a_stuck_write_closes_after_its_last_queued_frame() {
+        let (second, res) = stuck_region(false).await;
+        assert_eq!(second, 90);
+        res.expect("closed on purpose");
+    }
+
+    /// While frames keep coming the region is in use, so only the time limit of the write ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_region_in_use_with_a_stuck_write_ends_at_the_write_timeout() {
+        let (second, res) = stuck_region(true).await;
+        assert_eq!(second, DERP_WRITE_TIMEOUT.as_secs());
+        res.expect_err("the write timed out");
+    }
+
+    /// Each ping of the server gets its own answer, also when several arrive during a stuck write.
+    #[tokio::test(start_paused = true)]
+    async fn every_server_ping_during_a_stuck_write_is_answered() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let pongs = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (home_tx, mut home_rx) = watch::channel(true);
+        let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+
+        let run = run_derp_once_with(
+            region_id(9),
+            &down,
+            &mut up,
+            &mut home_rx,
+            &mut disco_rx,
+            &mut rebind_rx,
+            &mut net_rx,
+            &mut ever_connected,
+            &mut redial,
+            &peer_db,
+            &direct_sock,
+            &observed,
+            &connected,
+            async || {
+                Ok(GatedWriter {
+                    gate: gate.clone(),
+                    writes: writes.clone(),
+                    reads: Arc::default(),
+                    events: events.clone(),
+                    pongs: pongs.clone(),
+                })
+            },
+        );
+        tokio::pin!(run);
+        let mut turns = async |n: usize| {
+            for _ in 0..n {
+                tokio::select! {
+                    biased;
+                    res = &mut run => panic!("ended early: {res:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        };
+
+        drop(disco_tx.send((
+            ts_keys::NodePrivateKey::random().public_key(),
+            vec![vec![1, 2, 3]],
+        )));
+        turns(20).await;
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "the write is stuck");
+
+        let sent: Vec<_> = (1..=3).map(|n| [n; 8]).collect();
+        events
+            .lock()
+            .unwrap()
+            .extend(sent.iter().copied().map(ts_derp::RecvEvent::Ping));
+        // The loop reads the events after its next turn.
+        home_tx.send_replace(true);
+        turns(20).await;
+        assert!(events.lock().unwrap().is_empty(), "all pings are read");
+        assert!(pongs.lock().unwrap().is_empty(), "behind the stuck write");
+
+        gate.add_permits(1);
+        turns(20).await;
+        assert_eq!(*pongs.lock().unwrap(), sent);
+    }
+
+    /// Server `Ping` frames delivered by `recv_event` must trigger `send_pong` with the same
+    /// payload, and a write that stalls for 120 s must fail the connection with `TimedOut` even
+    /// while reads stay alive (so a timed-out write never leaves a half-sent frame on a live
+    /// connection).
+    #[tokio::test(start_paused = true)]
+    async fn server_ping_sends_pong_and_stalled_write_times_out_at_120s() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PingAndTimeoutDerp {
+            ping_payload: Option<[u8; 8]>,
+            ping_sent: AtomicBool,
+            pong_tx: mpsc::UnboundedSender<[u8; 8]>,
+            stall_send: bool,
+            write_started: Arc<tokio::sync::Notify>,
+        }
+
+        impl UnderlayTransport for PingAndTimeoutDerp {
+            type PeerKey = NodePublicKey;
+            type Error = ts_derp::Error;
+
+            async fn send(
+                &self,
+                _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            async fn recv(
+                &self,
+            ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+                std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                    .await
+            }
+        }
+
+        impl DerpSession for PingAndTimeoutDerp {
+            fn local_addr(&self) -> Option<SocketAddr> {
+                None
+            }
+
+            async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+                if let Some(p) = self.ping_payload
+                    && !self.ping_sent.swap(true, Ordering::SeqCst)
+                {
+                    return Ok(ts_derp::RecvEvent::Ping(p));
+                }
+                // Keep reads alive forever (simulating server KeepAlives) so only the write
+                // timeout can fail the stalled connection.
+                std::future::pending().await
+            }
+
+            async fn send_one(
+                &self,
+                _node_key: NodePublicKey,
+                _msg: &[u8],
+            ) -> Result<(), ts_derp::Error> {
+                if self.stall_send {
+                    self.write_started.notify_one();
+                    std::future::pending().await
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn send_pong(&self, payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+                let _ = self.pong_tx.send(payload);
+                Ok(())
+            }
+        }
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(true);
+        let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel();
+        let write_started = Arc::new(tokio::sync::Notify::new());
+        let payload = [9, 8, 7, 6, 5, 4, 3, 2];
+
+        let run = run_derp_once_with(
+            region_id(9),
+            &down,
+            &mut up,
+            &mut home_rx,
+            &mut disco_rx,
+            &mut rebind_rx,
+            &mut net_rx,
+            &mut ever_connected,
+            &mut redial,
+            &peer_db,
+            &direct_sock,
+            &observed,
+            &connected,
+            || {
+                let pong_tx = pong_tx.clone();
+                let ws = write_started.clone();
+                async move {
+                    Ok(PingAndTimeoutDerp {
+                        ping_payload: Some(payload),
+                        ping_sent: AtomicBool::new(false),
+                        pong_tx,
+                        stall_send: true,
+                        write_started: ws,
+                    })
+                }
+            },
+        );
+        tokio::pin!(run);
+
+        // 1. Server Ping triggers matching Pong reply.
+        let got_pong = tokio::select! {
+            res = &mut run => panic!("run ended before pong: {res:?}"),
+            p = tokio::time::timeout(Duration::from_secs(1), pong_rx.recv()) => {
+                p.expect("server Ping must produce a Pong reply")
+            }
+        };
+        assert_eq!(got_pong, Some(payload));
+
+        // 2. Stalled write with live reads fails the connection with TimedOut at 120 s (never
+        //    leaving a half-sent frame on a live connection).
+        drop(disco_tx.send((
+            ts_keys::NodePrivateKey::random().public_key(),
+            vec![vec![42]],
+        )));
+        tokio::select! {
+            res = &mut run => panic!("run ended before write started: {res:?}"),
+            () = write_started.notified() => {}
+        }
+        let err = tokio::time::timeout(Duration::from_secs(125), &mut run)
+            .await
+            .expect("stalled write must time out at 120 s even while reads stay alive")
+            .expect_err("write timeout must close the connection with an error");
+        assert!(
+            matches!(err, ts_derp::Error::IoFailure(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut error, got {err:?}"
+        );
+    }
+
+    /// With a slow writer, one peer sending relayed disco pings faster than the writer cannot
+    /// starve other peers' relay data (data keeps at least a third of write slots).
+    #[tokio::test(start_paused = true)]
+    async fn slow_writer_shares_slots_fairly_under_ping_flood() {
+        let our_disco = DiscoPrivateKey::random();
+        let our_node = ts_keys::NodePrivateKey::random().public_key();
+        let sock = Arc::new(
+            MagicSock::bind(localhost(), our_disco.clone(), our_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_all()),
+        );
+
+        let flooder_disco = DiscoPrivateKey::random();
+        let flooder_key = ts_keys::NodePrivateKey::random().public_key();
+        let data_peer_key = ts_keys::NodePrivateKey::random().public_key();
+
+        let mut db = PeerDb::default();
+        let mut n_flood = relay_peer(flooder_key);
+        n_flood.id = 1;
+        n_flood.stable_id = ts_control::StableNodeId("flooder".to_string());
+        db.upsert(&n_flood);
+        let mut n_data = relay_peer(data_peer_key);
+        n_data.id = 2;
+        n_data.stable_id = ts_control::StableNodeId("data-peer".to_string());
+        let data_peer_id = db.upsert(&n_data);
+
+        let flood_ping_bytes = ts_magicsock::seal_ping(
+            &flooder_disco,
+            flooder_key,
+            &our_disco.public_key(),
+            [2u8; 12],
+        )
+        .unwrap();
+
+        fn pkt_of(bytes: &[u8]) -> PacketMut {
+            let mut p = PacketMut::with_capacity(bytes.len());
+            p.extend_from_slice(bytes);
+            p
+        }
+
+        struct SlowWriterDerp {
+            flood_key: NodePublicKey,
+            flood_ping: Vec<u8>,
+            recv_seq: std::sync::atomic::AtomicUsize,
+            data_writes: Arc<std::sync::atomic::AtomicUsize>,
+            reply_writes: Arc<std::sync::atomic::AtomicUsize>,
+            target_writes: usize,
+        }
+
+        impl UnderlayTransport for SlowWriterDerp {
+            type PeerKey = NodePublicKey;
+            type Error = ts_derp::Error;
+
+            async fn send(
+                &self,
+                _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+            ) -> Result<(), Self::Error> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.data_writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn recv(
+                &self,
+            ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+                std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                    .await
+            }
+        }
+
+        impl DerpSession for SlowWriterDerp {
+            fn local_addr(&self) -> Option<SocketAddr> {
+                None
+            }
+
+            async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+                let total = self.data_writes.load(Ordering::SeqCst)
+                    + self.reply_writes.load(Ordering::SeqCst);
+                if total >= self.target_writes {
+                    return Err(ts_derp::Error::IoFailure(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "test finished",
+                    )));
+                }
+                let seq = self.recv_seq.fetch_add(1, Ordering::SeqCst);
+                if seq < 45 {
+                    // Burst more than DERP_REPLY_QUEUE pings while the first write is still in
+                    // progress.
+                    return Ok(ts_derp::RecvEvent::Packet(
+                        self.flood_key,
+                        pkt_of(&self.flood_ping),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(ts_derp::RecvEvent::Packet(
+                    self.flood_key,
+                    pkt_of(&self.flood_ping),
+                ))
+            }
+
+            async fn send_one(
+                &self,
+                _node_key: NodePublicKey,
+                _msg: &[u8],
+            ) -> Result<(), ts_derp::Error> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.reply_writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+        }
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(true);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(Some(Arc::new(db)));
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(Some(sock));
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+
+        let data_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target_writes = 45;
+
+        // Continuously feed relay data packets for the other peer.
+        let feeder = tokio::spawn(async move {
+            loop {
+                drop(route.send((data_peer_id, vec![pkt_of(&[7u8; 32])])));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let dw = data_writes.clone();
+        let rw = reply_writes.clone();
+        drop(
+            run_derp_once_with(
+                region_id(11),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut net_rx,
+                &mut ever_connected,
+                &mut redial,
+                &peer_db,
+                &direct_sock,
+                &observed,
+                &connected,
+                || {
+                    let flood_ping = flood_ping_bytes.clone();
+                    let dw = dw.clone();
+                    let rw = rw.clone();
+                    async move {
+                        Ok(SlowWriterDerp {
+                            flood_key: flooder_key,
+                            flood_ping,
+                            recv_seq: std::sync::atomic::AtomicUsize::new(0),
+                            data_writes: dw,
+                            reply_writes: rw,
+                            target_writes,
+                        })
+                    }
+                },
+            )
+            .await,
+        );
+        feeder.abort();
+
+        let data = data_writes.load(Ordering::SeqCst);
+        let replies = reply_writes.load(Ordering::SeqCst);
+        let total = data + replies;
+        assert!(
+            total >= target_writes,
+            "expected at least {target_writes} writes, got {total}"
+        );
+        assert!(
+            data * 3 >= total,
+            "relay data of other peers must keep at least 1/3 of write slots under ping flood: data={data}, replies={replies}"
+        );
+    }
+
+    /// Under a slow writer, when relay data, our own outbound disco frames, and inbound disco
+    /// replies are all continuously queued, the three kinds take turns so neither our own disco
+    /// frames nor inbound replies can crowd out relay data.
+    #[tokio::test(start_paused = true)]
+    async fn slow_writer_three_way_turns_share_slots_across_data_disco_and_replies() {
+        let our_disco = DiscoPrivateKey::random();
+        let our_node = ts_keys::NodePrivateKey::random().public_key();
+        let sock = Arc::new(
+            MagicSock::bind(localhost(), our_disco.clone(), our_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_all()),
+        );
+
+        let ping_disco = DiscoPrivateKey::random();
+        let ping_key = ts_keys::NodePrivateKey::random().public_key();
+        let disco_out_key = ts_keys::NodePrivateKey::random().public_key();
+        let data_peer_key = ts_keys::NodePrivateKey::random().public_key();
+
+        let mut db = PeerDb::default();
+        let mut n_ping = relay_peer(ping_key);
+        n_ping.id = 1;
+        n_ping.stable_id = ts_control::StableNodeId("pinger".to_string());
+        db.upsert(&n_ping);
+        let mut n_data = relay_peer(data_peer_key);
+        n_data.id = 2;
+        n_data.stable_id = ts_control::StableNodeId("data-peer".to_string());
+        let data_peer_id = db.upsert(&n_data);
+
+        let ping_bytes =
+            ts_magicsock::seal_ping(&ping_disco, ping_key, &our_disco.public_key(), [3u8; 12])
+                .unwrap();
+
+        fn pkt_of(bytes: &[u8]) -> PacketMut {
+            let mut p = PacketMut::with_capacity(bytes.len());
+            p.extend_from_slice(bytes);
+            p
+        }
+
+        struct ThreeWaySlowDerp {
+            ping_key: NodePublicKey,
+            ping_bytes: Vec<u8>,
+            disco_out_key: NodePublicKey,
+            data_writes: Arc<std::sync::atomic::AtomicUsize>,
+            disco_writes: Arc<std::sync::atomic::AtomicUsize>,
+            reply_writes: Arc<std::sync::atomic::AtomicUsize>,
+            target_writes: usize,
+        }
+
+        impl UnderlayTransport for ThreeWaySlowDerp {
+            type PeerKey = NodePublicKey;
+            type Error = ts_derp::Error;
+
+            async fn send(
+                &self,
+                _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+            ) -> Result<(), Self::Error> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.data_writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn recv(
+                &self,
+            ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+                std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                    .await
+            }
+        }
+
+        impl DerpSession for ThreeWaySlowDerp {
+            fn local_addr(&self) -> Option<SocketAddr> {
+                None
+            }
+
+            async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+
+            async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+                let total = self.data_writes.load(Ordering::SeqCst)
+                    + self.disco_writes.load(Ordering::SeqCst)
+                    + self.reply_writes.load(Ordering::SeqCst);
+                if total >= self.target_writes {
+                    return Err(ts_derp::Error::IoFailure(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "test finished",
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                Ok(ts_derp::RecvEvent::Packet(
+                    self.ping_key,
+                    pkt_of(&self.ping_bytes),
+                ))
+            }
+
+            async fn send_one(
+                &self,
+                node_key: NodePublicKey,
+                _msg: &[u8],
+            ) -> Result<(), ts_derp::Error> {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if node_key == self.disco_out_key {
+                    self.disco_writes.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.reply_writes.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+
+            async fn send_pong(&self, _payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+                Ok(())
+            }
+        }
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(true);
+        let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(Some(Arc::new(db)));
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(Some(sock));
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+
+        let data_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disco_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target_writes = 60;
+
+        let feeder = tokio::spawn(async move {
+            loop {
+                drop(route.send((data_peer_id, vec![pkt_of(&[9u8; 32])])));
+                drop(disco_tx.send((disco_out_key, vec![vec![5u8; 16]])));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let dw = data_writes.clone();
+        let diw = disco_writes.clone();
+        let rw = reply_writes.clone();
+        drop(
+            run_derp_once_with(
+                region_id(12),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut net_rx,
+                &mut ever_connected,
+                &mut redial,
+                &peer_db,
+                &direct_sock,
+                &observed,
+                &connected,
+                || {
+                    let ping_bytes = ping_bytes.clone();
+                    let dw = dw.clone();
+                    let diw = diw.clone();
+                    let rw = rw.clone();
+                    async move {
+                        Ok(ThreeWaySlowDerp {
+                            ping_key,
+                            ping_bytes,
+                            disco_out_key,
+                            data_writes: dw,
+                            disco_writes: diw,
+                            reply_writes: rw,
+                            target_writes,
+                        })
+                    }
+                },
+            )
+            .await,
+        );
+        feeder.abort();
+
+        let data = data_writes.load(Ordering::SeqCst);
+        let disco = disco_writes.load(Ordering::SeqCst);
+        let replies = reply_writes.load(Ordering::SeqCst);
+        assert!(
+            data >= 15 && disco >= 15 && replies >= 15,
+            "all three write kinds must take turns fairly: data={data}, disco={disco}, replies={replies}"
+        );
+    }
+
+    /// Each reply to a peer is sent, in order: an answer to an earlier ping is not replaced by the
+    /// answer to a later one.
+    #[test]
+    fn reply_queue_keeps_every_reply_to_a_peer() {
+        let mut q = ReplyQueue::default();
+        let peer = ts_keys::NodePrivateKey::random().public_key();
+        for i in 0u8..3 {
+            q.push(Stamp::now(), peer, vec![i]);
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| q.pop()).map(|(_, _, f)| f).collect();
+        assert_eq!(sent, [[0], [1], [2]]);
+    }
+
+    /// A full `ReplyQueue` drops its oldest reply, whoever it is for, as in Go.
+    #[test]
+    fn a_full_reply_queue_drops_the_oldest() {
+        let mut q = ReplyQueue::default();
+        let first = ts_keys::NodePrivateKey::random().public_key();
+        let busy = ts_keys::NodePrivateKey::random().public_key();
+        q.push(Stamp::now(), first, vec![0]);
+        for i in 1..=u8::try_from(DERP_REPLY_QUEUE).unwrap() {
+            q.push(Stamp::now(), busy, vec![i]);
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| q.pop())
+            .map(|(_, _, f)| f[0])
+            .collect();
+        assert_eq!(sent, Vec::from_iter(1..=32));
     }
 }
 

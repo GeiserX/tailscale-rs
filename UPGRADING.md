@@ -35,6 +35,88 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 
 - A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
 
+### Taildrop
+
+- Taildrop permission is checked when the upload starts, as in Go. There is no limit for the total time
+  of an upload any more. So an upload already in progress completes even if the peer's permission is
+  withdrawn meanwhile. It still ends if the address moves to another peer, or if no data arrives for 5
+  minutes.
+- An upload now fails if the receive folder is replaced while the upload runs, so the sender does not
+  take the file as delivered. This is stricter than Go on purpose. Go uses only the path of the partial
+  file, so it can publish another partial file that is at the same path.
+
+### Certificates
+
+- `CertError` has the new variant `RateLimited`. Add an arm for it where you match all variants.
+  `Device::cert_pair`, `Device::get_certificate` and `Device::listen_tls` return it when the CA limits
+  how much it issues. Before, this was `CertError::Acme` with the answer of the CA as text.
+- `retry_after` says how long to wait. Before that time, a call that needs a new certificate asks the
+  CA nothing and returns the same error, with the time that is left. A cached certificate that is
+  still good enough for the call is returned as before. If you answer HTTP requests, send status 429
+  with `Retry-After`, as Go's LocalAPI does.
+- A new certificate takes about 30 seconds longer. The node now gives the DNS records for the CA time to
+  spread, as Go does. Check your own time limits around the calls that can order one.
+- A TLS listener now refuses handshakes for a name that control has withdrawn from the node, as in Go.
+  It serves the name again when control gives it back. A logout withdraws every name, until the first
+  network map of the next login.
+- `CertCache::resolver_for` now also takes the `CertIssuer` that says whether the node may hold the
+  certificate. Pass the issuer that you order with. `CertIssuer::owns` is called on every handshake, so
+  it must not block.
+
+### MagicDNS
+
+- Names under a custom search domain from control now go to the configured split-DNS or default
+  resolvers instead of returning `NXDOMAIN`. Only this node's own tailnet suffix is a local
+  MagicDNS zone.
+- Unknown names under this node's own MagicDNS suffix now return `NXDOMAIN` (with the zone's SOA)
+  for `TXT`, `MX`, `ANY`, and `SOA` queries instead of `NODATA` or `NOTIMP`, matching Go
+  tailscaled.
+
+### Forwarder
+
+- `ts_forwarder::RealDialer::dial_udp` has a third argument, `src_port: u16`: the source port that the
+  client uses. Add it where you implement the trait. Bind that port if it is free, as `DirectDialer`
+  does, or ignore it. Add it where you call the method too, and pass 0 if any port will do.
+- `tailscale::Config` and `ts_control::Config` have the new field `forward_memory: Option<usize>`. Set it
+  to `None` where you list all fields of the struct.
+- With `None`, the flows that a subnet router or exit node forwards can take 1.5 GiB together, or more if
+  you set larger TCP buffers. Set `forward_memory` to a number of bytes if the host has less to spare.
+- The default memory has room for 3072 TCP connections, of which one peer can have 2048 if it is alone.
+  Before, all peers together had 2048 in all-port mode, and each port had 512. More open connections
+  slow down all flows, because the netstack looks at every one for each packet.
+- The limit for open files can lower these numbers. Forwarded flows use at most three quarters of the
+  files that the process may open, and each flow takes one. With 1024 files, which is common on Linux,
+  that is 768 flows, 512 of them for one peer. With 256 files, which is common on macOS, it is 192 and
+  128. All 3072 connections need a limit of 4096 files.
+- On a busy router, raise the soft limit before you start the process, for example with
+  `ulimit -Sn 4096`. The hard limit (`ulimit -Hn`) must allow the value. Go raises the soft limit by
+  itself.
+- Code that uses `ts_forwarder` directly gets 3072 sockets for all flows, TCP and UDP together. This
+  default does not look at the limit for open files. To change it, set `FlowLimits::sockets` and pass
+  the limits to `Forwarder::set_flow_limits`.
+
+### Browser URLs from control
+
+- A login URL from control that fails the server's URL rules is now refused instead of shown:
+  startup registration reports `RegistrationError::Control` and an interactive login reports
+  `AuthKind::Rejected`, without including the refused URL. Go refuses only to open the browser and
+  still shows the URL in status; this crate stays stricter on purpose.
+
+### Logout
+
+- `ts_control::LogoutError` has the new variant `CacheClearFailed`. It is returned when control
+  confirmed the logout, but removing the local cached network map failed; a second logout retries
+  the removal. Add an arm for it where you match all variants.
+- For this case the C function `ts_logout` returns -2. Call it again before `ts_deinit`. It returns -1
+  for every other error, and then it is not confirmed that the device is logged out.
+
+### DERP client
+
+- `ts_derp::RecvEvent` has the new variant `Ping([u8; 8])`. Outside callers that drive
+  `ts_derp::Client::recv_event` directly must handle `RecvEvent::Ping(payload)` and answer it with
+  `ts_derp::Client::send_pong(payload)` off the read path so a stalled write cannot block reads.
+  Callers using `ts_derp::Client::recv_one` continue to have pings answered automatically.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
@@ -101,6 +183,71 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - If you have your own `TailnetServer`, keep the sender that `set_login_deadline` gets until the client
   has logged in, then drop it. If you do not keep it, all open connections of a peer count against the
   limit for connections that have not logged in.
+
+### Where a datagram came from
+
+These changes matter only if you use the packet engine without `Device`.
+
+- `ts_tunnel::Endpoint::recv_from` takes a `Source` instead of a `PeerId`. `source.peer` is the peer as
+  before. `source.path` is the way the datagram came: `Path::Direct` with the UDP source address,
+  `Path::PeerRelay` with the address of the relay and its virtual network identifier, or
+  `Path::Authenticated` for a transport that authenticates the peer, as DERP does.
+- `ts_tunnel::RecvResult` has the new field `cookie_replies`. Cookie replies are no longer in `to_peers`.
+  Send each one back to its `Source`, and nowhere else. If that way is gone, drop it.
+- `ts_dataplane::DataPlane::process_inbound_from` takes the peer and the `Path` together.
+  `InboundResult` has the new field `cookie_replies`, with the peer, the `Path` and the packet.
+- `new_underlay_transport` and `new_drop_oldest_underlay_transport` of the async `DataPlane` return an
+  `UnderlaySender`. Only a transport that authenticates the peer may use `send` or pass `None` as the
+  path. Otherwise pass `Some(path)` to `send_with_path`, `send_what_fits` and `send_when_room`. When
+  passing the remainder from `send_what_fits` to `send_when_room`, keep the same peer and path.
+- The async `DataPlane` sends a cookie reply for `Path::Authenticated` to that transport. It gives the
+  others to the queue that you set with the new `install_cookie_reply_sink`, and drops them if there is
+  none. Take them from there and send them with the new `ts_magicsock::MagicSock::send_on_path`.
+- `ts_transport::UnderlayTransport` has the new method `recv_with_path`. Implement it if your transport
+  finds the peer by the source address. The default says that the transport authenticates the peer.
+- `ts_magicsock::ReceivedData` has the new field `relay_vni`. Set it to `None` where you build the struct
+  for data that did not come through a peer relay.
+
+### Receive queue limits
+
+The `Device` API is unchanged. For direct users of the async packet engine:
+
+- Both `new_overlay_transport` and `new_bounded_overlay_transport` return a
+  `ts_dataplane::async_tokio::DataplaneFromOverlay` receiver. Use this alias for the
+  `ts_dataplane::packet_queue::Receiver`. It supports `recv`, `poll_recv`, `try_recv`, `close`,
+  `is_closed`, `len` and `is_empty`. Replace calls to Tokio's `recv_many` or `blocking_recv` with
+  a loop over `recv`. The test helper `UnderlaySender::for_test` also returns a `packet_queue::Receiver`.
+- Read the overlay queue promptly. The data plane drops packets that do not fit within
+  `OVERLAY_OUTPUT_BYTES` and counts them in `dataplane_overlay_queue_full_dropped_packets`.
+- `UnderlaySender::send` and `send_with_path` return immediately and count packets dropped at capacity
+  in `dataplane_underlay_queue_full_dropped_packets`. For a network transport, await `send_when_room`
+  before reading again. To queue a prefix immediately, use `send_what_fits` and pass any remaining
+  packets to `send_when_room` with the same peer and path.
+- `install_disco_key_sink` uses an unbounded channel. Drain it promptly or use
+  `install_disco_key_hook` with a nonblocking callback. If you combine pending advertisements, retain
+  the last two distinct keys per peer so the tracker can distinguish a rotation from a duplicate.
+
+### Protocol of a WireGuard session
+
+- `ts_tunnel::Endpoint::set_session_state_hook` calls the hook with a `PeerSessionInfo` instead of a
+  `PeerWireGuardState`. Read `info.state` for the state. `info.key` is the node key of the peer, and
+  `info.hybrid` says if the handshake was a hybrid post-quantum one. The hook also runs when a rekey
+  changes only that.
+- A watcher of `NotifyWatchOpt::PEER_WIREGUARD_STATE` can get a second `Established` for a peer, with
+  the same time, if the protocol changed. `PeerState::protocol` has the new one.
+- `StatusNode` has the new fields `protocol` and `last_protocol`, both `Option<SessionProtocol>`. Add them
+  where you build the struct, and add `..` where you match all its fields.
+
+### DERP regions to avoid
+
+- `ts_derp::RegionInfo` has the new field `avoid`, the old `Avoid` flag of the DERP map. Set it to
+  `false` where you build the struct.
+
+### Netcheck probes from your own socket
+
+- `ts_netcheck::ProbeReply` has the new field `sent`. If you implement `ts_netcheck::ProbeSocket`, set
+  it to the time at which you hand the probe to the socket, after any wait for the socket.
+  `ts_magicsock::NetcheckReply` has the same field, so you can copy it from there.
 
 ## 0.70.0
 

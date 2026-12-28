@@ -8,6 +8,7 @@ mod dev_only_features;
 mod forwarder_egress;
 mod funnel_fail_closed;
 mod lints_enabled;
+mod metric_names;
 mod no_std_deps;
 mod no_std_honest;
 mod parity_audit;
@@ -45,6 +46,7 @@ pub const CHECK_FNS: &[(&str, CheckFn)] = &[
     ("porting_ledger", porting_ledger::run),
     ("parity_audit", parity_audit::run),
     ("restock_beads", restock_beads::run),
+    ("metric_names", metric_names::run),
 ];
 
 /// Convenience alias for `Result` with a boxed `std::error::Error`.

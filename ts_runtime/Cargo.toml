@@ -21,6 +21,9 @@ bytes.workspace = true
 # (and `UnhealthyState` serializes to Go's `health.State` JSON). Already in the graph with `serde`
 # via `ts_control`.
 chrono = { workspace = true, features = ["serde"] }
+# Whether two open files are the same one, for Taildrop. Already in the graph; std has this for Unix
+# only.
+same-file.workspace = true
 # ETag hashing for `health::UnhealthyState`: SHA-256 as Go does (`health/state.go:57-67`). Already
 # in the graph (0.10.9) through other dependencies; pure-Rust, ring-clean.
 sha2.workspace = true
@@ -41,6 +44,8 @@ ts_control_serde.workspace = true
 ts_dataplane.workspace = true
 ts_dns_wire.workspace = true
 ts_forwarder.workspace = true
+# The HTTP/2 client for DNS over HTTPS. `ts_control` already depends on it.
+ts_http_util.workspace = true
 ts_keys.workspace = true
 ts_magicsock.workspace = true
 # Export queue-full drops through the existing dataplane metrics registry.
@@ -95,6 +100,9 @@ rand.workspace = true
 # transitively (a normal dep of tokio and others), so declaring it directly here pulls in no new crate.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The open-file limit that the forwarder stays under. Safe, unlike `libc::getrlimit`. Already in the
+# graph through other dependencies.
+rustix = { version = "1.1.6", features = ["process"] }
 
 [features]
 default = ["portmapper"]
@@ -141,6 +149,13 @@ ts_magicsock = { workspace = true, features = ["test-util"] }
 # actor with no control behind it. The `dev_only_features` check keeps the feature out of normal
 # dependencies.
 ts_control = { workspace = true, features = ["test-util"] }
+# Test-only: the DNS-over-HTTPS server of the forwarder's tests, over TLS with a throwaway certificate
+# authority. All of these are in the graph already, ring-only.
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 itertools = "0.14"
 # Test-only: sign the TKA node-key-signature fixtures the peer_tracker TKA enforcement tests verify
 # against (mirrors how `ts_tka`'s own unit tests build a valid signature). Not on any egress path.

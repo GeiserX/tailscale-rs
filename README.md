@@ -44,12 +44,49 @@ C, Elixir, and Python.
 
 ## Quick start
 
-Inside a binary crate, with Rust 1.94.1 or newer:
+This program joins your tailnet as its own node and prints the address it gets. You need Rust 1.94.1 or newer and a Tailscale account.
 
-```bash
-cargo add geiserx_tailscale --rename tailscale
-TS_RS_EXPERIMENT=this_is_unstable_software cargo run
-```
+1. Create a project and add the two dependencies:
+
+   ```bash
+   cargo new tailnet-hello
+   cd tailnet-hello
+   cargo add geiserx_tailscale --rename tailscale
+   cargo add tokio --features macros,rt-multi-thread
+   ```
+
+2. Replace `src/main.rs` with this:
+
+   ```rust
+   use std::{env, error::Error, time::Duration};
+   use tailscale::{Config, Device};
+
+   #[tokio::main]
+   async fn main() -> Result<(), Box<dyn Error>> {
+       let auth_key = env::var("TS_AUTHKEY").map_err(|_| "set TS_AUTHKEY to a Tailscale auth key")?;
+
+       // Load this node's private keys, or create the file on the first run.
+       let config = Config::default_with_key_file("tsrs_keys.json").await?;
+
+       // Join the tailnet, then wait for the address that it gives this node.
+       let device = Device::new(&config, Some(auth_key)).await?;
+       println!("Joined the tailnet as {}", device.ipv4_addr().await?);
+
+       device.shutdown(Some(Duration::from_secs(5))).await;
+       Ok(())
+   }
+   ```
+
+3. Generate an auth key on the [Keys page](https://login.tailscale.com/admin/settings/keys) of the Tailscale admin console. Put it in the environment and run the program:
+
+   ```bash
+   export TS_AUTHKEY=your-auth-key
+   TS_RS_EXPERIMENT=this_is_unstable_software cargo run
+   ```
+
+When it works, the program prints `Joined the tailnet as` and the node's IPv4 address on your tailnet, then exits. The node is ephemeral by default, so Tailscale removes it from the tailnet shortly after it disconnects. `Error: NotConnected` means that the node could not join, for example because the key is wrong.
+
+The first run writes `tsrs_keys.json` in the current folder. This file holds the node's private keys: keep it secret and do not commit it.
 
 The crate is published as `geiserx_tailscale` and imported as `tailscale`, and every program linked against it needs `TS_RS_EXPERIMENT` set as above. A UDP client sample and the `tsnet` facade are in [Getting started](https://geiserx.github.io/tailscale-rs/getting-started/), and more in [`examples/`](examples/README.md).
 

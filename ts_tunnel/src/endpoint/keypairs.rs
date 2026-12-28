@@ -298,7 +298,7 @@ mod tests {
 
     fn sealed(sender: &TransmitSession) -> Vec<PacketMut> {
         let mut packets = vec![PacketMut::from(&b"data"[..])];
-        sender.encrypt(&mut packets);
+        sender.encrypt(&mut packets, 0);
         packets
     }
 

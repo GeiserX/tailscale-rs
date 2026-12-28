@@ -9,6 +9,7 @@ on:
       - 'ts_netmon/**'
       - 'ts_host_net/**'
       - 'ts_runtime/src/overlay_dialer.rs'
+      - 'ts_runtime/src/taildrop.rs'
       - 'ts_runtime/src/tun_actor.rs'
       - 'ts_runtime/src/netmon.rs'
       - 'ts_runtime/src/lib.rs'
@@ -21,6 +22,7 @@ on:
       - 'ts_netmon/**'
       - 'ts_host_net/**'
       - 'ts_runtime/src/overlay_dialer.rs'
+      - 'ts_runtime/src/taildrop.rs'
       - 'ts_runtime/src/tun_actor.rs'
       - 'ts_runtime/src/netmon.rs'
       - 'ts_runtime/src/lib.rs'
@@ -66,6 +68,17 @@ jobs:
       - name: Run Windows net crate tests
         shell: bash
         run: cargo test -p geiserx_ts_netns -p geiserx_ts_netmon -p geiserx_ts_host_net
+
+      - name: Run Windows Taildrop tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          cargo test -p geiserx_ts_runtime --lib -- taildrop::tests | tee "$out"
+          if ! grep -Eq "test result: ok\. [1-9][0-9]* passed; 0 failed;" "$out"; then
+            echo "Expected Windows Taildrop tests to run and pass"
+            exit 1
+          fi
 
   # Runs the 10 live Wintun routing, underlay-bypass, NRPT DNS, and monitor tests on GitHub's
   # hosted Windows runner. Protected by a saved pre-test network snapshot, a 5-minute SYSTEM

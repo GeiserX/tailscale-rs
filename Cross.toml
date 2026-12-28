@@ -10,6 +10,7 @@
 [build.env]
 passthrough = [
     "TS_RS_EXPERIMENT",
+    "CARGO_INCREMENTAL",
     "CARGO_TERM_COLOR",
     "CARGO_TERM_VERBOSE",
     "RUST_BACKTRACE",

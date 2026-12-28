@@ -80,14 +80,16 @@ pub struct RegionResult {
 }
 
 /// Measure all regions in the supplied [`DerpMap`] and return a binary heap sorted by
-/// mean per-region sample time.
+/// mean per-region sample time. Regions that control marks with `NoMeasureNoHome` or `Avoid` are
+/// left out.
 #[tracing::instrument(skip_all)]
 pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResult> {
     let mut joinset = tokio::task::JoinSet::new();
 
     for (&id, region) in map {
-        if region.info.no_measure_no_home {
-            tracing::trace!(region_id = %id, "skip! region is no_measure_no_home");
+        // Go net/netcheck/netcheck.go:1007.
+        if region.info.no_measure_no_home || region.info.avoid {
+            tracing::trace!(region_id = %id, "skip! region is no_measure_no_home or avoid");
             continue;
         }
 

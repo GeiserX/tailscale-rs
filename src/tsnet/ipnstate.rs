@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 
-use crate::{ClientVersion, Location, Status, StatusNode};
+use crate::{ClientVersion, Location, SessionProtocol, Status, StatusNode};
 
 /// Go adds this first entry to `Self.Capabilities` (`ipn/ipnlocal/local.go:1630`).
 const DEPRECATED_CAPS: &str = "HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508";
@@ -154,6 +154,10 @@ struct GoPeer<'a> {
     online: bool,
     exit_node: bool,
     exit_node_option: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    protocol: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    last_protocol: &'a str,
     active: bool,
     #[serde(rename = "PeerAPIURL")]
     peer_api_url: Option<Vec<String>>,
@@ -241,6 +245,8 @@ impl<'a> GoPeer<'a> {
             online: false,
             exit_node: false,
             exit_node_option: false,
+            protocol: "",
+            last_protocol: "",
             active: false,
             peer_api_url: None,
             taildrop_target: 0,
@@ -295,6 +301,11 @@ impl<'a> GoPeer<'a> {
             exit_node: n.exit_node,
             // Go wants both default routes (`tsaddr.ContainsExitRoutes`).
             exit_node_option: default_route(true) && default_route(false),
+            protocol: n.protocol.map(SessionProtocol::as_str).unwrap_or_default(),
+            last_protocol: n
+                .last_protocol
+                .map(SessionProtocol::as_str)
+                .unwrap_or_default(),
             active: n.active,
             peer_api_url: nil_if_empty(n.peerapi_urls.clone()),
             taildrop_target: n.taildrop_target.as_i64(),
@@ -559,6 +570,23 @@ mod tests {
             .unwrap(),
         };
         assert_eq!(our_json(&status), go_json("full"));
+    }
+
+    /// `Protocol` and `LastProtocol` have Go's names and are left out when empty
+    /// (`json:",omitzero"`, `ipn/ipnstate/ipnstate.go`).
+    #[test]
+    fn a_peer_has_the_protocol_of_its_session() {
+        let mut node = entry(r#"{"ID": 1, "StableID": "n", "Name": "a.example.ts.net."}"#);
+        let fields = |node: &StatusNode| {
+            let json = serde_json::to_value(GoPeer::new(node)).unwrap();
+            ["Protocol", "LastProtocol"].map(|name| json.get(name).cloned())
+        };
+        assert_eq!(fields(&node), [None, None]);
+        node.last_protocol = Some(SessionProtocol::WireGuardV1PqHybridV1);
+        assert_eq!(fields(&node), [None, Some("wg-v1-ts-pqh-v1".into())]);
+        node.protocol = Some(SessionProtocol::WireGuardV1);
+        node.last_protocol = node.protocol;
+        assert_eq!(fields(&node), [Some("wg-v1".into()), Some("wg-v1".into())]);
     }
 
     /// Go's `DNSName` ends with one dot, also when the name already has it.

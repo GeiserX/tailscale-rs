@@ -6,6 +6,7 @@ extern crate alloc;
 use core::{
     error::Error,
     fmt::{Debug, Display, Formatter},
+    net::SocketAddr,
 };
 
 use ts_packet::PacketMut;
@@ -58,6 +59,27 @@ impl Display for PeerId {
     }
 }
 
+/// The way a datagram came to this node.
+///
+/// A receiver under load answers a WireGuard handshake message with a cookie, which proves only that
+/// its sender gets what is sent this way. So it has to tell one way from another, also for the same
+/// peer.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Path {
+    /// Straight from this UDP source address. Nothing authenticates it: anyone can send with it.
+    Direct(SocketAddr),
+    /// Through a peer relay. Nothing authenticates this either.
+    PeerRelay {
+        /// The UDP source address, which is the relay's.
+        relay: SocketAddr,
+        /// The virtual network identifier of the relay's session between two peers.
+        vni: u32,
+    },
+    /// Over an underlay transport that authenticates which peer sent the datagram, as the server of
+    /// a DERP region does.
+    Authenticated(UnderlayTransportId),
+}
+
 /// An abstract transport that can carry packets to configurable destinations.
 pub trait UnderlayTransport {
     /// The type of key this transport uses to identify peers.
@@ -96,6 +118,23 @@ pub trait UnderlayTransport {
     fn recv(
         &self,
     ) -> impl Future<Output = impl BatchRecvIter<Self::PeerKey, Error = Self::Error>> + Send;
+
+    /// [`recv`](Self::recv), with the [`Path`] each group of packets took.
+    ///
+    /// `None` is for a transport that authenticates the peer itself, as DERP does. A transport that
+    /// finds the peer by the source address must override this and give that address.
+    fn recv_with_path(
+        &self,
+    ) -> impl Future<Output = impl BatchRecvIter<(Self::PeerKey, Option<Path>), Error = Self::Error>>
+    + Send
+    where
+        Self: Sync,
+    {
+        async {
+            let received = self.recv().await.batch_iter();
+            received.map(|group| group.map(|(key, packets)| ((key, None), packets)))
+        }
+    }
 }
 
 impl<T> UnderlayTransport for alloc::sync::Arc<T>
@@ -116,6 +155,13 @@ where
         &self,
     ) -> impl Future<Output = impl BatchRecvIter<Self::PeerKey, Error = Self::Error>> + Send {
         (**self).recv()
+    }
+
+    fn recv_with_path(
+        &self,
+    ) -> impl Future<Output = impl BatchRecvIter<(Self::PeerKey, Option<Path>), Error = Self::Error>>
+    + Send {
+        (**self).recv_with_path()
     }
 }
 

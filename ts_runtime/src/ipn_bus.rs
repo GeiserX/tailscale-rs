@@ -1046,6 +1046,8 @@ mod tests {
             tx_bytes: 0,
             last_handshake: None,
             in_engine: false,
+            protocol: None,
+            last_protocol: None,
             node_id: 7,
             node_key: ts_keys::NodePublicKey::from([7; 32]),
             host_name: String::new(),

@@ -7,7 +7,7 @@ use serde_json::json;
 use tailscale::{Config, Device, ServeConfig, ServeTarget, ServiceMode};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
-    time::{Duration, timeout},
+    time::{Duration, sleep, timeout},
 };
 use ts_control::{FunnelError, FunnelOptions};
 use ts_test_util::{in_new_netns, sh};
@@ -203,11 +203,18 @@ async fn serve(tun: &Device, peer: &Device, ip: IpAddr) {
     let config = json!({ "TCP": { "8443": { "TCPForward": forward } } });
     let state = serde_json::from_value(config).unwrap();
     let _accepted = tun.set_serve_config(state).await.unwrap();
-    let (client, server) = within("a connection through Serve", async {
-        tokio::join!(peer.tcp_connect((ip, 8443).into()), backend.accept())
+    let (mut client, server) = within("a connection through Serve", async {
+        // Serve opens its port shortly after the call. Until then the kernel refuses the peer.
+        let client = loop {
+            match peer.tcp_connect((ip, 8443).into()).await {
+                Ok(client) => break client,
+                Err(_) => sleep(Duration::from_millis(100)).await,
+            }
+        };
+        (client, backend.accept().await)
     })
     .await;
-    round_trip(&mut client.unwrap(), &mut server.unwrap().0, b"served").await;
+    round_trip(&mut client, &mut server.unwrap().0, b"served").await;
 }
 
 /// What needs more than a listener fails at once, before control hears of it.

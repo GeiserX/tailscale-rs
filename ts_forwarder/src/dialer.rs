@@ -2,10 +2,12 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::RangeInclusive,
+    sync::LazyLock,
     time::Duration,
 };
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use tokio::sync::watch;
 
 use crate::class::FlowClass;
@@ -84,10 +86,14 @@ pub trait RealDialer: Send + Sync + 'static {
     ) -> impl Future<Output = Result<tokio::net::TcpStream, DialError>> + Send;
 
     /// Dial a real UDP socket connected to `dst` (the original overlay destination).
+    ///
+    /// `src_port` is the port that the peer sent from. The socket gets the same one if it is free,
+    /// as in Go: some protocols expect a fixed source port.
     fn dial_udp(
         &self,
         class: FlowClass,
         dst: SocketAddr,
+        src_port: u16,
     ) -> impl Future<Output = Result<DialedUdp, DialError>> + Send;
 
     /// Whether an ICMP echo to a subnet-route destination may be answered by running a ping from
@@ -125,10 +131,15 @@ impl RealDialer for DirectDialer {
         }
     }
 
-    async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
         match class {
             FlowClass::Subnet => Ok(DialedUdp {
-                sock: connect_udp(dial_target(dst)?).await?,
+                sock: connect_udp(dial_target(dst)?, src_port).await?,
                 spoof_src: dst.ip(),
             }),
             FlowClass::ExitNode => Err(DialError::ExitEgressRefused),
@@ -180,10 +191,15 @@ impl RealDialer for HostExitDialer {
         Ok(connect_tcp(dial_target(dst)?).await?)
     }
 
-    async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
         refuse_forbidden_exit_dst(class, dst)?;
         Ok(DialedUdp {
-            sock: connect_udp(dial_target(dst)?).await?,
+            sock: connect_udp(dial_target(dst)?, src_port).await?,
             spoof_src: dst.ip(),
         })
     }
@@ -257,16 +273,24 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
         self.inner.dial_tcp(class, dst).await
     }
 
-    async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
         if self.redirect(class, dst)
             && let Some(upstream) = self.upstream()
         {
             tracing::debug!(%dst, %upstream, "exit DNS redirected to upstream");
-            let mut dialed = self.inner.dial_udp(FlowClass::Subnet, upstream).await?;
+            let mut dialed = self
+                .inner
+                .dial_udp(FlowClass::Subnet, upstream, src_port)
+                .await?;
             dialed.spoof_src = dst.ip();
             return Ok(dialed);
         }
-        self.inner.dial_udp(class, dst).await
+        self.inner.dial_udp(class, dst, src_port).await
     }
 
     fn relays_subnet_ping(&self) -> bool {
@@ -413,13 +437,78 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
-/// The address to dial for a flow to `dst` that its class allows. Every dialer asks here.
+/// The environment variable that lists 4via6 targets to allow although they belong to this host or
+/// its link, separated by commas: IPv4 addresses, prefixes (`127.1.0.0/16`) and ranges
+/// (`127.0.0.1-127.0.0.9`). It is the same one as in Go v1.106.8 (`ipn/ipnlocal/via.go:20-28`).
+const VIA_ADDITIONS_ENV: &str = "TS_4VIA6_ALLOW_LOCAL";
+
+/// The targets of [`VIA_ADDITIONS_ENV`], read once.
+static VIA_ADDITIONS: LazyLock<Vec<RangeInclusive<Ipv4Addr>>> = LazyLock::new(|| {
+    // The unit tests expect no exceptions, whatever is set where they run.
+    let value = if cfg!(test) {
+        String::new()
+    } else {
+        std::env::var(VIA_ADDITIONS_ENV).unwrap_or_default()
+    };
+    let (ranges, rejected) = parse_via_additions(&value);
+    for entry in rejected {
+        tracing::warn!(
+            entry,
+            "{VIA_ADDITIONS_ENV}: not an IPv4 range, prefix or address"
+        );
+    }
+    if !ranges.is_empty() {
+        // Go calls it `4via6_allow_local`. Prometheus does not accept a name that starts with a digit,
+        // and refuses all other metrics with it.
+        ts_metrics::Metric::new_gauge("netstack_4via6_allow_local").set(1);
+    }
+    ranges
+});
+
+/// The ranges in the value of [`VIA_ADDITIONS_ENV`], and the entries that are none (Go
+/// `generateViaTargetAdditions`, `ipn/ipnlocal/via.go:44-102`).
+fn parse_via_additions(value: &str) -> (Vec<RangeInclusive<Ipv4Addr>>, Vec<&str>) {
+    let parse = |entry: &str| {
+        if let Some((from, to)) = entry.split_once('-') {
+            let (from, to): (Ipv4Addr, Ipv4Addr) = (from.parse().ok()?, to.parse().ok()?);
+            return (from <= to).then_some(from..=to);
+        }
+        let net: Ipv4Net = match entry.parse::<Ipv4Addr>() {
+            Ok(ip) => ip.into(),
+            Err(_) => entry.parse().ok()?,
+        };
+        Some(net.network()..=net.broadcast())
+    };
+    let (mut ranges, mut rejected) = (Vec::new(), Vec::new());
+    for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match parse(entry) {
+            Some(range) => ranges.push(range),
+            None => rejected.push(entry),
+        }
+    }
+    (ranges, rejected)
+}
+
+/// Counts refused 4via6 targets (Go `netstack.go:1534`).
+fn metric_via_host_scoped_dropped() -> &'static ts_metrics::Metric {
+    static M: LazyLock<&'static ts_metrics::Metric> =
+        LazyLock::new(|| ts_metrics::Metric::new_counter("netstack_via_host_scoped_dropped"));
+    &M
+}
+
+/// The address to dial from this host for a flow to `dst` that its class allows.
+/// [`VIA_ADDITIONS_ENV`] can make exceptions for 4via6 targets.
+pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
+    dial_target_with(dst, &VIA_ADDITIONS)
+}
+
+/// [`dial_target`] with the exceptions passed in. Every dialer asks here.
 ///
 /// IPv4 is dialed as it is. A 4via6 address stands for the IPv4 address inside it.
 /// [`RouteTable::classify`](crate::RouteTable::classify) made sure that a 4via6 route covers it. The
 /// packet filter saw only the outer address, so this is the only check of the inner one: the ranges of
 /// Go's `routelimits.IsDisallowed` (`net/routelimits/routelimits.go:96-114`, by way of
-/// `viaTargetAllowed` in `ipn/ipnlocal/via.go:107`) are refused.
+/// `viaTargetAllowed` in `ipn/ipnlocal/via.go:107`) are refused, unless `via_additions` has them.
 ///
 /// Refused whatever the operator advertises:
 /// - the rest of the tailnet's own range. A wide route such as `fd00::/8` covers it, and a peer
@@ -427,7 +516,10 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 /// - link-local and multicast, which the packet filter drops too;
 /// - the unspecified address and the forms that hold an IPv4 address (`::ffff:0:0/96`, `::/96`).
 ///   The OS connects to that IPv4 address, for which no route was checked.
-pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
+fn dial_target_with(
+    dst: SocketAddr,
+    via_additions: &[RangeInclusive<Ipv4Addr>],
+) -> Result<SocketAddr, DialError> {
     let IpAddr::V6(ip) = dst.ip() else {
         return Ok(dst);
     };
@@ -439,7 +531,8 @@ pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
             || v4.is_broadcast()
             || v4.is_link_local()
             || is_tailscale_v4(v4);
-        return if forbidden {
+        return if forbidden && !via_additions.iter().any(|range| range.contains(&v4)) {
+            metric_via_host_scoped_dropped().add(1);
             tracing::debug!(%dst, target = %v4, "dial refused: forbidden 4via6 target");
             Err(DialError::ForbiddenDestination(dst))
         } else {
@@ -469,9 +562,18 @@ async fn connect_tcp(dst: SocketAddr) -> std::io::Result<tokio::net::TcpStream> 
     sock.connect(dst).await
 }
 
-/// [`connect_tcp`] for UDP.
-async fn connect_udp(dst: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
-    let sock = tokio::net::UdpSocket::bind(unspecified(dst)).await?;
+/// [`connect_tcp`] for UDP. Sends from `src_port`, or from a random port if that one is taken (Go
+/// v1.106.8 `wgengine/netstack/netstack.go:2138-2188`).
+async fn connect_udp(dst: SocketAddr, src_port: u16) -> std::io::Result<tokio::net::UdpSocket> {
+    let mut local = unspecified(dst);
+    local.set_port(src_port);
+    let sock = match tokio::net::UdpSocket::bind(local).await {
+        Ok(sock) => sock,
+        Err(e) => {
+            tracing::debug!(%local, error = %e, "cannot keep the peer's UDP source port");
+            tokio::net::UdpSocket::bind(unspecified(dst)).await?
+        }
+    };
     sock.connect(dst).await?;
     Ok(sock)
 }
@@ -558,7 +660,9 @@ impl ProxyExitDialer {
     /// Where the proxy is to connect for this flow, if the flow is allowed.
     fn target(&self, class: FlowClass, dst: SocketAddr) -> Result<SocketAddr, DialError> {
         refuse_exit_dst_with(class, dst, self.attached)?;
-        match dial_target(dst)? {
+        // No exceptions for 4via6 targets: they are for this host, and the proxy would connect to
+        // its own loopback or link instead.
+        match dial_target_with(dst, &[])? {
             target @ SocketAddr::V4(_) => Ok(target),
             SocketAddr::V6(_) => Err(DialError::ForbiddenDestination(dst)),
         }
@@ -679,7 +783,12 @@ impl RealDialer for ProxyExitDialer {
         }
     }
 
-    async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        _src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
         // A forbidden exit destination is refused as such, as in `HostExitDialer`, so the guard
         // already holds should UDP tunnelling ever be added below.
         self.target(class, dst)?;
@@ -944,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn direct_dialer_refuses_exit_node_udp() {
         let dst = "1.2.3.4:53".parse().unwrap();
-        let err = DirectDialer.dial_udp(FlowClass::ExitNode, dst).await;
+        let err = DirectDialer.dial_udp(FlowClass::ExitNode, dst, 0).await;
         assert!(matches!(err, Err(DialError::ExitEgressRefused)));
     }
 
@@ -965,7 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn host_exit_dialer_does_not_refuse_public_exit_udp() {
         let dst: SocketAddr = "203.0.113.1:9".parse().unwrap();
-        let res = HostExitDialer.dial_udp(FlowClass::ExitNode, dst).await;
+        let res = HostExitDialer.dial_udp(FlowClass::ExitNode, dst, 0).await;
         assert!(
             !matches!(
                 res,
@@ -996,7 +1105,7 @@ mod tests {
                 matches!(tcp, Err(DialError::ForbiddenDestination(_))),
                 "exit TCP to {dst} must be refused"
             );
-            let udp = HostExitDialer.dial_udp(FlowClass::ExitNode, dst).await;
+            let udp = HostExitDialer.dial_udp(FlowClass::ExitNode, dst, 0).await;
             assert!(
                 matches!(udp, Err(DialError::ForbiddenDestination(_))),
                 "exit UDP to {dst} must be refused"
@@ -1013,7 +1122,7 @@ mod tests {
         let d = ExitDnsDialer::new(HostExitDialer, upstream_addr);
 
         let asked: SocketAddr = "172.20.10.1:53".parse().unwrap();
-        let dialed = d.dial_udp(FlowClass::ExitNode, asked).await.unwrap();
+        let dialed = d.dial_udp(FlowClass::ExitNode, asked, 0).await.unwrap();
         assert_eq!(dialed.spoof_src, asked.ip());
         dialed.sock.send(b"query").await.unwrap();
         let mut b = [0u8; 16];
@@ -1028,13 +1137,13 @@ mod tests {
         let asked: SocketAddr = "127.0.0.2:53".parse().unwrap();
         let class = FlowClass::ExitNode;
         assert!(matches!(
-            d.dial_udp(class, asked).await,
+            d.dial_udp(class, asked, 0).await,
             Err(DialError::ForbiddenDestination(_))
         ));
 
         let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         tx.send_replace(Some(first.local_addr().unwrap()));
-        let old = d.dial_udp(class, asked).await.unwrap();
+        let old = d.dial_udp(class, asked, 0).await.unwrap();
         let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let next = second.local_addr().unwrap();
         tx.send_replace(Some(next));
@@ -1044,7 +1153,7 @@ mod tests {
         );
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         tx.send_replace(Some(udp.local_addr().unwrap()));
-        let new = d.dial_udp(class, asked).await.unwrap();
+        let new = d.dial_udp(class, asked, 0).await.unwrap();
         assert_eq!(new.sock.peer_addr().unwrap(), udp.local_addr().unwrap());
         assert_eq!(new.spoof_src, asked.ip());
 
@@ -1055,7 +1164,7 @@ mod tests {
             Err(DialError::ForbiddenDestination(_))
         ));
         assert!(matches!(
-            d.dial_udp(class, asked).await,
+            d.dial_udp(class, asked, 0).await,
             Err(DialError::ForbiddenDestination(_))
         ));
     }
@@ -1068,7 +1177,7 @@ mod tests {
         for dst in ["192.168.50.1:80", "172.20.10.1:5353", "127.0.0.1:22"] {
             let dst: SocketAddr = dst.parse().unwrap();
             assert!(matches!(
-                d.dial_udp(FlowClass::ExitNode, dst).await,
+                d.dial_udp(FlowClass::ExitNode, dst, 0).await,
                 Err(DialError::ForbiddenDestination(_))
             ));
             assert!(matches!(
@@ -1097,7 +1206,7 @@ mod tests {
             assert!(!d.redirect(FlowClass::ExitNode, dst), "{dst} redirected");
             assert!(
                 matches!(
-                    d.dial_udp(FlowClass::ExitNode, dst).await,
+                    d.dial_udp(FlowClass::ExitNode, dst, 0).await,
                     Err(DialError::ForbiddenDestination(_))
                 ),
                 "{dst} not refused"
@@ -1358,13 +1467,56 @@ mod tests {
         }
     }
 
+    /// The cases of Go's `TestGenerateViaTargetAdditions` (`ipn/ipnlocal/via_test.go`).
+    #[test]
+    fn via_additions_are_parsed_as_in_go() {
+        let range = |from: &str, to: &str| from.parse().unwrap()..=to.parse().unwrap();
+        for (value, ranges, rejected) in [
+            ("", vec![], vec![]),
+            (" , ", vec![], vec![]),
+            ("asdf,fdsa", vec![], vec!["asdf", "fdsa"]),
+            (
+                "100.0.0.0-100.1.0.0",
+                vec![range("100.0.0.0", "100.1.0.0")],
+                vec![],
+            ),
+            (
+                "127.1.0.0/16",
+                vec![range("127.1.0.0", "127.1.255.255")],
+                vec![],
+            ),
+            (
+                "255.255.255.255",
+                vec![range("255.255.255.255", "255.255.255.255")],
+                vec![],
+            ),
+            ("127.0.0.9-127.0.0.1", vec![], vec!["127.0.0.9-127.0.0.1"]),
+            (
+                "fe80::-fe80::ffff,fe80::/120,[fe80::],fe80::",
+                vec![],
+                vec!["fe80::-fe80::ffff", "fe80::/120", "[fe80::]", "fe80::"],
+            ),
+            (
+                "\n\n192.0.0.5-192.0.0.10\n ,\tasdf,\t127.1.0.0/16,      8.8.8.8\t\t",
+                vec![
+                    range("192.0.0.5", "192.0.0.10"),
+                    range("127.1.0.0", "127.1.255.255"),
+                    range("8.8.8.8", "8.8.8.8"),
+                ],
+                vec!["asdf"],
+            ),
+        ] {
+            assert_eq!(parse_via_additions(value), (ranges, rejected), "{value:?}");
+        }
+    }
+
     /// The reply must carry the 4via6 address that the peer sent to, not the IPv4 target.
     #[tokio::test]
     async fn a_4via6_udp_reply_comes_from_the_4via6_address() {
         let dst: SocketAddr = "[fd7a:115c:a1e0:b1a:0:7:c000:201]:9".parse().unwrap();
         for dialed in [
-            DirectDialer.dial_udp(FlowClass::Subnet, dst).await,
-            HostExitDialer.dial_udp(FlowClass::Subnet, dst).await,
+            DirectDialer.dial_udp(FlowClass::Subnet, dst, 0).await,
+            HostExitDialer.dial_udp(FlowClass::Subnet, dst, 0).await,
         ] {
             let dialed = dialed.unwrap();
             assert_eq!(dialed.spoof_src, dst.ip());
@@ -1391,8 +1543,8 @@ mod tests {
         let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
         let dst = udp.local_addr().unwrap();
         for dialed in [
-            DirectDialer.dial_udp(FlowClass::Subnet, dst).await,
-            HostExitDialer.dial_udp(FlowClass::Subnet, dst).await,
+            DirectDialer.dial_udp(FlowClass::Subnet, dst, 0).await,
+            HostExitDialer.dial_udp(FlowClass::Subnet, dst, 0).await,
         ] {
             let dialed = dialed.unwrap();
             assert_eq!(dialed.spoof_src, dst.ip());
@@ -1443,13 +1595,47 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), dst);
     }
 
+    /// A server that expects a fixed source port must see the one that the peer uses. If the host
+    /// already uses that port, the flow gets another one instead of none.
+    #[tokio::test]
+    async fn udp_keeps_the_source_port_of_the_peer_if_it_is_free() {
+        for ip in ["127.0.0.1", "::1"] {
+            let Ok(server) = tokio::net::UdpSocket::bind((ip, 0)).await else {
+                continue; // no IPv6 on this host
+            };
+            let dst = server.local_addr().unwrap();
+            let seen_from = async |dialed: &DialedUdp| {
+                dialed.sock.send(b"hi").await.unwrap();
+                server.recv_from(&mut [0; 2]).await.unwrap().1.port()
+            };
+            // Another process can take the port between the probe and the dial.
+            let mut kept = None;
+            for _ in 0..10 {
+                let probe = tokio::net::UdpSocket::bind(unspecified(dst)).await.unwrap();
+                let port = probe.local_addr().unwrap().port();
+                drop(probe);
+                let dialed = DirectDialer.dial_udp(FlowClass::Subnet, dst, port).await;
+                let dialed = dialed.unwrap();
+                if seen_from(&dialed).await == port {
+                    kept = Some((port, dialed));
+                    break;
+                }
+            }
+            let (port, _first) = kept.expect("the source port of the peer is never kept");
+
+            let second = HostExitDialer.dial_udp(FlowClass::Subnet, dst, port).await;
+            let second = second.expect("a port in use must not stop the flow");
+            assert_ne!(seen_from(&second).await, port);
+        }
+    }
+
     /// The opt-in exit dialer egresses UDP, spoofing replies from the dialed destination. (Uses a
     /// subnet flow: a loopback destination is forbidden for exit flows, and the socket path is shared.)
     #[tokio::test]
     async fn host_exit_dialer_egresses_udp() {
         let dst = "127.0.0.1:53".parse().unwrap();
         let dialed = HostExitDialer
-            .dial_udp(FlowClass::Subnet, dst)
+            .dial_udp(FlowClass::Subnet, dst, 0)
             .await
             .expect("host exit dialer should egress UDP");
         assert_eq!(dialed.spoof_src, dst.ip());
@@ -1680,7 +1866,7 @@ mod tests {
             auth: None,
         });
         let dst = "1.2.3.4:53".parse().unwrap();
-        let err = dialer.dial_udp(FlowClass::ExitNode, dst).await;
+        let err = dialer.dial_udp(FlowClass::ExitNode, dst, 0).await;
         assert!(matches!(err, Err(DialError::ProxyUdpUnsupported)));
     }
 
@@ -1835,7 +2021,7 @@ mod tests {
                 matches!(err, Err(DialError::ForbiddenDestination(d)) if d == dst),
                 "exit dial to {forbidden} must be refused"
             );
-            let err = dialer.dial_udp(FlowClass::ExitNode, dst).await.err();
+            let err = dialer.dial_udp(FlowClass::ExitNode, dst, 0).await.err();
             assert!(
                 matches!(err, Some(DialError::ForbiddenDestination(d)) if d == dst),
                 "exit UDP to {forbidden} must be refused"
@@ -1875,7 +2061,7 @@ mod tests {
             matches!(tcp, Err(DialError::ForbiddenDestination(d)) if d == lan),
             "{tcp:?}"
         );
-        let udp = dialer.dial_udp(FlowClass::ExitNode, lan).await.err();
+        let udp = dialer.dial_udp(FlowClass::ExitNode, lan, 0).await.err();
         assert!(
             matches!(udp, Some(DialError::ForbiddenDestination(d)) if d == lan),
             "{udp:?}"
@@ -1907,7 +2093,7 @@ mod tests {
                 matches!(&tcp, Err(DialError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
                 "{class:?} {dst}: {tcp:?}"
             );
-            let udp = dialer.dial_udp(class, dst).await.err();
+            let udp = dialer.dial_udp(class, dst, 0).await.err();
             assert!(
                 matches!(udp, Some(DialError::ProxyUdpUnsupported)),
                 "{class:?} {dst}: {udp:?}"
@@ -1932,7 +2118,7 @@ mod tests {
             matches!(&tcp, Err(DialError::Io(e)) if e.kind() == std::io::ErrorKind::Other),
             "{tcp:?}"
         );
-        let udp = dialer.dial_udp(FlowClass::ExitNode, public).await.err();
+        let udp = dialer.dial_udp(FlowClass::ExitNode, public, 0).await.err();
         assert!(matches!(udp, Some(DialError::Io(_))), "{udp:?}");
     }
 

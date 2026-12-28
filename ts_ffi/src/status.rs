@@ -308,7 +308,9 @@ pub unsafe extern "C" fn ts_whois(
 /// The object has:
 /// - `self_node` (`null` before the first netmap) and `peers`. A node has the fields a node of
 ///   [`ts_ipn_bus_next`](crate::ts_ipn_bus_next) has, and its traffic: `rx_bytes`, `tx_bytes`,
-///   `last_handshake` (Unix seconds or `null`) and `in_engine`.
+///   `last_handshake` (Unix seconds or `null`) and `in_engine`. It also has `protocol`, the protocol
+///   of the current WireGuard session with a peer, and `last_protocol`, which stays after the session
+///   ends. Both are `"wg-v1"`, `"wg-v1-ts-pqh-v1"` (a hybrid post-quantum handshake) or `null`.
 /// - `magic_dns_suffix`: a string or `null`.
 /// - `current_tailnet`: `null` before the first netmap, or an object with `stable_id`.
 /// - `client_version`: the object of [`ts_client_version`]. It is `null` unless
@@ -555,13 +557,16 @@ pub(crate) fn client_version_json(v: &tailscale::ClientVersion) -> Value {
     })
 }
 
-/// A node as the status has it: with its traffic counters.
+/// A node as the status has it: with its traffic counters and session protocols.
 fn status_node_json(node: &tailscale::StatusNode) -> Value {
     let mut object = node_json(node);
     object["rx_bytes"] = node.rx_bytes.into();
     object["tx_bytes"] = node.tx_bytes.into();
     object["last_handshake"] = node.last_handshake.map(|at| at.timestamp()).into();
     object["in_engine"] = node.in_engine.into();
+    let name = tailscale::SessionProtocol::as_str;
+    object["protocol"] = node.protocol.map(name).into();
+    object["last_protocol"] = node.last_protocol.map(name).into();
     object
 }
 
@@ -623,6 +628,8 @@ pub(crate) mod tests {
         node.tx_bytes = 22;
         node.last_handshake = Some("2026-02-03T04:05:07.5Z".parse().unwrap());
         node.in_engine = true;
+        node.protocol = Some(tailscale::SessionProtocol::WireGuardV1);
+        node.last_protocol = Some(tailscale::SessionProtocol::WireGuardV1PqHybridV1);
         node
     }
 
@@ -645,6 +652,8 @@ pub(crate) mod tests {
             "tx_bytes": 22,
             "last_handshake": 1_770_091_507,
             "in_engine": true,
+            "protocol": "wg-v1",
+            "last_protocol": "wg-v1-ts-pqh-v1",
         });
         assert_eq!(encoded["peers"], json!([expected]));
         assert_eq!(encoded["self_node"], expected);

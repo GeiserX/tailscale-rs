@@ -291,7 +291,9 @@ impl IpnBusWatcher {
     ///   `peers_removed` (stable ids) instead. With `NOTIFY_PEER_PATCHES`, also `peers_patched`:
     ///   dicts with a `stable_id` and the new `online` or `last_seen`.
     /// - `peer_state`: with `NOTIFY_PEER_WIREGUARD_STATE`, a dict from the `stable_id` of a peer to
-    ///   `{"state": "none" | "handshake" | "established" | "expired", "at_ms": <Unix ms>}`.
+    ///   `{"state": "none" | "handshake" | "established" | "expired", "at_ms": <Unix ms>,
+    ///   "protocol": <str> | None}`. The protocol of an established session is `"wg-v1"`, or
+    ///   `"wg-v1-ts-pqh-v1"` if its handshake was a hybrid post-quantum one; else it is `None`.
     /// - `self`: this node, when it changed.
     ///
     /// A node is a dict as in `netmap()`. It has no traffic counters: read them with `status()`.
@@ -393,7 +395,8 @@ mod tests {
         notify.peers_changed = Some(vec![node()]);
         notify.peers_removed = Some(vec![ts::StableNodeId("gone".into())]);
         let at = "2026-02-03T04:05:06.780Z".parse().unwrap();
-        let state = ts::PeerState::new(ts::PeerWireGuardState::Established, at);
+        let state = ts::PeerState::new(ts::PeerWireGuardState::Established, at)
+            .with_protocol(ts::SessionProtocol::WireGuardV1PqHybridV1);
         notify.peer_state = Some([(ts::StableNodeId("n1".into()), state)].into());
 
         Python::initialize();
@@ -406,7 +409,8 @@ mod tests {
                 c"(lambda node: {
                     'browse_to_url': 'https://login.example.com/a/1',
                     'peers': [node], 'peers_changed': [node], 'peers_removed': ['gone'],
-                    'peer_state': {'n1': {'state': 'established', 'at_ms': 1770091506780}},
+                    'peer_state': {'n1': {'state': 'established', 'at_ms': 1770091506780,
+                                          'protocol': 'wg-v1-ts-pqh-v1'}},
                 })({'stable_id': 'n1', 'display_name': 'peer.tail1.ts.net',
                     'ipv4': '100.64.0.2', 'ipv6': 'fd7a:115c:a1e0::2', 'online': True,
                     'last_seen': 1770091506, 'allowed_routes': ['10.0.0.0/24'],

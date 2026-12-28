@@ -2127,6 +2127,12 @@ async fn up_pump(
     }
 }
 
+/// Packets dropped because the device did not take the ones before them.
+static DEVICE_QUEUE_FULL_DROPPED: std::sync::LazyLock<&ts_metrics::Metric> =
+    std::sync::LazyLock::new(|| {
+        ts_metrics::Metric::new_counter("tun_device_queue_full_dropped_packets")
+    });
+
 /// The TUN downlink pump: gives the packets from peers to the sockets of this process and to the
 /// device. The dataplane has checked their source and applied the packet filter.
 async fn down_pump(
@@ -2135,23 +2141,41 @@ async fn down_pump(
     to_netstack: ToNetstack,
     self_disco: ts_keys::DiscoPublicKey,
 ) {
-    while let Some(mut bufs) = down.recv().await {
-        // Go tstun isSelfDisco.
-        bufs.retain(|p| {
-            let own = is_self_disco(p.as_ref(), self_disco);
-            if own {
-                tracing::debug!("dropping own disco packet inbound to TUN");
+    // Keep taking batches for local sockets while a device write is pending. Both futures
+    // belong to the pump, so stopping the actor cancels a pending write too.
+    let (to_device, mut writes) = crate::dataplane::overlay_queue();
+    let dispatch = async move {
+        while let Some(mut bufs) = down.recv().await {
+            // Go tstun isSelfDisco.
+            bufs.retain(|p| {
+                let own = is_self_disco(p.as_ref(), self_disco);
+                if own {
+                    tracing::debug!("dropping own disco packet inbound to TUN");
+                }
+                !own
+            });
+            let bufs = to_netstack.divert(bufs);
+            if bufs.is_empty() {
+                continue;
             }
-            !own
-        });
-        let bufs = to_netstack.divert(bufs);
-        if bufs.is_empty() {
-            continue;
+            match to_device.try_send(bufs) {
+                Ok(0) => {}
+                Ok(dropped) => {
+                    DEVICE_QUEUE_FULL_DROPPED.add(dropped as i64);
+                    tracing::trace!(dropped, "TUN device queue full, dropped packets");
+                }
+                Err(_) => return,
+            }
         }
-        if let Err(e) = device.send(bufs).await {
-            tracing::warn!(error = %e, "tun send error");
+    };
+    let write = async move {
+        while let Some(bufs) = writes.recv().await {
+            if let Err(e) = device.send(bufs).await {
+                tracing::warn!(error = %e, "tun send error");
+            }
         }
-    }
+    };
+    tokio::join!(dispatch, write);
 
     tracing::warn!("tun downlink shut down!");
 }
@@ -3004,6 +3028,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, _msg: crate::MajorLinkChange, ctx: &mut Context<Self, Self::Reply>) {
+        self.dns_view.borrow().doh_connections.network_changed();
         // A new network can bring new LAN subnets. While an exit node is configured, re-scan and
         // re-apply routes on every major link change — both when LAN access is on (to move the
         // local exception to the new LAN, Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`) and when
@@ -7899,7 +7924,7 @@ pub(crate) mod tests {
     }
 
     /// Keeps what the pump writes.
-    struct FakeDevice(tokio::sync::mpsc::UnboundedSender<Vec<ts_packet::PacketMut>>);
+    struct FakeDevice(tokio::sync::mpsc::Sender<Vec<ts_packet::PacketMut>>);
 
     impl ts_transport::OverlayTransport for FakeDevice {
         type Error = std::io::Error;
@@ -7909,7 +7934,7 @@ pub(crate) mod tests {
             Iter: IntoIterator<Item = ts_packet::PacketMut> + Send,
             Iter::IntoIter: Send,
         {
-            self.0.send(packets.into_iter().collect()).unwrap();
+            self.0.send(packets.into_iter().collect()).await.unwrap();
             Ok(())
         }
 
@@ -7920,11 +7945,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// Hold a device write pending while another full queue of host packets arrives.
+    #[tokio::test]
+    async fn a_stalled_device_does_not_hold_up_a_ready_socket() {
+        use netstack::netcore::{Endpoint, EndpointChange};
+        use ts_dataplane::{async_tokio::OVERLAY_OUTPUT_BYTES, packet_queue::MIN_PACKET_COST};
+
+        let own = Ipv4Addr::new(100, 64, 0, 1);
+        let endpoints = crate::tun_endpoints::TunEndpoints::default();
+        endpoints.add_addresses([own.into()]);
+        endpoints.change(
+            Endpoint::Udp {
+                addr: None,
+                port: 80,
+            },
+            EndpointChange::Opened,
+        );
+        let (queue, mut sockets) = crate::dataplane::overlay_queue();
+        let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
+        let (dataplane, down) = crate::dataplane::overlay_queue();
+        let (written, mut device) = tokio::sync::mpsc::channel(1);
+        written.try_send(Vec::new()).unwrap();
+        let mut pump = std::pin::pin!(super::down_pump(
+            Arc::new(FakeDevice(written)),
+            down,
+            to_netstack,
+            [0; 32].into(),
+        ));
+        let packet = |port| {
+            let mut bytes = Vec::new();
+            etherparse::PacketBuilder::ipv4([100, 64, 0, 2], own.octets(), 64)
+                .udp(4000, port)
+                .write(&mut bytes, b"data")
+                .unwrap();
+            ts_packet::PacketMut::from(bytes)
+        };
+        let mut read = std::pin::pin!(sockets.recv());
+        assert!(futures::poll!(&mut read).is_pending());
+        assert_eq!(dataplane.try_send(vec![packet(81)]).unwrap(), 0);
+        assert!(futures::poll!(&mut pump).is_pending());
+
+        let limit = OVERLAY_OUTPUT_BYTES / MIN_PACKET_COST;
+        let host = (0..limit).map(|_| packet(81)).collect();
+        assert_eq!(dataplane.try_send(host).unwrap(), 0);
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(
+            dataplane.try_send(vec![packet(80)]).unwrap(),
+            0,
+            "ready socket lost its packet"
+        );
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(
+            futures::poll!(&mut read),
+            std::task::Poll::Ready(Some(vec![packet(80)]))
+        );
+
+        // Only a full device queue drops the next host packet. Unblock it and drain in order.
+        let before = super::DEVICE_QUEUE_FULL_DROPPED.value();
+        assert_eq!(dataplane.try_send(vec![packet(82)]).unwrap(), 0);
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(super::DEVICE_QUEUE_FULL_DROPPED.value(), before + 1);
+        assert!(device.try_recv().unwrap().is_empty());
+        tokio::join!(pump, async {
+            assert_eq!(device.recv().await.unwrap(), [packet(81)]);
+            assert_eq!(device.recv().await.unwrap().len(), limit);
+            // There is room again.
+            assert_eq!(dataplane.try_send(vec![packet(83)]).unwrap(), 0);
+            assert_eq!(device.recv().await.unwrap(), [packet(83)]);
+            assert_eq!(super::DEVICE_QUEUE_FULL_DROPPED.value(), before + 1);
+            drop(dataplane);
+            assert!(device.recv().await.is_none());
+        });
+    }
+
     /// The pump gives a socket of this process its packets and the device all others, in order.
     #[tokio::test]
     async fn the_down_pump_shares_the_packets_between_the_sockets_and_the_device() {
         use netstack::netcore::{Endpoint, EndpointChange};
-        use tokio::sync::mpsc::unbounded_channel;
 
         let own = Ipv4Addr::new(100, 64, 0, 1);
         let endpoints = crate::tun_endpoints::TunEndpoints::default();
@@ -7934,9 +8031,9 @@ pub(crate) mod tests {
             port: 80,
         };
         endpoints.change(listener, EndpointChange::Opened);
-        let (queue, mut sockets) = unbounded_channel();
-        let (written, mut device) = unbounded_channel();
-        let (dataplane, down) = unbounded_channel();
+        let (queue, mut sockets) = crate::dataplane::overlay_queue();
+        let (written, mut device) = tokio::sync::mpsc::channel(2);
+        let (dataplane, down) = crate::dataplane::overlay_queue();
         let packets = |ports: &[u16]| -> Vec<Vec<u8>> {
             let packet = |port| {
                 let mut packet = Vec::new();
@@ -7970,7 +8067,7 @@ pub(crate) mod tests {
             let mut batch = packets(ports);
             batch.extend([disco(81), disco(9)]);
             let batch = batch.into_iter().map(Into::into).collect();
-            dataplane.send(batch).unwrap();
+            dataplane.try_send(batch).unwrap();
         }
         drop(dataplane);
         let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
@@ -7982,22 +8079,17 @@ pub(crate) mod tests {
         )
         .await;
 
-        let all = async |from: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
-            let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
-            while let Some(batch) = from.recv().await {
-                let batch: Vec<ts_packet::PacketMut> = batch;
-                batches.push(batch.iter().map(|p| p.as_ref().to_vec()).collect());
-            }
-            batches
+        let bytes = |batch: Vec<ts_packet::PacketMut>| -> Vec<Vec<u8>> {
+            batch.iter().map(|p| p.as_ref().to_vec()).collect()
         };
-        assert_eq!(
-            all(&mut sockets).await,
-            [packets(&[80, 80]), packets(&[80])]
-        );
-        assert_eq!(
-            all(&mut device).await,
-            [packets(&[22, 443]), packets(&[8080])]
-        );
+        for expected in [packets(&[80, 80]), packets(&[80])] {
+            assert_eq!(bytes(sockets.recv().await.unwrap()), expected);
+        }
+        assert!(sockets.recv().await.is_none());
+        for expected in [packets(&[22, 443]), packets(&[8080])] {
+            assert_eq!(bytes(device.recv().await.unwrap()), expected);
+        }
+        assert!(device.recv().await.is_none());
     }
 
     /// A real kernel puts fragments together for a program of the host. For the port of a socket of
@@ -8007,7 +8099,7 @@ pub(crate) mod tests {
     #[ignore = "needs root"]
     async fn root_the_kernel_puts_no_packet_for_a_socket_together() {
         use netstack::netcore::{Endpoint, EndpointChange};
-        use tokio::{net::UdpSocket, sync::mpsc::unbounded_channel, time::timeout};
+        use tokio::{net::UdpSocket, time::timeout};
         use ts_test_util::sh;
 
         if !ts_test_util::in_new_netns(
@@ -8102,8 +8194,8 @@ pub(crate) mod tests {
             port: 80,
         };
         endpoints.change(socket, EndpointChange::Opened);
-        let (queue, _sockets) = unbounded_channel();
-        let (dataplane, down) = unbounded_channel();
+        let (queue, _sockets) = crate::dataplane::overlay_queue();
+        let (dataplane, down) = crate::dataplane::overlay_queue();
         let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
         let pump = tokio::spawn(super::down_pump(device, down, to_netstack, [0; 32].into()));
 
@@ -8115,7 +8207,7 @@ pub(crate) mod tests {
                 let parts = fragments((own, port).into(), &payload, whole);
                 assert_eq!(parts.len(), if whole { 1 } else { 3 });
                 let parts = parts.into_iter().map(Into::into).collect();
-                dataplane.send(parts).unwrap();
+                dataplane.send(parts).await.unwrap();
             }
             let mut buf = [0; 200];
             // The second datagram arrives, so the kernel is done with the first one.
@@ -8308,6 +8400,19 @@ pub(crate) mod tests {
             assert_eq!(log.lock().unwrap().route_calls.len(), 2);
             assert_eq!(registered(&log), magic_dns());
             assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+        }
+
+        /// And it ends the DNS-over-HTTPS connections of the network that the host has left.
+        #[tokio::test]
+        async fn a_link_change_ends_the_kept_doh_connections() {
+            let (actor, _log, _keep) = start_with_dns(false).await;
+            let view = actor.ask(crate::tun_actor::DnsViewForTest).await.unwrap();
+            let told = view.doh_connections.until_network_changed();
+            let change = async { actor.ask(MajorLinkChange).await.unwrap() };
+            let both = async { tokio::join!(told, change) };
+            tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .unwrap();
         }
 
         /// What the fixture node, which has an IPv6 address, registers with the OS.
@@ -8526,7 +8631,7 @@ pub(crate) mod tests {
                 },
             );
             let (up, _up_rx) = OverlayToDataplane::for_test(env.datapath_activity.clone());
-            let (_down_tx, down) = tokio::sync::mpsc::unbounded_channel();
+            let (_down_tx, down) = crate::dataplane::overlay_queue();
             let (dns_health_tx, dns_health_rx) = watch::channel(None);
             let (router_health_tx, router_health_rx) = watch::channel(None);
             let actor = TunActor::spawn((
@@ -8538,7 +8643,7 @@ pub(crate) mod tests {
                 router_health_tx,
                 crate::tun_endpoints::ToNetstack {
                     endpoints: Default::default(),
-                    queue: tokio::sync::mpsc::unbounded_channel().0,
+                    queue: crate::dataplane::overlay_queue().0,
                 },
                 None,
             ));
@@ -8614,7 +8719,7 @@ pub(crate) mod tests {
                 port: 80,
             };
             endpoints.change(listener, EndpointChange::Opened);
-            let (queue, _sockets) = tokio::sync::mpsc::unbounded_channel();
+            let (queue, _sockets) = crate::dataplane::overlay_queue();
             let pump = ToNetstack {
                 endpoints: endpoints.clone(),
                 queue: queue.clone(),

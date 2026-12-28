@@ -385,13 +385,15 @@ mod tests {
         notify.peers_changed = Some(vec![engine_node()]);
         notify.peers_removed = Some(vec![tailscale::StableNodeId("gone".into())]);
         let at = "2026-02-03T04:05:06.780Z".parse().unwrap();
-        let state = tailscale::PeerState::new(tailscale::PeerWireGuardState::Established, at);
+        let state = tailscale::PeerState::new(tailscale::PeerWireGuardState::Established, at)
+            .with_protocol(tailscale::SessionProtocol::WireGuardV1PqHybridV1);
         notify.peer_state = Some([(tailscale::StableNodeId("n1".into()), state)].into());
 
         let text = |text: &str| Value::Text(text.to_owned());
         let state = PeerState {
             state: "established".to_owned(),
             at_ms: 1_770_091_506_780,
+            protocol: Some("wg-v1-ts-pqh-v1"),
         };
         // `node()` has no traffic counters, although `engine_node()` was given some.
         assert_eq!(

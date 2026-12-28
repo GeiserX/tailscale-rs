@@ -1265,6 +1265,16 @@ mod tests {
             .expect("the lease is taken")
     }
 
+    /// [`store_at`] for an owner that waits for a write in progress. It waits as long as in
+    /// production: that write still has to reach the disk, which can take longer than the short
+    /// [`LEASE_WAIT`] of the tests.
+    async fn store_after_write(dir: &Path) -> TkaChainStore {
+        let lease = ProfileLease::acquire_within(dir, Duration::from_secs(5))
+            .await
+            .expect("the lease is free after the write");
+        TkaChainStore::with_lease(Some(lease))
+    }
+
     fn lock_on(at: &SyncedTka) -> TkaStatus {
         TkaStatus {
             head: head(at).to_base32(),
@@ -2437,7 +2447,8 @@ mod tests {
         );
         drop(owner);
         let next = next.to_path_buf();
-        let next = tokio::spawn(async move { TkaAuthority::open(store_at(&next).await).await });
+        let next =
+            tokio::spawn(async move { TkaAuthority::open(store_after_write(&next).await).await });
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(
             !next.is_finished(),
@@ -2480,7 +2491,7 @@ mod tests {
         open.send(()).unwrap();
         write_entered(in_progress).await;
         let mut next =
-            tokio::spawn(async move { TkaAuthority::open(store_at(&alias).await).await });
+            tokio::spawn(async move { TkaAuthority::open(store_after_write(&alias).await).await });
         let early = tokio::time::timeout(Duration::from_millis(40), &mut next).await;
         let waited = early.is_err();
         release.send(()).unwrap();

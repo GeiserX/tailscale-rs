@@ -33,21 +33,26 @@ use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_magicsock::{
     BindingVerifier, DirectTransport, MagicSock, PeerCapVersionLookup, SelfEndpoint,
 };
+use ts_packet::PacketMut;
 use ts_transport::{
-    BatchRecvIter, PeerId, PeerLookup, UnderlayTransport, UnderlayTransportExt, UnderlayTransportId,
+    BatchRecvIter, Path, PeerId, PeerLookup, UnderlayTransport, UnderlayTransportExt,
+    UnderlayTransportId,
 };
 
 use crate::{
     Env, Error,
     control_runner::LinkState,
     dataplane::{
-        DatapathActivity, DataplaneActor, NewUnderlayTransport, PeerActivity,
-        UnderlayFromDataplane, UnderlayToDataplane,
+        DatapathActivity, DataplaneActor, InstallCookieReplySink, Intake, NewUnderlayTransport,
+        PeerActivity, UnderlayFromDataplane, UnderlayToDataplane,
     },
+    latest,
     multiderp::{self, Multiderp},
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+#[cfg(test)]
+mod receive_tests;
 mod relay_client;
 mod relay_server;
 pub use relay_client::StartRelayClient;
@@ -82,8 +87,9 @@ pub struct DiscoKeyObserved {
 ///
 /// [`verify_binding`] runs inside a synchronous verifier callback on the packet path, so it cannot
 /// `await` a bus publish; it hands the sighting to [`run_disco_key_observer`], which does. Sending
-/// is non-blocking and lossy-by-drop only if the forwarder has stopped, which is shutdown.
-type DiscoKeyObserver = tokio::sync::mpsc::UnboundedSender<DiscoKeyObserved>;
+/// does not wait. Only the last sighting of each peer waits for the forwarder, as only that one says
+/// which key the peer uses now.
+type DiscoKeyObserver = latest::Sender<PeerId, DiscoKeyObserved>;
 
 /// Forward inactive-key sightings from the packet path onto the bus for the peer tracker.
 ///
@@ -92,7 +98,7 @@ type DiscoKeyObserver = tokio::sync::mpsc::UnboundedSender<DiscoKeyObserved>;
 /// there. Duplicates are expected and harmless: several frames can arrive under the old key before
 /// the switch lands, and the tracker no-ops once the key is already active.
 async fn run_disco_key_observer(
-    mut observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+    mut observed: latest::Receiver<PeerId, DiscoKeyObserved>,
     env: Env,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -121,7 +127,7 @@ pub(crate) mod test_support {
 
     /// Run the real observer forwarder until its channel closes.
     pub(crate) async fn run_observer(
-        observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+        observed: latest::Receiver<PeerId, DiscoKeyObserved>,
         env: Env,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
@@ -386,8 +392,14 @@ pub struct DirectManager {
     env: Env,
     /// Whether the last [`LinkState`] had a network, to see it come back.
     network_up: bool,
+    /// When a [`DerpRecvError`] last published [`MeasureNow`](crate::derp_latency::MeasureNow),
+    /// used to coalesce bursts of DERP errors into one latency re-measure.
+    last_derp_error_measure: Option<tokio::time::Instant>,
     tasks: JoinSet<()>,
 }
+
+/// Minimum interval between `MeasureNow` publications triggered by `DerpRecvError` bursts.
+const DERP_ERROR_MEASURE_COALESCE: Duration = Duration::from_secs(5);
 
 #[kameo::messages]
 impl DirectManager {
@@ -496,11 +508,17 @@ impl DirectManager {
                 self.portmap_note_rebind(sock);
                 if r.is_ok() {
                     self.notify_derp_rebind().await;
+                    if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+                        tracing::trace!(error = %e, "publishing MeasureNow after rebind");
+                    }
                 }
                 r
             }
             None => {
                 self.notify_derp_rebind().await;
+                if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+                    tracing::trace!(error = %e, "publishing MeasureNow after rebind");
+                }
                 Ok(())
             }
         }
@@ -535,8 +553,9 @@ impl DirectManager {
     /// still re-learns reflexives as the re-ping pongs arrive), mirroring how [`run_stun_prober`]
     /// treats those cases.
     ///
-    /// The bare [`rebind`](Self::rebind) message and the `Device::rebind` path are left UNCHANGED so
-    /// a manual embedder's rebind stays a first-class, probe-free socket swap.
+    /// The bare [`rebind`](Self::rebind) message (the `Device::rebind` path) swaps the socket,
+    /// checks DERP connections, and publishes `MeasureNow` to re-measure home DERP latency without
+    /// running the active peer re-ping or STUN sweep.
     #[message]
     pub async fn rebind_and_reprobe(&self) -> Result<(), ts_magicsock::Error> {
         self.reprobe_after(MagicSock::rebind).await
@@ -798,7 +817,7 @@ fn verify_binding(
     claimed_node_key: Option<&NodePublicKey>,
 ) -> bool {
     // Resolve and copy out what the decision needs, so the read lock is released before the
-    // sighting is reported (the observer channel is unbounded and never blocks, but holding the
+    // sighting is reported (the observer channel never blocks, but holding the
     // peer-db lock across an unrelated send is a deadlock shape worth not having).
     let resolved = {
         let db = poisoned_read(peer_db);
@@ -822,9 +841,7 @@ fn verify_binding(
     }
 
     if matched == DiscoKeyMatch::Inactive {
-        // Best effort: a closed channel means the runtime is shutting down. The frame is still
-        // accepted — attribution is correct either way, only the active-key switch is missed.
-        let _ = observed.send(DiscoKeyObserved { peer, key: *disco });
+        observed.send(peer, DiscoKeyObserved { peer, key: *disco });
     }
 
     true
@@ -911,8 +928,10 @@ impl PeerLookup<DiscoPublicKey, PeerId> for DiscoPeerLookup {
 ///
 /// A send that finds no trusted path ([`ts_magicsock::Error::NoPath`]) drops its packets and
 /// raises `path_lost`, so the route updater moves the peer back to DERP at once.
+///
+/// While the dataplane has no room, this does not receive, and it goes on sending ([`Intake`]).
 async fn run_direct(
-    transport: impl UnderlayTransport<PeerKey = PeerId, Error = ts_magicsock::Error>,
+    transport: impl UnderlayTransport<PeerKey = PeerId, Error = ts_magicsock::Error> + Sync,
     mut from_dataplane: UnderlayFromDataplane,
     to_dataplane: UnderlayToDataplane,
     path_lost: Arc<tokio::sync::Notify>,
@@ -928,16 +947,23 @@ async fn run_direct(
     } else {
         usize::MAX
     };
+    let mut intake = Intake::new(to_dataplane);
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
 
-            from_direct = transport.recv() => {
+            from_direct = intake.read(transport.recv_with_path()) => {
+                let Some(from_direct) = from_direct else {
+                    tracing::error!("underlay receive channel closed");
+                    return;
+                };
                 for ret in from_direct.batch_iter() {
                     match ret {
-                        Ok((peer_id, pkts)) => {
+                        Ok(((peer_id, path), pkts)) => {
                             let pkts = pkts.into_iter().collect::<Vec<_>>();
-                            if !handoff_received(&to_dataplane, peer_id, pkts, handoff_limit).await {
+                            if !handoff_received(&mut intake, (peer_id, path), pkts, handoff_limit)
+                                .await
+                            {
                                 tracing::error!("underlay receive channel closed");
                                 return;
                             }
@@ -995,6 +1021,32 @@ async fn run_untrusted_copies(
                 let pkts: Vec<_> = pkts.into_iter().collect();
                 if let Err(e) = sock.send_wireguard_untrusted(&disco, &pkts).await {
                     tracing::trace!(error = %e, "sending an untrusted-path copy");
+                }
+            }
+        }
+    }
+}
+
+/// How many cookie replies may wait for the socket before more are dropped. There are some only while
+/// this node is under load, and a peer without one asks again.
+const COOKIE_REPLY_QUEUE: usize = 1024;
+
+/// Send each cookie reply back on the UDP path that its handshake message came on
+/// ([`MagicSock::send_on_path`]). A reply whose path is gone is dropped.
+async fn run_cookie_replies(
+    sock: Arc<MagicSock>,
+    mut replies: tokio::sync::mpsc::Receiver<(Path, PacketMut)>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    while !*shutdown.borrow() {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            reply = replies.recv() => {
+                let Some((path, reply)) = reply else {
+                    break;
+                };
+                if let Err(e) = sock.send_on_path(path, reply.as_ref()).await {
+                    tracing::trace!(error = %e, "sending a cookie reply");
                 }
             }
         }
@@ -1130,21 +1182,21 @@ fn receive_batching_enabled() -> bool {
 }
 
 /// Split only downstream work; the kernel/pump batch and its owned buffers stay intact.
-/// No detached tasks or new queue: per-peer order and channel failure semantics are unchanged.
+/// Per-peer order and channel failure semantics are unchanged.
 async fn handoff_received(
-    to_dataplane: &UnderlayToDataplane,
-    peer_id: PeerId,
+    intake: &mut Intake,
+    (peer_id, path): (PeerId, Option<ts_transport::Path>),
     packets: Vec<ts_packet::PacketMut>,
     limit: usize,
 ) -> bool {
     debug_assert!(limit > 0);
     if packets.len() <= limit {
-        return to_dataplane.send((peer_id, packets)).is_ok();
+        return intake.push((peer_id, path, packets));
     }
     let mut packets = packets.into_iter();
     loop {
         let chunk = packets.by_ref().take(limit).collect();
-        if to_dataplane.send((peer_id, chunk)).is_err() {
+        if !intake.push((peer_id, path, chunk)) {
             return false;
         }
         if packets.len() == 0 {
@@ -1246,6 +1298,11 @@ async fn run_stun_prober(
                     continue;
                 }
                 stun_sweep(&sock, &multiderp, &stun_cursor, &env).await;
+                if env.network_up().await
+                    && let Err(e) = env.publish(crate::derp_latency::MeasureNow).await
+                {
+                    tracing::trace!(error = %e, "publishing periodic MeasureNow");
+                }
             }
         }
     }
@@ -1724,7 +1781,7 @@ impl kameo::Actor for DirectManager {
         // A frame that arrives under the peer's *other* known disco key is accepted too, and the
         // sighting is forwarded to the peer tracker over `observed_tx` so that key becomes the one
         // we send to (Go `endpoint.checkAndUpdateDiscoKey`).
-        let (observed_tx, observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (observed_tx, observed_rx) = latest::channel();
         tasks.spawn(run_disco_key_observer(
             observed_rx,
             env.clone(),
@@ -1803,6 +1860,7 @@ impl kameo::Actor for DirectManager {
                     shutdown: env.shutdown.clone(),
                     env,
                     network_up,
+                    last_derp_error_measure: None,
                     tasks,
                 });
             }
@@ -1854,6 +1912,17 @@ impl kameo::Actor for DirectManager {
             DiscoPeerLookup(peer_db.clone()),
             untrusted_from_dataplane,
             untrusted_to_dataplane,
+            env.shutdown.clone(),
+        ));
+        let (cookie_replies, cookie_replies_rx) = tokio::sync::mpsc::channel(COOKIE_REPLY_QUEUE);
+        dataplane
+            .ask(InstallCookieReplySink {
+                sink: cookie_replies,
+            })
+            .await?;
+        tasks.spawn(run_cookie_replies(
+            sock.clone(),
+            cookie_replies_rx,
             env.shutdown.clone(),
         ));
         tasks.spawn(run_unattributed(
@@ -2016,6 +2085,7 @@ impl kameo::Actor for DirectManager {
             shutdown: env.shutdown.clone(),
             env,
             network_up,
+            last_derp_error_measure: None,
             tasks,
         })
     }
@@ -2045,10 +2115,22 @@ impl Message<multiderp::DerpRecvError> for DirectManager {
     ) {
         tracing::debug!(
             region_id = %msg.region,
-            "derp receive error; triggering ReSTUN",
+            "derp receive error; triggering ReSTUN and DERP latency re-measure",
         );
         if let Err(e) = self.re_stun().await {
             tracing::trace!(error = %e, "ReSTUN after derp receive error");
+        }
+        if self.network_up {
+            let now = tokio::time::Instant::now();
+            let due = self.last_derp_error_measure.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= DERP_ERROR_MEASURE_COALESCE
+            });
+            if due {
+                self.last_derp_error_measure = Some(now);
+                if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+                    tracing::trace!(error = %e, "publishing MeasureNow after derp receive error");
+                }
+            }
         }
     }
 }
@@ -2078,6 +2160,9 @@ impl Message<LinkState> for DirectManager {
         }
         if let Err(e) = self.re_stun().await {
             tracing::debug!(error = %e, "re-STUN on the return of the network");
+        }
+        if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+            tracing::trace!(error = %e, "publishing MeasureNow on the return of the network");
         }
     }
 }
@@ -2576,6 +2661,64 @@ mod tests {
         task.abort();
     }
 
+    /// The way that data came reaches the data plane, also through the lookup of the peer. If it got
+    /// lost, the data plane would take the data for authenticated.
+    #[tokio::test]
+    async fn received_data_reaches_the_data_plane_with_its_path() {
+        use ts_transport::{BatchRecvIter, BatchSendIter, Path, PeerLookup};
+
+        const WAY: Path = Path::PeerRelay {
+            relay: SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7777),
+            vni: 5,
+        };
+        type Received<K> = Vec<Result<(K, Vec<ts_packet::PacketMut>), ts_magicsock::Error>>;
+        /// Always receives an empty batch of peer 7.
+        struct Receiving;
+        impl UnderlayTransport for Receiving {
+            type PeerKey = u32;
+            type Error = ts_magicsock::Error;
+            async fn send(&self, _: impl BatchSendIter<u32>) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            async fn recv(&self) -> impl BatchRecvIter<u32, Error = Self::Error> {
+                std::future::pending::<Received<u32>>().await
+            }
+            async fn recv_with_path(
+                &self,
+            ) -> impl BatchRecvIter<(u32, Option<Path>), Error = Self::Error> {
+                tokio::task::yield_now().await;
+                let received: Received<_> = vec![Ok(((7, Some(WAY)), vec![]))];
+                received
+            }
+        }
+        struct Lookup;
+        impl PeerLookup<u32, PeerId> for Lookup {
+            fn lookup_key(&self, key: u32) -> Option<PeerId> {
+                Some(PeerId(key))
+            }
+        }
+        impl PeerLookup<PeerId, u32> for Lookup {
+            fn lookup_key(&self, peer: PeerId) -> Option<u32> {
+                Some(peer.0)
+            }
+        }
+
+        let (from_dataplane, _tx) = UnderlayFromDataplane::for_test(PeerActivity::default());
+        let (to_dataplane, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_direct(
+            Arc::new(Receiving).with_key_lookup(Lookup),
+            from_dataplane,
+            to_dataplane,
+            Default::default(),
+            None,
+            shutdown,
+        ));
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(received.unwrap(), Some((PeerId(7), WAY, vec![])));
+        task.abort();
+    }
+
     /// A source is learned only when its data authenticates as exactly one peer, and each
     /// datagram is decrypted on its own.
     #[tokio::test]
@@ -2796,6 +2939,42 @@ mod tests {
         task.abort();
     }
 
+    /// The running stack sends a cookie reply for a UDP path to the address in that path, although the
+    /// peer has no route at all.
+    #[tokio::test]
+    async fn a_cookie_reply_leaves_the_socket_on_its_own_path() {
+        let stack = crate::key_handoff::tests::Stack::start().await;
+        let sock = stack.direct.ask(SockHandle).await.unwrap().expect("bound");
+        let source = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let path = Path::Direct(source.local_addr().unwrap());
+        let disco = ts_keys::DiscoPrivateKey::random().public_key();
+        sock.confirm_direct_path_for_test(disco, source.local_addr().unwrap());
+
+        // Enough initiations from a stranger to put the node under load.
+        let mut stranger = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let peer = ts_tunnel::PeerId(1);
+        let config = ts_tunnel::PeerConfig {
+            key: stack.startup,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+            hybrid: false,
+        };
+        stranger.upsert_peer(peer, config);
+        let mut out = stranger.send([(peer, vec![PacketMut::from(&[0u8; 32][..])])]);
+        let init = out.to_peers.remove(&peer).unwrap().remove(0);
+
+        let (_id, _from_dataplane, to_dataplane) =
+            stack.dataplane.ask(NewUnderlayTransport).await.unwrap();
+        assert!(Intake::new(to_dataplane).push((PeerId(1), Some(path), vec![init; 200])));
+
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), source.recv_from(&mut buf))
+            .await
+            .expect("a cookie reply")
+            .unwrap();
+        assert_eq!((n, &buf[..4]), (64, &[3u8, 0, 0, 0][..]));
+    }
+
     /// A lapsed batch handed back by magicsock goes to the peer's DERP send, for a known peer only.
     #[tokio::test]
     async fn a_lapsed_batch_is_sent_over_derp() {
@@ -2932,22 +3111,26 @@ mod tests {
 
     #[tokio::test]
     async fn receive_handoff_bounds_chunks_and_preserves_peer_fifo_and_tails() {
+        let path = ts_transport::Path::Direct(([192, 0, 2, 1], 41641).into());
         for limit in [4, usize::MAX] {
             for count in [0, 1, 4, 5, 16, 64, 65] {
                 let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
                 let producer = tokio::spawn(async move {
+                    let mut tx = Intake::new(tx);
                     for peer in [PeerId(1), PeerId(2)] {
                         let packets = (0..count)
                             .map(|n| ts_packet::PacketMut::from(vec![n as u8]))
                             .collect();
-                        assert!(handoff_received(&tx, peer, packets, limit).await);
+                        assert!(
+                            handoff_received(&mut tx, (peer, Some(path)), packets, limit).await
+                        );
                     }
                 });
                 for peer in [PeerId(1), PeerId(2)] {
                     let mut received = Vec::new();
                     loop {
-                        let (from, packets) = rx.recv().await.unwrap();
-                        assert_eq!(from, peer);
+                        let (from, took, packets) = rx.recv().await.unwrap();
+                        assert_eq!((from, took), (peer, path));
                         assert!(packets.len() <= limit);
                         assert!(!packets.is_empty() || count == 0);
                         received.extend(packets.into_iter().map(|p| p.as_ref()[0]));
@@ -2968,8 +3151,8 @@ mod tests {
         let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
         let producer = tokio::spawn(async move {
             handoff_received(
-                &tx,
-                PeerId(1),
+                &mut Intake::new(tx),
+                (PeerId(1), None),
                 (0..16)
                     .map(|n| ts_packet::PacketMut::from(vec![n]))
                     .collect(),
@@ -2977,7 +3160,7 @@ mod tests {
             )
             .await
         });
-        let (_, first) = rx.recv().await.unwrap();
+        let (_, _, first) = rx.recv().await.unwrap();
         assert_eq!(first.len(), 4);
         // The consumer runs before the whole kernel batch is published, even on one worker.
         assert!(matches!(
@@ -2989,7 +3172,11 @@ mod tests {
     }
 
     /// Build a minimal netmap peer with the given disco and node keys.
-    fn node_with_keys(disco: DiscoPublicKey, node_key: NodePublicKey, stable: &str) -> Node {
+    pub(super) fn node_with_keys(
+        disco: DiscoPublicKey,
+        node_key: NodePublicKey,
+        stable: &str,
+    ) -> Node {
         Node {
             id: 1,
             stable_id: StableNodeId(stable.to_string()),
@@ -3120,11 +3307,8 @@ mod tests {
     }
 
     /// An observer channel plus its receiver, for driving [`verify_binding`] in tests.
-    fn observer() -> (
-        DiscoKeyObserver,
-        tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
-    ) {
-        tokio::sync::mpsc::unbounded_channel()
+    fn observer() -> (DiscoKeyObserver, latest::Receiver<PeerId, DiscoKeyObserved>) {
+        latest::channel()
     }
 
     /// A Ping whose claimed node key matches the netmap binding is accepted; a mismatched node key
@@ -3161,7 +3345,7 @@ mod tests {
         );
 
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().is_none(),
             "a frame under the peer's ACTIVE key reports no active-key switch"
         );
     }
@@ -3256,7 +3440,7 @@ mod tests {
         );
 
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().is_none(),
             "a refused frame must never report an active-key switch"
         );
     }
@@ -4972,6 +5156,7 @@ mod tests {
             shutdown: env.shutdown.clone(),
             env,
             network_up: true,
+            last_derp_error_measure: None,
             tasks: JoinSet::new(),
         };
         manager.rebind_and_reprobe().await.unwrap();
@@ -5524,5 +5709,193 @@ mod tests {
         stop2_tx.send(true).unwrap();
         task.await.unwrap();
         stale_task.await.unwrap();
+    }
+
+    struct MeasureNowTap(tokio::sync::mpsc::UnboundedSender<()>);
+
+    impl kameo::Actor for MeasureNowTap {
+        type Args = tokio::sync::mpsc::UnboundedSender<()>;
+        type Error = crate::Error;
+        async fn on_start(tx: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(tx))
+        }
+    }
+
+    impl Message<crate::derp_latency::MeasureNow> for MeasureNowTap {
+        type Reply = ();
+        async fn handle(
+            &mut self,
+            _: crate::derp_latency::MeasureNow,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Calling `Rebind` (the `Device::rebind` path) must publish `MeasureNow` on the bus so
+    /// home DERP latency is re-measured after a daemon-triggered rebind.
+    #[tokio::test]
+    async fn rebind_publishes_measure_now_on_bus() {
+        use kameo::actor::Spawn as _;
+        tokio::time::pause();
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = MeasureNowTap::spawn(tx);
+        env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+            .await
+            .unwrap();
+
+        direct.ask(Rebind).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("Rebind must publish MeasureNow on the bus")
+            .expect("tap channel open");
+
+        shutdown_tx.send(true).unwrap();
+    }
+
+    /// `DerpRecvError` must publish a coalesced `MeasureNow` on the bus, and the periodic
+    /// `run_stun_prober` loop must also publish `MeasureNow` while peers are active and the
+    /// network is up.
+    #[tokio::test]
+    async fn derp_recv_error_and_periodic_prober_publish_measure_now() {
+        use kameo::actor::Spawn as _;
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp.clone()));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = MeasureNowTap::spawn(tx);
+        env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        let rid = ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap());
+        direct
+            .ask(multiderp::DerpRecvError { region: rid })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("first DerpRecvError must publish MeasureNow")
+            .expect("tap open");
+
+        // A second error within the coalescing window must not emit a duplicate MeasureNow.
+        direct
+            .ask(multiderp::DerpRecvError { region: rid })
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "burst DerpRecvError must be coalesced"
+        );
+
+        // After the coalescing window elapses, another DerpRecvError publishes MeasureNow again.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        direct
+            .ask(multiderp::DerpRecvError { region: rid })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("DerpRecvError after coalescing window must publish MeasureNow")
+            .expect("tap open");
+
+        // Periodic prober publishes MeasureNow when peers are active and network is up.
+        let sock = Arc::new(
+            MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let peer = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "peer",
+        );
+        let prober = tokio::spawn(run_stun_prober(
+            sock,
+            db_with(peer),
+            multiderp,
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+            env.clone(),
+        ));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("periodic prober must publish MeasureNow while peers are active")
+            .expect("tap open");
+
+        shutdown_tx.send(true).unwrap();
+        prober.await.unwrap();
+    }
+
+    /// Returning from network-down (`LinkState { up: true }`) must publish `MeasureNow` on the
+    /// bus, while going down or receiving a duplicate `up: true` must not.
+    #[tokio::test]
+    async fn link_state_up_publishes_measure_now() {
+        use kameo::actor::Spawn as _;
+        let (env, _shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = MeasureNowTap::spawn(tx);
+        env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+            .await
+            .unwrap();
+
+        // Going down must not publish MeasureNow.
+        direct
+            .ask(crate::control_runner::LinkState { up: false })
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "link down must not publish MeasureNow"
+        );
+
+        // Coming back up must publish MeasureNow.
+        direct
+            .ask(crate::control_runner::LinkState { up: true })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("link up after down must publish MeasureNow")
+            .expect("tap open");
+
+        // Duplicate up must not publish a second MeasureNow.
+        direct
+            .ask(crate::control_runner::LinkState { up: true })
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate link up must not publish MeasureNow"
+        );
     }
 }
