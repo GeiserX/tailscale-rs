@@ -192,10 +192,25 @@ impl Accounts {
         identity_change(name, &self.lookup(name).await, at_login)
     }
 
-    /// The [`PrivDrop`] that makes a process become `user`. It reads the group database.
-    pub(super) async fn priv_drop(&self, user: &ResolvedUser) -> io::Result<PrivDrop> {
-        let user = user.clone();
-        self.ask(move || PrivDrop::to(&user)).await
+    /// The [`PrivDrop`] that makes a process become `at_login`, the account of `name` at the login.
+    ///
+    /// **Fail-closed:** the groups are found by name, so they can belong to another account by now. If
+    /// `name` is no longer `at_login` after they were read, or the database does not say, this is an
+    /// error, and no shell starts with the user of one account and the groups of another.
+    pub(super) async fn priv_drop(
+        &self,
+        name: &str,
+        at_login: &ResolvedUser,
+    ) -> io::Result<PrivDrop> {
+        let (name, at_login, look_up) = (name.to_owned(), at_login.clone(), self.look_up);
+        self.ask(move || {
+            let drop = PrivDrop::to(&at_login)?;
+            match identity_change(&name, &Ok(look_up(&name)?), &at_login) {
+                None => Ok(drop),
+                Some(change) => Err(io::Error::other(format!("ssh: {change}"))),
+            }
+        })
+        .await
     }
 }
 
@@ -658,9 +673,28 @@ mod tests {
             .map(|g| g.as_raw())
             .collect();
         assert!(has_groups(&gids(&now)));
-        assert!(!has_groups(&gids(
-            &[now.clone(), vec![54321]].concat()[1..]
-        )));
+        let other = (54321..).find(|id| !now.contains(id)).unwrap();
+        // In front, because on Apple targets only the first groups count.
+        assert!(!has_groups(&gids(&[vec![other], now].concat())));
+    }
+
+    /// A shell gets its groups by name. It starts only while the name is still the account of the login,
+    /// and only if the database says so.
+    #[tokio::test]
+    async fn a_shell_gets_no_groups_of_another_account() {
+        let root = user("root", 0);
+        let same = Accounts::that(|_| Ok(Some(user("root", 0))));
+        let drop = same.priv_drop("root", &root).await.unwrap();
+        assert_eq!(drop, PrivDrop::to(&root).unwrap());
+
+        for refused in [
+            Accounts::that(|_| Ok(Some(user("root", 1000)))),
+            Accounts::that(|_| Ok(None)),
+            Accounts::that(|_| Err(io::ErrorKind::TimedOut.into())),
+        ] {
+            let error = refused.priv_drop("root", &root).await;
+            error.expect_err("not known to be the same account");
+        }
     }
 
     /// Each step that fails keeps the program from running. Without root, every change fails.

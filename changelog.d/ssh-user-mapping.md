@@ -7,8 +7,9 @@
 * **ssh:** On a change of the policy, and before each new session, a shell server checks that the local
   account of a client is still the one of the login. If it was deleted, or has another name, user ID or
   primary group ID, the client's sessions end, as in Go. Before, only a rule that maps to `"="` looked
-  at the account again. A login shell runs as the account that the login found, and its name is not
-  looked up a second time. So `ssh::ChannelContext` is `#[non_exhaustive]`, and only the server makes one.
+  at the account again. A login shell runs as the account that the login found. If the
+  name is no longer that account when the shell starts, or the account database does not answer, the shell
+  does not start. So `ssh::ChannelContext` is `#[non_exhaustive]`, and only the server makes one.
 * **ssh:** The SSH server waits at most 10 seconds for the local account database. After
   that, a login is refused, and a client that is in keeps the answer of its login. A change of the
   policy, or the end of a rule, no longer waits for the account database at all, and a rule ends at its

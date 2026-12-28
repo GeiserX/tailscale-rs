@@ -808,16 +808,17 @@ fn session_user(ctx: &ChannelContext) -> std::io::Result<&ResolvedUser> {
     ctx.account.as_ref().ok_or_else(missing)
 }
 
-/// Start the login shell of `user` in a terminal of its own.
+/// Start the login shell of `user`, the account of `name` at the login, in a terminal of its own.
 async fn start_shell(
+    name: &str,
     user: &ResolvedUser,
     env: impl IntoIterator<Item = (String, String)>,
 ) -> std::io::Result<(pty_process::Pty, tokio::process::Child)> {
     let (pty, pts) = pty_process::open().map_err(std::io::Error::other)?;
 
-    // Before the fork, because this reads the group database, which can also block. The groups are those
-    // that the database gives now to the name and the primary group of the login's account.
-    let drop_privileges = Accounts::for_login().priv_drop(user).await?;
+    // Before the fork, because this reads the account database, which can also block. The groups are
+    // those of now. If the name is no longer the account of the login, there is no shell.
+    let drop_privileges = Accounts::for_login().priv_drop(name, user).await?;
 
     // The child enters this directory while it is still root. `PrivDrop` goes on to the home.
     let cmd = pty_process::Command::new(&user.shell)
@@ -913,7 +914,7 @@ impl ChannelHandler for ShellHandler {
             }
         };
 
-        let (pty, child) = start_shell(user, env).await?;
+        let (pty, child) = start_shell(&accept.local_user, user, env).await?;
         let (pty_read, pty_write) = pty.into_split();
         let child_pid = Arc::new(ChildPid::new(child.id().unwrap_or(0)));
 
@@ -1491,7 +1492,9 @@ mod tests {
     /// Run `script` in the login shell of `user`, and return what its terminal showed and how it
     /// ended.
     async fn login_shell_of(user: &ResolvedUser, script: &str) -> (String, ExitStatus) {
-        let (mut pty, mut child) = start_shell(user, build_env(user)).await.unwrap();
+        let (mut pty, mut child) = start_shell(&user.name, user, build_env(user))
+            .await
+            .unwrap();
         pty.write_all(script.as_bytes()).await.unwrap();
         let mut seen = Vec::new();
         let mut buf = [0u8; 1024];
