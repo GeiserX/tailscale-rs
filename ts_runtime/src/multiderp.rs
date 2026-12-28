@@ -1712,8 +1712,9 @@ where
                         break;
                     }
                     // Local IP is still on the default-route interface (or interface state is
-                    // unavailable): verify liveness with a 3 s DERP ping while `transport.recv`
-                    // keeps reading frames (Go v1.106.0 derp.go:928-939). A ping already in
+                    // unavailable): verify liveness with a 3 s DERP ping (Go v1.106.0
+                    // derp.go:928-939). The branch above reads the answer. As in Go, a connection
+                    // that waits for the dataplane all that time closes too. A ping already in
                     // flight from an earlier rebind is kept, not restarted, so a burst of rebinds
                     // never pushes a dead connection's close past 3 s after the first one; record
                     // that a newer rebind arrived so we probe again if the earlier ping succeeds.
@@ -4279,8 +4280,17 @@ mod tests {
             None
         }
 
-        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
-            Ok(())
+        /// The next frame that is read brings the answer.
+        async fn ping(&self, timeout: Duration) -> Result<(), ts_derp::Error> {
+            let read = || self.frames.load(std::sync::atomic::Ordering::SeqCst);
+            let before = read();
+            tokio::time::timeout(timeout, async {
+                while read() == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| ts_derp::Error::IoFailure(std::io::ErrorKind::TimedOut.into()))
         }
 
         async fn send_one(&self, to: NodePublicKey, msg: &[u8]) -> Result<(), ts_derp::Error> {
@@ -4384,6 +4394,19 @@ mod tests {
         }
         settle().await;
         assert_eq!(read.load(Ordering::SeqCst), 6 * fits + 1);
+
+        // A ping after a network change needs the reader for its answer. The connection stays if the
+        // dataplane takes a packet in time. If it takes none for 3 s, the connection closes, as in Go.
+        rebind.send_replace(RebindSignal::now(None));
+        settle().await;
+        received.recv().await.unwrap();
+        tokio::time::sleep(2 * REBIND_PING_TIMEOUT).await;
+        assert!(closes.try_recv().is_err());
+        rebind.send_replace(RebindSignal::now(None));
+        tokio::time::sleep(REBIND_PING_TIMEOUT - Duration::from_millis(100)).await;
+        assert!(closes.try_recv().is_err());
+        settle().await;
+        assert!(closes.try_recv().is_ok());
 
         // The network is gone from under the connection, which waits: it closes and a new one reads.
         assert!(closes.try_recv().is_err());
