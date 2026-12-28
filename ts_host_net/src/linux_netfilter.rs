@@ -762,6 +762,9 @@ pub(crate) struct Firewall {
     /// process can still be there.
     #[cfg(target_os = "linux")]
     sweep_late: bool,
+    /// Whether `src_valid_mark` was turned on for the rules that need it.
+    #[cfg(target_os = "linux")]
+    valid_mark: bool,
 }
 
 impl Firewall {
@@ -1121,6 +1124,7 @@ mod system {
             }
             if routes.netfilter.mode == NetfilterMode::Off {
                 self.replace(&[], false)?;
+                self.valid_mark = false;
                 self.finish_sweep(None);
                 return Ok(());
             }
@@ -1140,8 +1144,9 @@ mod system {
             self.mode = driver.mode;
             driver.v6_filter &= v6;
             let tables = driver.tables(routes)?;
-            let enabling = routes.netfilter.mode == NetfilterMode::On
-                && !self.installed.iter().any(|t| t.name == "mangle");
+            // Not from the tables: a failed apply can leave `mangle` in without the setting.
+            let on = routes.netfilter.mode == NetfilterMode::On;
+            self.valid_mark &= on;
             if !self.swept {
                 sweep_unreadable(driver.backend);
             }
@@ -1149,7 +1154,8 @@ mod system {
             // Only now: the new rules are in, so removing old ones elsewhere opens no gap.
             self.finish_sweep(Some(driver.backend));
             // Go router_linux.go:573-582 leaves the shared sysctl enabled on shutdown.
-            if enabling
+            if on
+                && !std::mem::replace(&mut self.valid_mark, true)
                 && !std::env::var("TS_DEBUG_DISABLE_SRC_VALID_MARK")
                     .is_ok_and(|s| matches!(s.as_str(), "1" | "t" | "T" | "true" | "True" | "TRUE"))
                 && let Err(error) =
@@ -2795,6 +2801,45 @@ flush chain ip filter ts-input
             firewall(Backend::Ipt).apply(&on, true).unwrap();
             assert!(sh(&list).contains("ts-forward"));
             assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 1] });
+        }
+
+        // The first apply gets the IPv4 rules in, but not the IPv6 ones. Without `src_valid_mark`, a
+        // host with a strict `rp_filter` drops the replies to the marked traffic of the node.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn a_retry_after_half_of_the_rules_sets_src_valid_mark() {
+            const CHILD: &str = "TS_TEST_SRC_VALID_MARK";
+            const MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
+            let Some(dir) = std::env::var_os(CHILD) else {
+                reset();
+                let dir = sh("mktemp -d").trim().to_owned();
+                sh(&format!(
+                    "for i in sh mv nft iptables iptables-restore ip6tables; do
+                        ln -s \"$(command -v $i)\" {dir}/$i; done
+                    ln -s \"$(command -v ip6tables-restore)\" {dir}/later"
+                ));
+                let name = std::thread::current().name().unwrap().to_owned();
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", "--test-threads=1", &name])
+                    .env("PATH", &dir)
+                    .env(CHILD, &dir)
+                    .output()
+                    .unwrap();
+                sh(&format!("rm -r {dir}"));
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("1 passed; 0 failed"), "{out:?}");
+                return;
+            };
+            let dir = dir.into_string().unwrap();
+            std::fs::write(MARK, "0").unwrap();
+            let on = with_mode(NetfilterMode::On);
+            let mut firewall = firewall(Backend::Ipt);
+            firewall.apply(&on, true).unwrap_err();
+            assert!(sh("iptables -t mangle -S").contains("CONNMARK"));
+
+            sh(&format!("mv {dir}/later {dir}/ip6tables-restore"));
+            firewall.apply(&on, true).unwrap();
+            assert_eq!(std::fs::read_to_string(MARK).unwrap().trim(), "1");
         }
 
         // The clean-up hangs after the new rules are in. The next apply has to do it, or the old drops
