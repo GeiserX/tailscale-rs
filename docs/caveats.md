@@ -259,9 +259,25 @@ the background, and the end of the process cuts it off. If you end the process a
 without a timeout. The Python, Elixir and C bindings wait 5 seconds at most, and the Python binding 6
 seconds if its runtime is stuck.
 
-If the removal is cut off, policy rules, firewall rules and `throw` routes can stay on the host, as
-after a crash. The next start of a node in TUN mode replaces them. A new node cannot start in TUN mode
-while the old removal still runs. It ends with an error, so start it again later.
+If the removal fails or is cut off, policy rules, firewall rules and `throw` routes can stay on the
+host, as after a crash. A stop that ends logs an error with what is left. The next start of a node in TUN
+mode replaces them. A new node cannot start in TUN mode while the old removal still runs. It ends with an
+error, so start it again later.
+
+One of these firewall rules lets in the UDP port of the node. While it stays, another program that
+listens on this port can get traffic that the firewall would drop without the rule. The next start takes
+the rule out, also if the node then uses another port, or `NetfilterMode::Off`. There are three
+exceptions:
+
+- The node ran with `NetfilterMode::NoDivert`, and the next one runs with `NetfilterMode::Off`. The old
+  rules have no mark of the node then, so they stay.
+- The next start is refused, for example because of the routes below.
+- The next node does not run in TUN mode.
+
+To take the rule out by hand, look for it with `iptables -S ts-input` and `ip6tables -S ts-input`. Delete
+it with `iptables` or `ip6tables` and the line that you see, with `-D` in place of `-A`. If the rules come
+from `nft`, `nft -a list ruleset` shows the rule with its handle. Delete it with
+`nft delete rule ip filter ts-input handle <number>`, or with `ip6` in place of `ip`.
 
 On a persistent TUN interface, other routes of the node can stay too, because the interface does not go
 away with the node. The next start then refuses to use route table 52, since it cannot tell whose

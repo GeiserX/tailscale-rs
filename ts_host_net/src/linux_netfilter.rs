@@ -2571,6 +2571,26 @@ flush chain ip filter ts-input
             }
         }
 
+        /// Take the rule for the UDP port out by hand, with the commands of `docs/caveats.md`.
+        fn close_the_port_by_hand(backend: Backend) {
+            let before = rules(backend);
+            let port = |rule: &String| rule.contains("dport");
+            assert_eq!(before.iter().filter(|r| port(r)).count(), 2, "{before:?}");
+            sh(match backend {
+                Backend::Ipt => {
+                    "for i in iptables ip6tables; do
+                         $i $($i -S ts-input | grep -e '--dport' | sed 's/^-A/-D/'); done"
+                }
+                Backend::Nft => {
+                    "nft -a list ruleset | awk '/^table/ { f = $2 } / dport / { print f, $NF }' |
+                         while read f n; do nft delete rule $f filter ts-input handle $n; done"
+                }
+            });
+            let mut left = before;
+            left.retain(|r| !port(r));
+            assert_eq!(rules(backend), left, "{backend:?}");
+        }
+
         #[test]
         #[ignore = "needs root in its own network namespace"]
         fn a_restart_ends_as_a_clean_start() {
@@ -2586,6 +2606,9 @@ flush chain ip filter ts-input
                     firewall(backend).apply(&new, true).unwrap();
                     let clean = rules(backend);
                     assert_eq!(clean.is_empty(), mode == NetfilterMode::Off, "{clean:?}");
+                    if mode != NetfilterMode::Off {
+                        close_the_port_by_hand(backend);
+                    }
                     for (n, leftover) in leftovers.iter().enumerate() {
                         reset();
                         let mut old = old_routes();
