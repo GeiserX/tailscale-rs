@@ -266,6 +266,8 @@ The `Device` API is unchanged. For direct users of the async packet engine:
   Tailscale ranges off the interface, whoever put it there, because an earlier process can have left it.
   Later applies do not look again, also if the list changes. With `None`, nothing that an earlier process
   left is taken off.
+- `ts_host_net::HostNet::teardown` also takes `HostRoutes::self_v4` off the interface, also if no apply
+  succeeded. If you go on using an interface that outlives the node, put that address on it again.
 
 ## 0.70.0
 
