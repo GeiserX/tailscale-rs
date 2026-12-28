@@ -1480,7 +1480,7 @@ mod imp {
                         };
                         // Only fails on an interface name already accepted above, or on a failed
                         // throw delete (`RouteCleanup`).
-                        let throw_result = self.throw_routes.apply_sets(
+                        let mut throw_result = self.throw_routes.apply_sets(
                             &routes.if_name,
                             &[],
                             &keep,
@@ -1488,7 +1488,7 @@ mod imp {
                             |_, net| ops.throw_del(net),
                         );
                         if routes_in {
-                            self.settle_throws_in_doubt(ops);
+                            throw_result = throw_result.and(self.settle_throws_in_doubt(ops));
                             self.pending_throw_restores.retain(|net| {
                                 local.contains(net) && !self.throw_routes.installed().contains(net)
                             });
@@ -1635,7 +1635,12 @@ mod imp {
         /// in one step, for IPv4 and IPv6, and also works if the `throw` is not there. Taking it out
         /// first would leave the prefix without a route for a moment, and its traffic could then leave
         /// the host directly or go to an exit node.
-        fn settle_throws_in_doubt(&mut self, ops: &impl IpOps) {
+        ///
+        /// # Errors
+        ///
+        /// If one cannot go. It could still keep its prefix out of the tunnel, so the caller tries again.
+        fn settle_throws_in_doubt(&mut self, ops: &impl IpOps) -> Result<(), HostNetError> {
+            let mut result = Ok(());
             let throws = self.throw_routes.installed();
             let tun = self.installed_routes.installed();
             let verified = self.installed_routes.verified();
@@ -1643,12 +1648,19 @@ mod imp {
                 if throws.contains(net) || verified.contains(net) {
                     return false;
                 }
-                let stays = tun.contains(net) || ops.throw_del(net).is_err();
-                if stays {
-                    tracing::debug!(%net, "a throw route may still be there");
+                if tun.contains(net) {
+                    return true;
+                }
+                let error = ops.throw_del(net).err();
+                let stays = error.is_some();
+                if let Some(e) = error {
+                    result = Err(HostNetError::RouteCleanup(format!(
+                        "throw route {net}: {e}"
+                    )));
                 }
                 stays
             });
+            result
         }
 
         /// Withdraw table 52 first, then the bypass rules in reverse order.
@@ -1678,7 +1690,9 @@ mod imp {
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
-            self.settle_throws_in_doubt(ops);
+            if let Err(error) = self.settle_throws_in_doubt(ops) {
+                tracing::warn!(%error, "a throw route may still be there");
+            }
             self.address.teardown(|iface, net| ops.addr_del(iface, net));
             if let Some((iface, net)) = &self.own_v4 {
                 match ops.addr_del(iface, net) {
@@ -4783,6 +4797,41 @@ mod tests {
             assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
             fake.check(&host);
         }
+    }
+
+    /// A `throw` route in doubt that nobody wants keeps its prefix out of the tunnel. While it cannot go,
+    /// the apply says so and is tried again.
+    #[test]
+    fn a_throw_route_in_doubt_that_cannot_go_is_tried_again() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut fails = exit_routes();
+        fails.routed.push(lan.parse().unwrap());
+        fails.routed.push("10.9.0.0/16".parse().unwrap());
+        let mut fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        host.apply_routes_with(&local, false, &fake).unwrap();
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.late_throw.set(Some(lan));
+        host.apply_routes_with(&fails, false, &fake).unwrap_err();
+
+        fake.fail_route = None;
+        fake.late_throw.set(None);
+        fake.fail_throw_del = Some(lan);
+        for _ in 0..2 {
+            let error = host
+                .apply_routes_with(&exit_routes(), false, &fake)
+                .unwrap_err();
+            assert!(error.routes_in_place() && error.should_retry(), "{error}");
+            assert!(error.to_string().contains(lan), "{error}");
+        }
+        fake.fail_throw_del = None;
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        assert_eq!(fake.kernel_entry(lan), None);
+        fake.check(&host);
     }
 
     /// A failed update put a `throw` route over a TUN route, and the rollback puts the TUN route back.
