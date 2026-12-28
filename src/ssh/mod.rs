@@ -52,6 +52,13 @@
 //! | 32 connections that have not logged in, from all peers | It is closed at once, with no message | debug |
 //! | 8 connections that have not logged in, from one peer | It is closed at once, with no message | debug |
 //! | 16 sessions of one connection | It is refused with the reason "resource shortage", and the connection stays open | warning |
+//!
+//! ## Groups of a login shell
+//!
+//! [`ShellHandler`] reads the groups of the user at each start of a shell. A new shell is refused if the
+//! account database does not answer, or if the name is another account by now. Shells that are already
+//! running go on. Go reads the groups once, at the login, and keeps them for the whole connection
+//! (`ssh/tailssh/tailssh.go:493-505`).
 
 pub extern crate russh;
 
