@@ -313,6 +313,7 @@ tower-service = { workspace = true, optional = true }
 ipnet.workspace = true
 nix = { version = "0.30", optional = true, features = ["user", "process", "term", "signal"] }
 pty-process = { version = "0.5", optional = true, features = ["async"] }
+rustix = { version = "1.1.6", optional = true, features = ["fs", "process"] }
 rand.workspace = true
 ratatui = { version = "0.30", optional = true }
 # exclude rsa to avoid https://rustsec.org/advisories/RUSTSEC-2023-0071. ring, not aws-lc-rs, is the
@@ -417,8 +418,10 @@ ssh = [
     "dep:ratatui",
     "dep:pty-process",
     "dep:nix",
+    "dep:rustix",
     "dep:hyper",
     "dep:ts_http_util",
+    "tokio/signal",
 ]
 tun = ["ts_runtime/tun"]
 # Enables the internal OS network-link monitor (`Config::network_monitor`): on a link change the

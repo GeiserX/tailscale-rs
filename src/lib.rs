@@ -189,7 +189,7 @@ pub use ts_control::{
 pub use ts_control::{
     IdTokenError, LogoutError, ServiceError, ServiceMode, SetDnsError, SetDnsInternalErrorKind,
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
-    SshRule, StableNodeId, StableTailnetId,
+    SshRequestedUser, SshRule, StableNodeId, StableTailnetId,
 };
 // Re-exported so the application data-path transport can be selected through the `tailscale`
 // facade alone: `Config::transport_mode` is `TransportMode` (default `Netstack`; `Tun(TunConfig {
