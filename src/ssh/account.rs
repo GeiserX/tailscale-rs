@@ -80,7 +80,8 @@ fn lookup_blocking(name: &str) -> io::Result<Option<ResolvedUser>> {
     Ok(user?.map(ResolvedUser::from))
 }
 
-/// How long the account database may take to answer (Go `util/osuser/user.go:163,203`).
+/// How long the account database may take to answer. Go gives its `getent` call the same time, and then
+/// asks the standard library (`util/osuser/user.go:163,187-201`).
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
 /// The most questions of one kind that wait for the account database. Nobody can stop a thread that asks

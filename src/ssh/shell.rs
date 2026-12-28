@@ -305,8 +305,10 @@ const TERMINATION_NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// there is one: who revokes the access tells the client itself.
 ///
 /// This goes on for as long as the shell runs, also when the output is blocked, has ended, or has lost
-/// its client. Go stops its timer when the client leaves (`cancelWithTermination`,
-/// `ssh/tailssh/tailssh.go:946-955`), so there such a shell has no cap any more. Here it keeps it.
+/// its client. In Go, a session whose connection has ended is cancelled already, and a later end does
+/// nothing (`cancelWithTermination`, `ssh/tailssh/tailssh.go:946-955`). So there such a shell has no
+/// cap any more, and a recording that fails under a policy with a termination message does not end it.
+/// Here both still do.
 async fn mandated_end(
     terminate: Option<oneshot::Receiver<String>>,
     max_duration: Option<Duration>,

@@ -43,6 +43,15 @@
 //! set, and a quiet session stays open, as in Go. Any other value counts. For a limit of 10 minutes,
 //! set `TS_SSH_IDLE_TIMEOUT`. A client that is gone is still noticed: the tailnet's TCP stack probes a
 //! quiet connection each minute, and closes it after 2 minutes with no answer.
+//!
+//! ## Limits
+//!
+//! | Limit | One more | Log |
+//! | --- | --- | --- |
+//! | 64 connections to a server | It waits without an answer until another one ends | nothing |
+//! | 32 connections that have not logged in, from all peers | It is closed at once, with no message | debug |
+//! | 8 connections that have not logged in, from one peer | It is closed at once, with no message | debug |
+//! | 16 sessions of one connection | It is refused with the reason "resource shortage", and the connection stays open | warning |
 
 pub extern crate russh;
 
@@ -101,8 +110,8 @@ const REVOKED_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Upper bound on the connections of a single peer that have not logged in. Without it, one peer
-/// could keep all [`MAX_SSH_CONNECTIONS`] slots from everybody else. Go needs no share, because it has
-/// no limit on connections (`ssh/tailssh/tailssh.go:205-236`).
+/// could keep all [`MAX_SSH_CONNECTIONS`] slots from everybody else. We found no limit on connections in
+/// Go's SSH server code (`ssh/tailssh/tailssh.go:205-236`).
 ///
 /// A held check counts too, so this is more than [`MAX_HELD_CHECKS_PER_PEER`].
 const MAX_LOGINS_PER_PEER: usize = 8;
