@@ -770,6 +770,8 @@ mod imp {
         policy_routing: Option<bool>,
         /// Whether the kernel has IPv6 policy routing, probed the first time IPv6 is usable.
         policy_routing_v6: Option<bool>,
+        /// Why the IPv6 rules are not in, as the log has it already.
+        v6_rules_failure: Option<String>,
         /// Families whose rules this instance installs. Chosen when no rule is installed.
         families: Vec<Family>,
         /// Track each successful add, per family, until its delete succeeds,
@@ -802,6 +804,7 @@ mod imp {
                 throws_in_doubt: Vec::new(),
                 policy_routing: None,
                 policy_routing_v6: None,
+                v6_rules_failure: None,
                 families: Vec::new(),
                 rules_installed: [[false; 4]; 2],
                 recheck_rules: false,
@@ -1547,7 +1550,7 @@ mod imp {
                     *self.policy_routing_v6.insert(available)
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "IPv6 routes are not installed on the TUN yet");
+                    self.v6_rules_failed(&error);
                     false
                 }
             }
@@ -1566,34 +1569,37 @@ mod imp {
             }
             let stale = match ops.inspect(Family::V6) {
                 Ok(stale) => stale,
-                Err(e) => {
-                    tracing::warn!(error = %e, "IPv6 routes are not installed on the TUN");
-                    return;
-                }
+                Err(e) => return self.v6_rules_failed(&e),
             };
             for net in &stale {
                 if let Err(e) = ops.throw_del(net) {
-                    tracing::warn!(%net, error = %e, "failed to delete stale throw route");
-                    return;
+                    return self.v6_rules_failed(&e);
                 }
             }
             let v6 = Family::V6.index();
             for (idx, argv) in policy_rules_del_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_del(argv) {
-                    tracing::warn!(error = %e, "failed to replace IPv6 policy rules");
-                    return;
+                    return self.v6_rules_failed(&e);
                 }
                 self.rules_installed[v6][idx] = false;
             }
             for (idx, argv) in policy_rules_add_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_add(argv) {
-                    tracing::warn!(error = %e, "failed to add IPv6 policy rules");
                     self.delete_family_rules(Family::V6, ops);
-                    return;
+                    return self.v6_rules_failed(&e);
                 }
                 self.rules_installed[v6][idx] = true;
             }
             self.families.push(Family::V6);
+            self.v6_rules_failure = None;
+        }
+
+        /// Log why the IPv6 rules are not in. The apply is tried again until they are, so the same
+        /// reason is logged only once.
+        fn v6_rules_failed(&mut self, error: &HostNetError) {
+            if error.is_new(&mut self.v6_rules_failure) {
+                tracing::warn!(%error, "IPv6 routes are not installed on the TUN yet");
+            }
         }
 
         /// Forget the `throw` routes in doubt whose prefix has its route again, and take out the others.
@@ -4763,6 +4769,14 @@ mod tests {
             let error = host.apply_routes_with(&tailnet, true, &fake).unwrap_err();
             assert!(error.routes_in_place() && error.should_retry(), "{error}");
             assert_eq!(fake.kernel_entry("100.64.0.0/10"), Some("unicast"));
+            // The next tries fail in the same way, and the log does not say so again.
+            let (guard, messages) = ts_test_util::log_messages();
+            for _ in 0..2 {
+                host.apply_routes_with(&tailnet, true, &fake).unwrap_err();
+            }
+            drop(guard);
+            let messages = std::mem::take(&mut *messages.lock().unwrap());
+            assert!(!messages.iter().any(|m| m.contains("IPv6 routes are not")));
             // A kernel without IPv6 rules is no error, as before.
             fake.probe_hangs.set(false);
             host.apply_routes_with(&tailnet, true, &fake).unwrap();
