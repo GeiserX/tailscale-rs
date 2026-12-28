@@ -2207,6 +2207,15 @@ mod imp {
                 if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
                     self.firewall.restore(&previous);
                 }
+                // The new rules and routes stay. Only the clean-up is left, and an error makes the
+                // caller try again.
+                if result.is_ok() && self.firewall.sweep_late() {
+                    return Err(HostNetError::Firewall(
+                        "a program did not end in time, so rules of an earlier process can still be \
+                         there"
+                            .into(),
+                    ));
+                }
                 return result;
             };
             // Netfilter commands use Route for command errors. Report the failing program
@@ -3638,6 +3647,39 @@ mod tests {
                 Err(HostNetError::Route("iptables failed".into()))
             })
             .unwrap_err();
+        }
+    }
+
+    /// Rules of an earlier process that a hanging program left keep the routes in, in every mode, but
+    /// the caller hears of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firewall_sweep_that_hangs_is_tried_again() {
+        use crate::NetfilterMode;
+
+        for mode in [
+            NetfilterMode::On,
+            NetfilterMode::NoDivert,
+            NetfilterMode::Off,
+        ] {
+            let fake = FakeIp {
+                policy: true.into(),
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            let mut desired = exit_routes();
+            desired.netfilter.mode = mode;
+            let mut apply = |hangs| {
+                host.apply_with_firewall(&desired, false, &fake, |firewall| {
+                    firewall.hangs_in_sweep_for_test(hangs);
+                    Ok(())
+                })
+            };
+            let error = apply(true).unwrap_err();
+            assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
+            assert!(error.routes_in_place(), "{error}");
+            assert_eq!(fake.kernel_entry("0.0.0.0/1"), Some("unicast"));
+            apply(false).unwrap();
         }
     }
 

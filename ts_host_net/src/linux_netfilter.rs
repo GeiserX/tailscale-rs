@@ -758,6 +758,10 @@ pub(crate) struct Firewall {
     /// Whether the rules an earlier process left have been replaced or removed. Until then every
     /// table is visited, not only the ones this process knows.
     swept: bool,
+    /// Whether the last apply put its rules in, but a program hung, so that rules of an earlier
+    /// process can still be there.
+    #[cfg(target_os = "linux")]
+    sweep_late: bool,
 }
 
 impl Firewall {
@@ -777,6 +781,18 @@ impl Firewall {
             v6_nat: true,
         };
         self.driver.replace(driver).is_none()
+    }
+
+    /// Whether rules of an earlier process can still act, so that the caller has to apply again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sweep_late(&self) -> bool {
+        self.sweep_late
+    }
+
+    /// An apply in which a program hung after the new rules were in.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hangs_in_sweep_for_test(&mut self, hangs: bool) {
+        self.sweep_late = hangs;
     }
 
     /// Whether none of our rules are left.
@@ -986,7 +1002,7 @@ mod system {
             let mut before = nft_objects()?;
             // Without the nf_tables variant for this family there is no listing, and no rules of it
             // to find. A host can have `iptables` and not `ip6tables`.
-            if !iptables_is_nft(family) {
+            if iptables_is_nft(family) != Some(true) {
                 return nft_live(family, table, &before);
             }
             for _ in 0..5 {
@@ -1039,15 +1055,23 @@ mod system {
     fn sweep_other_stores(used: Option<Backend>) {
         // A host can have the nf_tables variant for one family and the legacy one for the other.
         for family in Family::ALL {
-            for backend in other_stores(used, iptables_is_nft(family)) {
+            // Without an answer, the other store can be the one with the new rules.
+            let Some(is_nft) = iptables_is_nft(family) else {
+                continue;
+            };
+            for backend in other_stores(used, is_nft) {
                 sweep(backend, family, &TABLES, used.is_some());
             }
         }
     }
 
-    fn iptables_is_nft(family: Family) -> bool {
-        output(iptables(family), &["--version"], "")
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nf_tables"))
+    /// `None` if iptables did not answer in time. A missing one has no rules in the tables of nft.
+    fn iptables_is_nft(family: Family) -> Option<bool> {
+        match output(iptables(family), &["--version"], "") {
+            Ok(o) => Some(String::from_utf8_lossy(&o.stdout).contains("nf_tables")),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
+            Err(_) => Some(false),
+        }
     }
 
     /// The nf_tables variant of iptables and nft share their tables, but neither reads all that the
@@ -1063,13 +1087,19 @@ mod system {
         // Without nft, the sweep could not remove anything either.
         let objects = nft_objects().unwrap_or_default();
         for family in Family::ALL {
-            if iptables_is_nft(family) {
+            if iptables_is_nft(family) == Some(true) {
                 let readable = |table: &str| Backend::Ipt.live(family, table).is_ok();
                 let ours = |table: &str| {
                     let mut marks = nft_marks(family, table, &objects).into_iter();
                     marks.any(|m| m.tagged)
                 };
-                sweep(Backend::Nft, family, &tables_to_sweep(readable, ours), true);
+                let tables = tables_to_sweep(readable, ours);
+                // A table is not unreadable because iptables hung. Its old drops stay until the new
+                // rules can go in.
+                if process::hung() {
+                    return;
+                }
+                sweep(Backend::Nft, family, &tables, true);
             }
         }
     }
@@ -1084,15 +1114,14 @@ mod system {
 
     impl Firewall {
         pub(crate) fn apply(&mut self, routes: &HostRoutes, v6: bool) -> Result<(), HostNetError> {
+            self.sweep_late = false;
             // router_linux.go:1929-1943. Do not even probe on Synology.
             if Path::new("/usr/syno").is_dir() {
                 return Ok(());
             }
             if routes.netfilter.mode == NetfilterMode::Off {
                 self.replace(&[], false)?;
-                if !std::mem::replace(&mut self.swept, true) {
-                    sweep_other_stores(None);
-                }
+                self.finish_sweep(None);
                 return Ok(());
             }
             let driver = self.driver.get_or_insert_with(|| {
@@ -1118,9 +1147,7 @@ mod system {
             }
             self.replace(&tables, false)?;
             // Only now: the new rules are in, so removing old ones elsewhere opens no gap.
-            if !std::mem::replace(&mut self.swept, true) {
-                sweep_other_stores(Some(driver.backend));
-            }
+            self.finish_sweep(Some(driver.backend));
             // Go router_linux.go:573-582 leaves the shared sysctl enabled on shutdown.
             if enabling
                 && !std::env::var("TS_DEBUG_DISABLE_SRC_VALID_MARK")
@@ -1131,6 +1158,17 @@ mod system {
                 tracing::warn!(%error, "cannot enable src_valid_mark");
             }
             unknown.map_or(Ok(()), Err)
+        }
+
+        /// Remove the rules of an earlier process, once. If a program hung in this change, it is not
+        /// known whether they are gone, and the next apply has to look again. Any other failure stays
+        /// best effort, as in Go.
+        fn finish_sweep(&mut self, used: Option<Backend>) {
+            if !self.swept {
+                sweep_other_stores(used);
+                self.swept = !process::hung();
+                self.sweep_late = !self.swept;
+            }
         }
 
         fn replace(&mut self, target: &[Table], cleanup: bool) -> Result<(), HostNetError> {
@@ -2336,6 +2374,7 @@ flush chain ip filter ts-input
             super::system::{OverIptables, ipt_listing, nft_objects},
             *,
         };
+        use crate::process;
 
         fn sh(script: &str) -> String {
             let out = Command::new("sh").args(["-ec", script]).output().unwrap();
@@ -2756,6 +2795,74 @@ flush chain ip filter ts-input
             firewall(Backend::Ipt).apply(&on, true).unwrap();
             assert!(sh(&list).contains("ts-forward"));
             assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 1] });
+        }
+
+        // The clean-up hangs after the new rules are in. The next apply has to do it, or the old drops
+        // stay in force until the node restarts.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn a_sweep_that_hangs_is_done_by_the_next_apply() {
+            const CHILD: &str = "TS_TEST_SWEEP_HANGS";
+            let Some(dir) = std::env::var_os(CHILD) else {
+                for variant in ["legacy", "nft"] {
+                    reset();
+                    let dir = sh("mktemp -d").trim().to_owned();
+                    sh(&format!(
+                        "for i in sh nft sleep mv; do ln -s \"$(command -v $i)\" {dir}/$i; done
+                        for i in '' -restore -save; do
+                            ln -s \"$(command -v iptables-{variant}$i)\" {dir}/iptables$i
+                            ln -s \"$(command -v ip6tables-{variant}$i)\" {dir}/ip6tables$i
+                        done
+                        printf '#!/bin/sh\nexec sleep 98765\n' > {dir}/hangs
+                        chmod +x {dir}/hangs"
+                    ));
+                    let name = std::thread::current().name().unwrap().to_owned();
+                    let out = Command::new(std::env::current_exe().unwrap())
+                        .args(["--ignored", "--exact", "--test-threads=1", &name])
+                        .env("PATH", &dir)
+                        .env(CHILD, &dir)
+                        .output()
+                        .unwrap();
+                    sh(&format!(
+                        "for i in iptables ip6tables; do for t in filter nat mangle; do
+                            {dir}/$i -t $t -F; {dir}/$i -t $t -X; done; done; rm -r {dir}"
+                    ));
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    assert!(text.contains("1 passed; 0 failed"), "{variant}: {out:?}");
+                }
+                return;
+            };
+            let dir = dir.into_string().unwrap();
+            let on = with_mode(NetfilterMode::On);
+            let legacy = !sh("ip6tables --version").contains("nf_tables");
+            let old = || sh("ip6tables -t filter -S").contains("ts-forward");
+            let hooks = || {
+                ["ip", "ip6"].map(|family| {
+                    let table = sh(&format!("nft list table {family} filter"));
+                    table.matches("jump ts-input").count()
+                })
+            };
+
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            assert!(old());
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/works; mv {dir}/hangs {dir}/ip6tables"
+            ));
+            let mut nft = firewall(Backend::Nft);
+            process::change(process::REST_LIMIT, || nft.apply(&on, true)).unwrap();
+            // Beside the old ones, if iptables could not tell what they are.
+            assert!(hooks().iter().all(|n| *n > 0), "the new rules are in");
+            let late = nft.sweep_late();
+
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/hangs; mv {dir}/works {dir}/ip6tables"
+            ));
+            assert!(!legacy || old(), "nothing removed them yet");
+            process::change(process::REST_LIMIT, || nft.apply(&on, true)).unwrap();
+            assert!(!legacy || !old(), "the old rules stay");
+            assert_eq!(hooks(), [1, 1]);
+            assert!(late, "the caller has to know that it must try again");
+            assert!(!nft.sweep_late());
         }
 
         // With legacy iptables the two backends hold separate rules, and the kernel applies both.

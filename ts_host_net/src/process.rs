@@ -73,6 +73,13 @@ impl Change {
     }
 }
 
+/// Whether a program hung in this [`change`]. Then a listing that failed does not say that there is
+/// nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn hung() -> bool {
+    CHANGE.with_borrow(|change| change.as_ref().is_some_and(|c| !c.hung.is_empty()))
+}
+
 /// Run `command` with `input` and return what it printed. After `limit`, kill it and fail with
 /// [`ErrorKind::TimedOut`]. The program comes from an absolute directory, see [`absolute`].
 ///
