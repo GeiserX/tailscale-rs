@@ -244,6 +244,20 @@ A packet counts as at least 512 bytes. A single packet over the limit still pass
   the change, the connection closes, as in Go. Packets that were not read yet are lost. The home
   connection is opened again at once, the others when they are needed.
 
+### Linux: after a node stops
+
+A node in TUN mode removes its routes, policy rules, firewall rules and DNS settings when it stops.
+This is short unless a host program such as `ip` or `iptables` hangs. Each program has a time limit,
+so the removal ends after about 41 seconds even if every program hangs.
+
+`Device::shutdown` waits for this, but not longer than its timeout. After that the removal goes on in
+the background, and the end of the process cuts it off. Give it more than 41 seconds, or no timeout,
+before you end the process. The Python, Elixir and C bindings wait 5 seconds at most.
+
+If the removal is cut off, policy rules, firewall rules and `throw` routes can stay on the host, as
+after a crash. The next start of a node in TUN mode replaces them. A new node cannot start in TUN mode
+while the old removal still runs. It ends with an error, so start it again later.
+
 ### macOS: one node in TUN mode
 
 Only one node on a Mac can run in TUN mode. Every node routes the MagicDNS address,
