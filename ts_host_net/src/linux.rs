@@ -1773,6 +1773,32 @@ mod imp {
             }
         }
 
+        /// Take everything off the host. Best effort.
+        pub(super) fn teardown_with(
+            &mut self,
+            ops: &impl IpOps,
+            resolvectl: impl FnMut(&[String]) -> Result<(), HostNetError>,
+        ) {
+            // Keep the namespace claimed until all of ours is out. A new router could put its own rules
+            // under the same names in between, or its DNS settings on an interface of the same name.
+            // This one goes at the end of the function.
+            #[cfg(target_os = "linux")]
+            let lease = self.policy_lease.clone();
+            process::change(process::REST_LIMIT, || {
+                self.teardown_routes_with(ops);
+                #[cfg(target_os = "linux")]
+                {
+                    self.firewall.restore(&Default::default());
+                    if !self.firewall.is_empty() {
+                        self.policy_lease = lease.clone();
+                    }
+                }
+            });
+            if let Err(e) = self.clear_dns(resolvectl) {
+                tracing::debug!(error = %e, "ignoring resolvectl revert failure");
+            }
+        }
+
         /// What a stop could not take off the host.
         pub(super) fn left_behind(&self) -> Vec<&'static str> {
             #[cfg(target_os = "linux")]
@@ -2292,24 +2318,8 @@ mod imp {
         }
 
         fn teardown(&mut self) {
-            // Keep the namespace claimed until our rules are out, so that a new router cannot
-            // put its own under the same names in between.
-            #[cfg(target_os = "linux")]
-            let lease = self.policy_lease.clone();
-            process::change(process::REST_LIMIT, || {
-                self.teardown_routes_with(&SystemIp);
-                #[cfg(target_os = "linux")]
-                {
-                    self.firewall.restore(&Default::default());
-                    if !self.firewall.is_empty() {
-                        self.policy_lease = lease;
-                    }
-                }
-            });
-
-            if let Err(e) = self.clear_dns(resolvectl()) {
-                tracing::debug!(error = %e, "ignoring resolvectl revert failure");
-            }
+            // The time limit starts with the call, after all the rest.
+            self.teardown_with(&SystemIp, |argv| resolvectl()(argv));
             // Nobody tries again after this.
             let left = self.left_behind();
             if !left.is_empty() {
@@ -3196,6 +3206,9 @@ mod tests {
         late_route_del: std::cell::Cell<Option<&'static str>>,
         late_throw: std::cell::Cell<Option<&'static str>>,
         late_addrs: std::cell::Cell<bool>,
+        /// What the first claim gets instead of a lease that claims nothing.
+        #[cfg(target_os = "linux")]
+        lease: std::cell::RefCell<Option<imp::PolicyLease>>,
         fail_routes: std::cell::RefCell<Vec<&'static str>>,
         allow_route_once: std::cell::RefCell<Vec<&'static str>>,
         fail_route_del: std::cell::Cell<Option<&'static str>>,
@@ -3314,6 +3327,10 @@ mod tests {
             let mut stale = Vec::new();
             for &family in families {
                 stale.extend(imp::check_policy_table(family, true, self.table_dump, "")?);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(lease) = self.lease.take() {
+                return Ok((lease, stale));
             }
             Ok((imp::PolicyLease::fake(), stale))
         }
@@ -5217,6 +5234,32 @@ mod tests {
         fake.fail_route_del.set(None);
         host.teardown_routes_with(&fake);
         assert_eq!(fake.kernel_entry(lan), None);
+    }
+
+    /// A new router can use an interface of the same name, and the revert goes by the name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_namespace_stays_claimed_until_the_dns_settings_are_out() {
+        let claim = || imp::PolicyLease::bind(b"tailscale-rs.test.dns-before-lease");
+        let fake = FakeIp {
+            lease: Some(claim().unwrap()).into(),
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        host.apply_dns_with(&scoped_dns(), |_| Ok(())).unwrap();
+        let mut reverts = 0;
+        host.teardown_with(&fake, |argv| {
+            assert_eq!(argv[0], "revert");
+            assert!(claim().is_err(), "another router can start already");
+            reverts += 1;
+            Ok(())
+        });
+        assert_eq!(reverts, 1);
+        assert_eq!(host.left_behind(), [""; 0]);
+        claim().unwrap();
     }
 
     /// The kernel has no IPv6 policy routing, which nobody tries again. What is left of the firewall
