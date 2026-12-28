@@ -11665,6 +11665,109 @@ pub(crate) mod tests {
             assert_eq!(result, (true, true));
         }
 
+        /// `iptables-restore` hangs in the middle of the first setup. The node stops waiting, says so in
+        /// router health, keeps the rule that drops spoofed addresses, and completes the setup by itself.
+        #[cfg(target_os = "linux")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root"]
+        async fn root_a_firewall_program_that_hangs_is_killed_and_tried_again() {
+            use std::{
+                os::unix::fs::PermissionsExt as _,
+                time::{Duration, Instant},
+            };
+
+            use ts_test_util::{firewall_rules, sh};
+
+            let path = module_path!().split_once("::").unwrap().1;
+            let name = "root_a_firewall_program_that_hangs_is_killed_and_tried_again";
+            if !ts_test_util::in_new_netns(&format!("{path}::{name}")) {
+                return;
+            }
+            for command in [
+                "ip link set lo up",
+                "ip link add ts0 type dummy",
+                "ip addr add 100.64.0.1/32 dev ts0",
+                "ip link set ts0 up",
+                // What a crashed node left.
+                "iptables -N ts-input",
+                "iptables -A ts-input ! -i ts0 -s 100.64.0.0/10 -j DROP",
+                "iptables -I INPUT -m comment --comment ts-host-net -j ts-input",
+            ] {
+                sh(command);
+            }
+            // Before the real one in `PATH`, in the mount namespace of this test. It hangs once, in the
+            // `nat` table, which comes after `filter`.
+            let real = sh("which iptables-restore");
+            sh("mount -t tmpfs tmpfs /usr/local/sbin");
+            let program = "/usr/local/sbin/iptables-restore";
+            let script = format!(
+                "#!/bin/sh\nrules=$(cat)\ncase \"$rules\" in *'*nat'*)\n\
+                 if rm /usr/local/sbin/hang 2>/dev/null; then\n\
+                 echo $$ > /usr/local/sbin/pid\nexec sleep 98765\nfi ;;\nesac\n\
+                 printf '%s\\n' \"$rules\" | {} \"$@\"\n",
+                real.trim()
+            );
+            std::fs::write(program, script).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write("/usr/local/sbin/hang", "").unwrap();
+            assert_eq!(sh("which iptables-restore").trim(), program);
+            let guarded = || {
+                let rules = sh("iptables -S");
+                rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
+            };
+            assert!(guarded(), "{}", sh("iptables -S"));
+
+            let (actor, _env, prefs, _dns_health_rx, mut router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(false).await;
+            prefs
+                .linux_netfilter
+                .send_replace(ts_control::LinuxNetfilter {
+                    mode: ts_control::NetfilterMode::On,
+                    snat_subnet_routes: true,
+                    ..Default::default()
+                });
+            actor
+                .ask(AttachHostForTest {
+                    host: ts_host_net::host_net().unwrap(),
+                    if_name: "ts0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let start = Instant::now();
+            actor.ask(peer_state_with(&[])).await.unwrap();
+            let took = start.elapsed();
+            assert!(took > Duration::from_secs(9), "{took:?}: nothing hung");
+            assert!(took < Duration::from_secs(20), "{took:?}");
+            let health = router_health_rx
+                .borrow_and_update()
+                .as_deref()
+                .map(str::to_owned);
+            let health = health.expect("the error");
+            assert!(
+                health.contains("iptables-restore did not end in time"),
+                "{health}"
+            );
+            assert!(guarded(), "{}", sh("iptables -S"));
+
+            // Without anything from outside.
+            let clears = router_health_rx.wait_for(Option::is_none);
+            tokio::time::timeout(Duration::from_secs(20), clears)
+                .await
+                .expect("a later try works")
+                .unwrap();
+            assert!(guarded(), "{}", sh("iptables -S"));
+            let nat = sh("iptables -t nat -S");
+            assert!(nat.contains("MASQUERADE"), "{nat}");
+            // Killed and reaped.
+            let pid = std::fs::read_to_string("/usr/local/sbin/pid").unwrap();
+            let process = std::path::Path::new("/proc").join(pid.trim());
+            assert!(!process.exists(), "{pid} is still there");
+
+            TunActor::stop(&actor).await;
+            assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+        }
+
         fn peer_state_with(peers: &[&ts_control::Node]) -> Arc<PeerState> {
             Arc::new(PeerState {
                 peers: Arc::new(super::peer_db_from(peers)),
