@@ -10062,7 +10062,7 @@ pub(crate) mod tests {
             actor.ask(withdrawn).await.unwrap();
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: busy")
             );
             assert!(!dns_on(&log));
 
@@ -10215,7 +10215,7 @@ pub(crate) mod tests {
             actor.ask(withdrawn.clone()).await.unwrap();
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: busy")
             );
             assert!(!dns_on(&log));
             let after_withdraw = log.lock().unwrap().route_calls.len();
@@ -10233,7 +10233,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: still busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: still busy")
             );
             assert!(!dns_on(&log));
 
@@ -10337,7 +10337,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: still busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: still busy")
             );
             let after_recovery = log.lock().unwrap().route_calls.len();
 
@@ -10431,7 +10431,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: still busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: still busy")
             );
 
             // Backoff doubles to 2s: 1s later is too early.

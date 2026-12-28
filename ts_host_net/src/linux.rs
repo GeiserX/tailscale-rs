@@ -258,7 +258,8 @@ pub(crate) fn throw_del_argv(net: &IpNet) -> Vec<String> {
 /// Like Go v1.106.0 wgengine/router/osrouter/router_linux.go:1321-1361,
 /// verify the exact route after a failed delete. Only a successful empty
 /// lookup proves it is already gone. Preserve the delete error otherwise.
-/// `argv` is a `route del` argv; the lookup reuses it with `show`.
+/// `argv` is a `route del` argv; the lookup reuses it with `show`. A lookup that does not end in time
+/// makes the whole delete one that did not: the route can be gone.
 #[cfg(any(target_os = "linux", test))]
 fn delete_route(
     mut argv: Vec<String>,
@@ -272,9 +273,11 @@ fn delete_route(
         if argv[3] == "throw" {
             argv.insert(3, "type".to_owned());
         }
-        if !matches!(show(&argv), Ok(output) if output.is_empty()) {
-            return Err(error);
-        }
+        return match show(&argv) {
+            Ok(output) if output.is_empty() => Ok(()),
+            Err(late) if late.is_timeout() => Err(late),
+            _ => Err(error),
+        };
     }
     Ok(())
 }
@@ -375,7 +378,8 @@ impl InstalledRoutes {
     /// before deleting and forget a prefix only after a successful delete.
     ///
     /// A failed `required` add rolls back this call's additions and returns the error. A failed
-    /// `best_effort` add is logged and skipped. A failed delete of a route no longer wanted keeps
+    /// `best_effort` add is logged and skipped, but one that did not end in time is an error too: all
+    /// the others are in, and the next apply has to try that one again. A failed delete of a route no longer wanted keeps
     /// the new routes and the old route tracked, and returns [`HostNetError::RouteCleanup`], as
     /// Go's `cidrDiff` returns its delete failures (router_linux.go:1901-1918).
     pub(crate) fn apply_sets(
@@ -464,6 +468,7 @@ impl InstalledRoutes {
         }
 
         self.refused.retain(|net| best_effort.contains(net));
+        let mut open = None;
         for net in best_effort {
             let in_doubt = self.unverified.contains(net);
             if self.prefixes.contains(net) && !in_doubt
@@ -472,7 +477,16 @@ impl InstalledRoutes {
             {
                 continue;
             }
-            match add(&self.if_name, net) {
+            let result = add(&self.if_name, net);
+            // Not refused, only without an answer. Without an error nobody would try again.
+            if let Err(e) = &result
+                && e.is_timeout()
+            {
+                open.get_or_insert_with(|| {
+                    format!("it is not known whether the LAN route {net} is in: {e}")
+                });
+            }
+            match result {
                 Ok(()) if in_doubt => self.unverified.retain(|other| other != net),
                 Ok(()) => added.push(*net),
                 // It can be in, or go in later. The next apply adds it again, or takes it out.
@@ -508,10 +522,10 @@ impl InstalledRoutes {
         self.prefixes.extend(added);
         self.unverified.retain(|net| self.prefixes.contains(net));
         match failed.as_slice() {
-            [] => Ok(()),
+            [] => open.map_or(Ok(()), |open| Err(HostNetError::RouteCleanup(open))),
             [only] => Err(HostNetError::RouteCleanup(only.clone())),
             [first, ..] => Err(HostNetError::RouteCleanup(format!(
-                "{} route deletes failed; first was: {first}",
+                "{} routes are left over; the first: {first}",
                 failed.len()
             ))),
         }
@@ -536,7 +550,7 @@ impl InstalledRoutes {
                 }
                 if let Err(e) = delete(if_name, net) {
                     tracing::warn!(%if_name, %net, error = %e, "failed to delete host route");
-                    failed.push(format!("{net}: {e}"));
+                    failed.push(format!("could not delete {net}: {e}"));
                     if e.is_timeout() && !unverified.contains(net) {
                         unverified.push(*net);
                     }
@@ -553,8 +567,8 @@ impl InstalledRoutes {
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
         self.refused.clear();
-        self.unverified.clear();
-        // Teardown is best effort: a failed delete is logged and stays tracked.
+        // Teardown is best effort: a failed delete is logged and stays tracked, and so does the doubt
+        // about its route.
         drop(Self::remove_except(
             &self.if_name,
             &mut self.prefixes,
@@ -562,6 +576,7 @@ impl InstalledRoutes {
             delete,
             &mut self.unverified,
         ));
+        self.unverified.retain(|net| self.prefixes.contains(net));
     }
 
     /// Whether nothing is installed.
@@ -1271,7 +1286,7 @@ mod imp {
                     |_, net| ops.throw_del(net),
                 ) {
                     Err(HostNetError::RouteCleanup(e)) => {
-                        tracing::warn!(error = %e, "failed to delete throw routes");
+                        tracing::warn!(error = %e, "failed to update throw routes, will retry");
                     }
                     result => result?,
                 }
@@ -1694,7 +1709,7 @@ mod imp {
                 let stays = error.is_some();
                 if let Some(e) = error {
                     result = Err(HostNetError::RouteCleanup(format!(
-                        "throw route {net}: {e}"
+                        "could not delete the throw route {net}: {e}"
                     )));
                 }
                 stays
@@ -4828,7 +4843,8 @@ mod tests {
             fake.policy.set(true);
             fake.late_throw.set(Some(lan));
             let mut host = LinuxHostNet::new();
-            host.apply_routes_with(&local, false, &fake).unwrap();
+            let error = host.apply_routes_with(&local, false, &fake).unwrap_err();
+            assert!(error.routes_in_place() && error.should_retry(), "{error}");
             fake.late_throw.set(None);
             fake.take();
             host.apply_routes_with(&local, false, &fake).unwrap();
@@ -4838,7 +4854,7 @@ mod tests {
 
             let mut host = LinuxHostNet::new();
             fake.late_throw.set(Some(lan));
-            host.apply_routes_with(&local, false, &fake).unwrap();
+            host.apply_routes_with(&local, false, &fake).unwrap_err();
             fake.late_throw.set(None);
             match stop {
                 true => host.teardown_routes_with(&fake),
@@ -5179,6 +5195,30 @@ mod tests {
         assert_eq!(host.left_behind(), ["policy rules"]);
     }
 
+    /// A TUN route should have replaced a `throw` route, but `ip` did not end in time and changed
+    /// nothing. The stop cannot delete the TUN route. The next one can, and still takes out the `throw`.
+    #[test]
+    fn a_stop_that_fails_does_not_forget_a_route_in_doubt() {
+        let lan = "192.168.1.0/24";
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.local_routes = vec![lan.parse().unwrap()];
+        host.apply_routes_with(&desired, false, &fake).unwrap();
+        std::mem::swap(&mut desired.local_routes, &mut desired.lan_routes);
+        fake.lost_route.set(Some(lan));
+        host.apply_routes_with(&desired, false, &fake).unwrap_err();
+        assert_eq!(fake.kernel_entry(lan), Some("throw"));
+
+        fake.fail_route_del.set(Some(lan));
+        host.teardown_routes_with(&fake);
+        assert!(host.left_behind().contains(&"routes"));
+        fake.fail_route_del.set(None);
+        host.teardown_routes_with(&fake);
+        assert_eq!(fake.kernel_entry(lan), None);
+    }
+
     /// The kernel has no IPv6 policy routing, which nobody tries again. What is left of the firewall
     /// rules is tried again all the same.
     #[cfg(target_os = "linux")]
@@ -5202,6 +5242,15 @@ mod tests {
         let error = apply(true);
         assert!(error.should_retry() && error.routes_in_place(), "{error}");
         assert!(error.to_string().contains("IPv6 policy routing"), "{error}");
+    }
+
+    /// The route was gone already, so the delete fails, and `ip` hangs when it has to list it.
+    #[test]
+    fn a_delete_whose_lookup_hangs_is_in_doubt() {
+        let argv = route_del_argv("tun0", &"10.0.0.0/8".parse().unwrap(), "52");
+        let gone = |_: &[String]| Err(HostNetError::Route("No such process".into()));
+        let error = delete_route(argv, gone, |_| Err(late())).unwrap_err();
+        assert!(error.is_timeout(), "{error}");
     }
 
     /// An `ip` that hangs says nothing about the kernel. Without policy rules the traffic of the node
@@ -6629,9 +6678,9 @@ mod tests {
                 true => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
                 false => Err(HostNetError::Route("File exists".into())),
             };
-            installed
-                .apply_sets("tun0", &[], &[lan], add, |_, _| Ok(()))
-                .unwrap();
+            let result = installed.apply_sets("tun0", &[], &[lan], add, |_, _| Ok(()));
+            // An answer ends the tries, also this one.
+            assert_eq!(result.is_err_and(|e| e.should_retry()), late);
             assert_eq!(installed.installed(), [lan]);
         }
         let messages = messages.lock().unwrap();
@@ -6965,10 +7014,6 @@ mod tests {
 
         const LAN: &str = "192.168.1.0/24";
 
-        fn lan() -> IpNet {
-            LAN.parse().unwrap()
-        }
-
         const STALE_ADDR: &str = "100.99.9.9/32";
         const STALE_THROW: &str = "192.168.9.0/24";
 
@@ -7172,20 +7217,15 @@ mod tests {
             state
         }
 
-        /// Whether `node` has what it must have. A LAN route is best effort: if it did not go in, the next
-        /// update adds it.
-        fn is_right(node: &Node, kind: Kind, want: Want, lan_can_wait: bool) -> bool {
+        /// Whether `node` has what it must have. That includes a LAN route: only the kernel can refuse
+        /// it, and here it never does.
+        fn is_right(node: &Node, kind: Kind, want: Want) -> bool {
             let mut have = node.state();
             // IPv6 rules without IPv6 on the interface do nothing.
             if !node.v6 {
                 have.rules.retain(|rule| rule.starts_with("-4"));
             }
-            let mut expected = expected(kind, node.v6, want);
-            if have == expected {
-                return true;
-            }
-            expected.routes.retain(|(_, net), _| *net != lan());
-            lan_can_wait && matches!(want.lan, Lan::Blocked | Lan::Allowed) && have == expected
+            have == expected(kind, node.v6, want)
         }
 
         /// The next update or the stop, in which nothing hangs. Then the host must be right.
@@ -7208,7 +7248,7 @@ mod tests {
             let state = node.state();
             assert!(!retries(&result), "{why}, then {next:?}: {result:?}");
             assert!(
-                is_right(&node, kind, next, false),
+                is_right(&node, kind, next),
                 "{why}, then {next:?}: {state:?}"
             );
         }
@@ -7270,7 +7310,7 @@ mod tests {
                             let why = format!("{kind:?}: {from:?} to {to:?}, {hang:?}: {result:?}");
                             let calls = node.model.calls.get();
                             assert!(
-                                retries(&result) || is_right(&node, kind, to, true),
+                                retries(&result) || is_right(&node, kind, to),
                                 "{why}: {:?}",
                                 node.state()
                             );

@@ -232,12 +232,13 @@ pub enum HostNetError {
     /// A route programming command failed.
     #[error("route program command failed: {0}")]
     Route(String),
-    /// The new routes are in place, but routes that are no longer wanted could not be deleted.
-    /// They stay tracked, and the next apply or the teardown deletes them again. Go returns these
+    /// The new routes are in place, but routes that are no longer wanted could not be deleted, or the
+    /// program for a best-effort LAN route did not end in time, so that route can be missing.
+    /// They stay tracked, and the next apply tries again, or the teardown deletes them. Go returns these
     /// delete failures from `router.Set` too (v1.106.0
     /// `wgengine/router/osrouter/router_linux.go:1901-1918`,
     /// `wgengine/router/osrouter/router_userspace_bsd.go:170-174`).
-    #[error("route cleanup failed: {0}")]
+    #[error("not all host routes are right yet: {0}")]
     RouteCleanup(String),
     /// The routes are in place, but the addresses on the interface are not right: one of the node is
     /// missing, or one of an earlier node is still there. The next apply tries again.
