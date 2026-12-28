@@ -6,6 +6,7 @@ use crate::frame::{Header, RawFrame, RawHeader};
 
 /// Implements [`tokio_util::codec::Encoder`] and [`tokio_util::codec::Decoder`] for
 /// the derp protocol.
+#[derive(Debug)]
 pub struct Codec;
 
 impl<'a, 'b> tokio_util::codec::Encoder<(RawFrame<'a>, &'b [u8])> for Codec {

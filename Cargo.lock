@@ -1960,6 +1960,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "crypto_box",
  "divan",
  "futures-util",
  "geiserx_ts_bitset",

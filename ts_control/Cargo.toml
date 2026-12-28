@@ -95,6 +95,8 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 libc = "0.2"
 
 [dev-dependencies]
+# The fake DERP servers in `tests/derp_tls_fallback.rs` seal their `ServerInfo` with it.
+crypto_box.workspace = true
 ts_test_util.workspace = true
 # TEST-ONLY ephemeral self-signed cert to exercise the rustls acceptor wiring in
 # `serve`/`cert` tests. Never a production issuance path.

@@ -183,7 +183,40 @@ async fn connect_step<T>(
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "derp connect timed out"))?
 }
 
-/// Establish and upgrade a http connection to the derp region, failing with
+/// A connection on which the server has sent its key, and the client has not answered yet.
+#[derive(Debug)]
+struct Greeted<Io> {
+    read: FramedRead<ReadHalf<Io>, frame::Codec>,
+    write: FramedWrite<WriteHalf<Io>, frame::Codec>,
+    server_key: ServerKey,
+}
+
+/// The connection to the chosen server, with the local address of its TCP socket (if known).
+type Connected = (Greeted<DefaultIo>, Option<SocketAddr>);
+
+/// Read the server's key, the first frame of a DERP connection.
+async fn read_server_key<Io: AsyncRead + AsyncWrite>(conn: Io) -> Result<Greeted<Io>, Error> {
+    let (read_conn, write_conn) = tokio::io::split(conn);
+    let mut read = FramedRead::new(read_conn, frame::Codec);
+    let frame = read.next().await.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "stream ended before server key",
+        )
+    })??;
+    let (server_key, _rest) = frame
+        .get()
+        .as_type::<ServerKey>()
+        .ok_or_else(|| io::Error::other("initial message was not serverkey"))?;
+    server_key.validate()?;
+    Ok(Greeted {
+        server_key: *server_key,
+        read,
+        write: FramedWrite::new(write_conn, frame::Codec),
+    })
+}
+
+/// Connect to a server of the derp region, up to and including its server key, failing with
 /// [`io::ErrorKind::TimedOut`] at `deadline`.
 ///
 /// Each server gets [`DIAL_NODE_TIMEOUT`](crate::dial::DIAL_NODE_TIMEOUT) to accept a TCP
@@ -193,23 +226,50 @@ async fn connect_until<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
     deadline: time::Instant,
     prefer_ipv6: bool,
-) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
+) -> Result<Option<Connected>, Error> {
     connect_step(Some(deadline), connect_unbounded(region, prefer_ipv6)).await
 }
 
 async fn connect_unbounded<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
     prefer_ipv6: bool,
-) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
-    // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
-    // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
-    // reachable-but-unconnectable region is still `Ok(None)`.
-    let Some((conn, _, addr, local_addr)) =
-        crate::dial::dial_region_tls_with_local(region, prefer_ipv6).await?
-    else {
-        return Ok(None);
-    };
+) -> Result<Option<Connected>, Error> {
+    // The HTTP upgrade and the server key belong to each server's attempt, so a server that fails
+    // there does not end the attempts of the others. Go has one server at this point and gives up
+    // (v1.106.8 derp/derphttp/derphttp_client.go:498-503,623-642). The client info is not sent here:
+    // only the chosen server may register this node.
+    let setup_error = std::sync::Mutex::new(None);
+    let connected =
+        crate::dial::dial_region_tls_then(region, prefer_ipv6, async |conn, addr, local_addr| {
+            match upgrade(conn, addr).await {
+                Ok(greeted) => Ok((greeted, local_addr)),
+                Err(e) => {
+                    tracing::warn!(error = %e, %addr, "derp server failed after TLS");
+                    *setup_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                    Err(crate::dial::Error::Io)
+                }
+            }
+        })
+        .await;
 
+    // Every failure is an `Err`, so the caller's reconnect loop retries. A region where no server
+    // could be reached is `Ok(None)`.
+    match connected {
+        Ok(connected) => Ok(connected.map(|(conn, _server)| conn)),
+        Err(e) => Err(setup_error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(|| e.into())),
+    }
+}
+
+/// Upgrade a TLS connection to DERP and read the server's key.
+async fn upgrade(
+    conn: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    addr: SocketAddr,
+) -> Result<Greeted<DefaultIo>, Error> {
     let url = Url::parse(&format!("https://{addr}/derp"))?;
 
     let client = ts_http_util::http1::connect(conn).await?;
@@ -223,7 +283,7 @@ async fn connect_unbounded<'c>(
         .map_err(tokio::io::Error::other)
         .map_err(Error::from)?;
 
-    Ok(Some((upgraded, local_addr)))
+    read_server_key(upgraded).await
 }
 
 impl<Io> Client<Io>
@@ -247,26 +307,23 @@ where
         deadline: Option<time::Instant>,
         local_addr: Option<SocketAddr>,
     ) -> Result<Self, Error> {
-        let (read_conn, write_conn) = tokio::io::split(conn);
+        let greeted = connect_step(deadline, read_server_key(conn)).await?;
+        Self::register(greeted, node_keypair, deadline, local_addr).await
+    }
 
-        let mut fw = FramedWrite::new(write_conn, frame::Codec);
-        let mut fr = FramedRead::new(read_conn, frame::Codec);
-
-        let frame = connect_step(deadline, async {
-            Ok(fr.next().await.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "stream ended before server key",
-                )
-            })??)
-        })
-        .await?;
-        let (sk, _rest) = frame
-            .get()
-            .as_type::<ServerKey>()
-            .ok_or_else(|| std::io::Error::other("initial message was not serverkey"))?;
-
-        sk.validate()?;
+    /// Answer the server's key with the client info, which registers this node there, and read the
+    /// `ServerInfo`.
+    async fn register(
+        greeted: Greeted<Io>,
+        node_keypair: &NodeKeyPair,
+        deadline: Option<time::Instant>,
+        local_addr: Option<SocketAddr>,
+    ) -> Result<Self, Error> {
+        let Greeted {
+            read: fr,
+            write: mut fw,
+            server_key: sk,
+        } = greeted;
 
         tracing::trace!(
             server_public_key = %sk.key,
@@ -294,7 +351,7 @@ where
 
         tracing::trace!(server_info = ?si, "got server info");
 
-        let info = decrypt_server_info(node_keypair, sk, si, payload)?;
+        let info = decrypt_server_info(node_keypair, &sk, si, payload)?;
         tracing::trace!(server_info = ?info);
 
         // Honor the server's advertised send rate-limit (Go `setSendRateLimiter`): a zero/absent
@@ -619,7 +676,7 @@ impl Client<DefaultIo> {
         // One deadline for the dial, TLS, the HTTP upgrade and the key exchange, as Go's
         // `connectLocked` has (derp/derphttp/derphttp_client.go:414-419).
         let deadline = time::Instant::now() + CONNECT_TIMEOUT;
-        let (conn, local_addr) = connect_until(region, deadline, prefer_ipv6)
+        let (greeted, local_addr) = connect_until(region, deadline, prefer_ipv6)
             .await?
             .ok_or_else(|| {
                 Error::IoFailure(std::io::Error::new(
@@ -628,7 +685,7 @@ impl Client<DefaultIo> {
                 ))
             })?;
 
-        Client::handshake_until(conn, node_keypair, Some(deadline), local_addr).await
+        Client::register(greeted, node_keypair, Some(deadline), local_addr).await
     }
 }
 

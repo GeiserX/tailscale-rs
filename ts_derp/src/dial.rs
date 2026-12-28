@@ -84,14 +84,17 @@ pub async fn dial_region_tls_prefer_ipv6<'c>(
     )>,
     Error,
 > {
-    Ok(dial_region_tls_with_local(servers, prefer_ipv6)
-        .await?
-        .map(|(tls_conn, server, remote_addr, _local_addr)| (tls_conn, server, remote_addr)))
+    let connected = dial_region_tls_then(servers, prefer_ipv6, async |conn, remote_addr, _| {
+        Ok((conn, remote_addr))
+    })
+    .await?;
+    Ok(connected.map(|((tls_conn, remote_addr), server)| (tls_conn, server, remote_addr)))
 }
 
 /// How long the most recently started server runs before the next non-STUN-only server in the
-/// region is started in parallel. Earlier handshakes keep running; the first to complete TLS wins
-/// and the others are dropped. The only hard deadline on TLS is the caller's.
+/// region is started in parallel. Earlier handshakes keep running; the first to complete TLS, or for
+/// [`Client::connect`](crate::Client::connect) the first that has sent its server key, wins and the
+/// others are dropped. The only hard deadline is the caller's.
 ///
 /// Differs from Go (`derp/derphttp/derphttp_client.go:755-780`), which runs TLS only on the first
 /// server that accepts TCP and does not try later servers if TLS fails or stalls.
@@ -194,17 +197,12 @@ where
     }
 }
 
-/// [`dial_region_tls_with_local`] with injectable TCP and TLS steps for deterministic tests.
+/// [`dial_region_tls_then`] with injectable TCP and setup steps for deterministic tests.
 ///
 /// Starts non-STUN-only servers in order, each at most once, bounded by the region's server count.
 /// Starts the next server immediately if the most recently started server fails, or after
-/// [`TLS_FALLBACK_DELAY`] while keeping earlier handshakes running. The first TLS success wins and
+/// [`TLS_FALLBACK_DELAY`] while keeping earlier handshakes running. The first success wins and
 /// dropping `in_flight` closes every losing socket (and closes every socket if the caller cancels).
-///
-/// Known limit: the choice is made when TLS completes, before the HTTP upgrade and the DERP
-/// handshake. If one server is slow and another one completes TLS but then fails those steps, the
-/// slow server is already dropped and the attempt fails. The complete fix is to choose the server
-/// after the whole DERP setup.
 async fn dial_region_tls_with<'c, C, T, FD, FT>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
     mut dial_tcp: impl FnMut(&'c ServerConnInfo) -> FD,
@@ -287,23 +285,21 @@ where
     }
 }
 
-/// Like [`dial_region_tls`], also returning the underlying TCP socket's local address (if known)
-/// so the caller can detect after a network rebind whether the connection is bound to an address
-/// that left the default-route interface (Go v1.106.0 `derphttp.Client.LocalAddr`,
+/// Like [`dial_region_tls_prefer_ipv6`], where `setup` is the last step of each server's attempt: a
+/// server whose `setup` fails has failed, and the others go on. `setup` gets the TLS connection, the
+/// remote address and the local address of the TCP socket (if known). With the local address the
+/// caller can detect after a network rebind whether the connection is bound to an address that left
+/// the default-route interface (Go v1.106.0 `derphttp.Client.LocalAddr`,
 /// derp/derphttp/derphttp_client.go:1095-1105).
-pub(crate) async fn dial_region_tls_with_local<'c>(
+pub(crate) async fn dial_region_tls_then<'c, T, FT>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
     prefer_ipv6: bool,
-) -> Result<
-    Option<(
-        impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        &'c ServerConnInfo,
-        SocketAddr,
-        Option<SocketAddr>,
-    )>,
-    Error,
-> {
-    let Some(((tls_conn, remote_addr, local_addr), server)) = dial_region_tls_with(
+    setup: impl Fn(ts_tls_util::TlsStream<TcpStream>, SocketAddr, Option<SocketAddr>) -> FT,
+) -> Result<Option<(T, &'c ServerConnInfo)>, Error>
+where
+    FT: Future<Output = Result<T, Error>>,
+{
+    dial_region_tls_with(
         servers,
         |s| dial_server_prefer_ipv6(s, prefer_ipv6),
         async |server, conn| {
@@ -311,15 +307,10 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
             let local_addr = conn.local_addr().ok();
             tracing::trace!(%remote_addr, %server.hostname, "derp tcp dial ok");
             let tls_conn = tls_handshake_server(server, conn, remote_addr).await?;
-            Ok((tls_conn, remote_addr, local_addr))
+            setup(tls_conn, remote_addr, local_addr).await
         },
     )
-    .await?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some((tls_conn, server, remote_addr, local_addr)))
+    .await
 }
 
 /// The TLS name of a DERP server's `host`, where an IPv6 address can be in brackets.
