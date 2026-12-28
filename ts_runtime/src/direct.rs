@@ -289,13 +289,8 @@ fn publish_underlay_addr(env: &Env, addr: Option<SocketAddr>) {
 ///
 /// A successful pinned port carries across a later [`MagicSock::rebind`], which tries it first.
 ///
-/// NOTE (dep gap reported to the architect): [`MagicSock::bind`] takes only a [`SocketAddr`] and
-/// constructs the `tokio::net::UdpSocket` itself, so this site cannot set `IPV6_V6ONLY` explicitly
-/// (that would require `socket2::Socket`/`libc`, neither of which is a dependency of `ts_runtime`,
-/// or a change to `ts_magicsock`). The dual-stack socket therefore relies on the kernel's
-/// `IPV6_V6ONLY` default, which is dual-stack on Linux (our deployment) but v6-only on macOS. To
-/// force `set_only_v6(false)` portably, either `socket2` must become a dependency or `MagicSock`
-/// must expose a bind that accepts a pre-configured socket.
+/// A socket on `[::]` serves both families: every bind clears `IPV6_V6ONLY` first (see
+/// `ts_netns::bind_udp`), so the default of the host does not matter.
 async fn bind_underlay_addr(
     enable_ipv6: bool,
     listen_port: u16,
