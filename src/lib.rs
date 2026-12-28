@@ -3180,8 +3180,8 @@ impl Device {
     ///
     /// In TUN mode, `true` also means that the removal of the host's routes, firewall rules and DNS
     /// settings has ended. After a timeout it goes on in the background, and it is cut off if the
-    /// process ends first. It is short unless a host program hangs: on Linux it can then take about
-    /// 41 seconds, and on macOS it can wait 30 seconds for another process. See "After a node
+    /// process ends first. It is short unless a host program hangs or is slow: on Linux it takes about
+    /// 41 seconds if all of them hang, and on macOS it can wait 30 seconds for another process. See "After a node
     /// stops" and "DNS settings that stay after a node stops" in `docs/caveats.md`.
     ///
     /// If `timeout` is `None`, then shutdown will never time-out.

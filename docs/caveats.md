@@ -251,15 +251,23 @@ A packet counts as at least 512 bytes. A single packet over the limit still pass
 
 A node in TUN mode removes its routes, policy rules, firewall rules and DNS settings when it stops.
 This is short unless a host program such as `ip` or `iptables` hangs. Each program has a time limit,
-so the removal ends after about 41 seconds even if every program hangs.
+so the removal ends after about 41 seconds if every program hangs. Programs that are slow but do not
+hang can take longer together.
 
 `Device::shutdown` waits for this, but not longer than its timeout. After that the removal goes on in
-the background, and the end of the process cuts it off. Give it more than 41 seconds, or no timeout,
-before you end the process. The Python, Elixir and C bindings wait 5 seconds at most.
+the background, and the end of the process cuts it off. If you end the process after it, call it
+without a timeout. The Python, Elixir and C bindings wait 5 seconds at most, and the Python binding 6
+seconds if its runtime is stuck.
 
 If the removal is cut off, policy rules, firewall rules and `throw` routes can stay on the host, as
 after a crash. The next start of a node in TUN mode replaces them. A new node cannot start in TUN mode
 while the old removal still runs. It ends with an error, so start it again later.
+
+On a persistent TUN interface, other routes of the node can stay too, because the interface does not go
+away with the node. The next start then refuses to use route table 52, since it cannot tell whose
+routes these are. If no other Tailscale node runs on the host, look at the table with
+`ip route show table 52` and `ip -6 route show table 52`. Then empty it with
+`ip route flush table 52` and `ip -6 route flush table 52`, and start the node again.
 
 ### macOS: one node in TUN mode
 
