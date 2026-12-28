@@ -51,7 +51,7 @@ The GitHub Actions CI/CD pipeline will fail if any of the formatting/linting/dep
 
 Issues reporting bugs, security issues, or performance issues, requesting reasonable feature requests, or suggesting improvements are welcome. Issues which can't or won't be addressed will be closed, this doesn't mean the issue is invalid and we appreciate you taking the time to file the issue. We do request that all issues are polite, well-explained, and (for bugs) contain full steps to reproduce.
 
-To report a potentially exploitable vulnerability, please send private email to security@tailscale.com rather than filing an issue. Tailscale staff will triage the issue, and work with you on a coordinated disclosure timeline.
+To report a potentially exploitable vulnerability, please [open a private security advisory](https://github.com/GeiserX/tailscale-rs/security/advisories/new) rather than filing an issue. This is an independent fork, so please don't send reports about it to Tailscale. [SECURITY.md](SECURITY.md#reporting-a-vulnerability) says what to include.
 
 
 ## Pull requests
