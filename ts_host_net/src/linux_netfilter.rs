@@ -1169,7 +1169,7 @@ mod system {
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::{BTreeMap, BTreeSet},
     };
 
@@ -1227,6 +1227,19 @@ mod tests {
         chains: RefCell<Chains>,
         /// The state after each transaction.
         history: RefCell<Vec<Chains>>,
+        calls: Cell<usize>,
+        hang: Cell<Option<Hang>>,
+    }
+
+    /// Which call of a program does not end in time.
+    #[derive(Clone, Copy)]
+    struct Hang {
+        /// Counted from 1.
+        call: usize,
+        /// Whether the later ones hang too.
+        all: bool,
+        /// Whether the change is in all the same.
+        works: bool,
     }
 
     type Chains = BTreeMap<(&'static str, String, String), Vec<String>>;
@@ -1255,6 +1268,28 @@ mod tests {
             })
         }
 
+        fn cleanup(&self, f: &mut Firewall, to: &[Table]) -> Result<(), HostNetError> {
+            f.reconcile(to, true, |family, table, tracked, new| {
+                let managed = !to.is_empty();
+                commit(self, Backend::Ipt, family, table, tracked, managed, new)
+            })
+        }
+
+        /// If this call hangs, whether its change is in.
+        fn hangs(&self) -> Option<bool> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            let hang = self.hang.get()?;
+            (n == hang.call || hang.all && n > hang.call).then_some(hang.works)
+        }
+
+        /// The rules without the chains that are empty: those do nothing.
+        fn acting(&self) -> Chains {
+            let mut chains = self.rules();
+            chains.retain(|_, rules| !rules.is_empty());
+            chains
+        }
+
         /// Only what is not an empty built-in chain.
         fn rules(&self) -> Chains {
             let mut chains = self.chains.borrow().clone();
@@ -1265,6 +1300,9 @@ mod tests {
 
     impl Kernel for FakeKernel {
         fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
+            if self.hangs().is_some() {
+                return Err(HostNetError::Route("the listing hangs".into()));
+            }
             let mut listing = String::new();
             for ((f, t, chain), rules) in self.chains.borrow().iter() {
                 if *f != family.flag() || t != table {
@@ -1281,6 +1319,11 @@ mod tests {
         }
 
         fn run(&self, family: Family, script: &str) -> Result<(), HostNetError> {
+            let hangs = self.hangs();
+            let late = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            if hangs == Some(false) {
+                return late();
+            }
             let fail = |line: &str| Err(HostNetError::Route(format!("line failed: {line}")));
             let mut next = self.chains.borrow().clone();
             let mut lines = script.lines();
@@ -1329,7 +1372,7 @@ mod tests {
             }
             self.history.borrow_mut().push(next.clone());
             *self.chains.borrow_mut() = next;
-            Ok(())
+            hangs.map_or(Ok(()), |_| late())
         }
     }
 
@@ -2211,6 +2254,75 @@ flush chain ip filter ts-input
             })
             .unwrap();
         assert_eq!(taken_out, [(Family::V4, "filter".to_owned(), true)]);
+    }
+
+    /// Each program of an update hangs once, and also all that follow. The change can be in or not. Then
+    /// comes the rollback or not, and the next update or the stop. In the end the rules are the wanted
+    /// ones, and an update that says it worked has them too.
+    #[test]
+    fn the_rules_are_right_after_any_program_that_hangs() {
+        let mut other = routes();
+        other.netfilter.udp_port_v4 = Some(5000);
+        other.netfilter.udp_port_v6 = None;
+        let mut no_divert = routes();
+        no_divert.netfilter.mode = NetfilterMode::NoDivert;
+        let mut targets = vec![vec![]];
+        targets.extend([routes(), other, no_divert].map(|r| IPT.tables(&r).unwrap()));
+        let want = |target: &[Table]| {
+            let kernel = FakeKernel::default();
+            kernel.install(target);
+            kernel.acting()
+        };
+        let hanging = |from: &[Table], to: &[Table], swept, hang| {
+            let kernel = FakeKernel::default();
+            let mut firewall = Firewall::default();
+            kernel.reconcile(&mut firewall, from).unwrap();
+            firewall.swept = swept;
+            kernel.calls.set(0);
+            kernel.hang.set(Some(hang));
+            let result = kernel.reconcile(&mut firewall, to);
+            (kernel, firewall, result)
+        };
+        let mut hangs = 0;
+        for (from, to) in targets
+            .iter()
+            .flat_map(|a| targets.iter().map(move |b| (a, b)))
+        {
+            for (swept, all, works) in (0..8).map(|n| (n & 1 == 0, n & 2 == 0, n & 4 == 0)) {
+                for call in 1.. {
+                    let hang = Hang { call, all, works };
+                    let (kernel, _, result) = hanging(from, to, swept, hang);
+                    if kernel.calls.get() < call {
+                        break;
+                    }
+                    hangs += 1;
+                    if result.is_ok() {
+                        assert_eq!(kernel.acting(), want(to), "{call} {all} {works}");
+                    }
+                    for (rollback, next) in [false, true]
+                        .iter()
+                        .flat_map(|r| targets.iter().map(move |t| (*r, t)))
+                    {
+                        let (kernel, mut firewall, _) = hanging(from, to, swept, hang);
+                        if rollback {
+                            drop(kernel.cleanup(&mut firewall, from));
+                        }
+                        kernel.hang.set(None);
+                        // An empty target is the stop.
+                        match next.is_empty() {
+                            true => kernel.cleanup(&mut firewall, next).unwrap(),
+                            false => kernel.reconcile(&mut firewall, next).unwrap(),
+                        }
+                        assert_eq!(
+                            kernel.acting(),
+                            want(next),
+                            "{call} {all} {works} rollback: {rollback}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(hangs > 500, "{hangs}");
     }
 
     /// Tests against the packet filter of the running kernel. They need root and a network
