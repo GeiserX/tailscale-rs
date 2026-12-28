@@ -312,3 +312,42 @@ fn root_a_failed_first_firewall_keeps_the_spoofing_guard() {
     host.teardown();
     assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
 }
+
+/// An `ip6tables` that hangs is no host without an IPv6 firewall, and does not keep the IPv4 rules out,
+/// however long it hangs. The node says what is missing, and puts it in when the program works.
+#[test]
+#[ignore = "needs root"]
+fn root_ip6tables_that_hangs_is_asked_again() {
+    if !in_new_netns("root_ip6tables_that_hangs_is_asked_again") {
+        return;
+    }
+    links();
+    hang(&["ip6tables"]);
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter.mode = NetfilterMode::On;
+    let error = host.apply_routes(&routes).unwrap_err();
+    assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
+    assert!(error.to_string().contains("did not end in time"), "{error}");
+    assert!(sh("iptables -S").contains("-s 100.64.0.0/10 ! -i ts0"));
+    assert_eq!(device("100.64.0.9", "0"), "ts0");
+
+    sh("umount /usr/local/sbin");
+    assert!(!sh("ip6tables -S").contains("-j ts-input"));
+    host.apply_routes(&routes).unwrap();
+    assert!(sh("ip6tables -S").contains("-j ts-input"));
+    host.teardown();
+    assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+}
+
+/// Put programs that hang before the real ones in `PATH`, in the mount namespace of this test, until
+/// `umount /usr/local/sbin`.
+fn hang(names: &[&str]) {
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    for name in names {
+        let program = format!("/usr/local/sbin/{name}");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 98765\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sh(&format!("which {name}")).trim(), program);
+    }
+}
