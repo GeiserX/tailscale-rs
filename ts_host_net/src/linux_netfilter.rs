@@ -40,6 +40,26 @@ fn choose(
     }
 }
 
+/// Whether this host has an IPv6 table, from what `ip6tables` said when it had to list it. An error
+/// if that says nothing about the host: the program did not end in time, or another one kept the lock.
+/// Go waits for both without a limit (go-iptables v0.8.0 `runWithOutput`).
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn has_table(listing: std::io::Result<std::process::Output>) -> Result<bool, HostNetError> {
+    let unknown = |why: &str| {
+        let why = format!("ip6tables: {why}; the IPv6 rules are not in place");
+        Err(HostNetError::Route(why))
+    };
+    match listing {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => unknown(&e.to_string()),
+        Err(_) => Ok(false),
+        Ok(o) if o.status.success() => Ok(true),
+        Ok(o) => match String::from_utf8_lossy(&o.stderr).trim() {
+            why if why.contains("xtables lock") => unknown(why),
+            _ => Ok(false),
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Driver {
     backend: Backend,
@@ -729,6 +749,9 @@ pub(crate) struct Firewall {
     /// The mode of the last `driver`. It outlives one that `restore` forgets.
     #[cfg(target_os = "linux")]
     mode: &'static str,
+    /// Whether `driver` does not know yet which IPv6 tables there are.
+    #[cfg(target_os = "linux")]
+    v6_unknown: bool,
     installed: Vec<Table>,
     /// Whether the rules an earlier process left have been replaced or removed. Until then every
     /// table is visited, not only the ones this process knows.
@@ -877,16 +900,28 @@ mod system {
             };
             choose(&mode, missing, ipt, nft)
         };
-        let available = |table| {
-            backend == Backend::Nft
-                || output("ip6tables", &["-t", table, "-S"], "").is_ok_and(|o| o.status.success())
-        };
-        let v6_filter = available("filter");
         Driver {
             backend,
             mode,
-            v6_filter,
-            v6_nat: v6_filter && available("nat"),
+            v6_filter: false,
+            v6_nat: false,
+        }
+    }
+
+    impl Driver {
+        /// Find out which IPv6 tables there are.
+        fn probe_v6(&mut self) -> Result<(), HostNetError> {
+            let has = |table| match self.backend {
+                Backend::Nft => Ok(true),
+                Backend::Ipt => {
+                    let args = ["--wait", "5", "-t", table, "-S"];
+                    has_table(output("ip6tables", &args, ""))
+                }
+            };
+            let filter = has("filter")?;
+            let nat = filter && has("nat")?;
+            (self.v6_filter, self.v6_nat) = (filter, nat);
+            Ok(())
         }
     }
 
@@ -1041,7 +1076,18 @@ mod system {
                 }
                 return Ok(());
             }
-            let mut driver = *self.driver.get_or_insert_with(detect);
+            let driver = self.driver.get_or_insert_with(|| {
+                self.v6_unknown = true;
+                detect()
+            });
+            // An answer that did not come must not keep the IPv4 rules out, and must not count as
+            // "no IPv6" either. So the rest goes in, and the error makes the caller try again.
+            let mut unknown = None;
+            if v6 && self.v6_unknown {
+                unknown = driver.probe_v6().err();
+                self.v6_unknown = unknown.is_some();
+            }
+            let mut driver = *driver;
             self.mode = driver.mode;
             driver.v6_filter &= v6;
             let tables = driver.tables(routes)?;
@@ -1064,7 +1110,7 @@ mod system {
             {
                 tracing::warn!(%error, "cannot enable src_valid_mark");
             }
-            Ok(())
+            unknown.map_or(Ok(()), Err)
         }
 
         fn replace(&mut self, target: &[Table], cleanup: bool) -> Result<(), HostNetError> {
@@ -1807,6 +1853,35 @@ mod tests {
             Backend::Nft => nft_live(table.family, table.name, &[]).unwrap(),
         };
         batch(backend, table.family, table.name, &live, Some(table))
+    }
+
+    /// Only an answer of the host itself says that it has no IPv6 firewall.
+    #[cfg(unix)]
+    #[test]
+    fn an_ip6tables_without_an_answer_is_asked_again() {
+        use std::{
+            io::{Error, ErrorKind},
+            os::unix::process::ExitStatusExt as _,
+            process::{ExitStatus, Output},
+        };
+        let ended = |code: i32, stderr: &str| {
+            Ok(Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            })
+        };
+        assert!(has_table(ended(0, "")).unwrap());
+        assert!(!has_table(Err(Error::from(ErrorKind::NotFound))).unwrap());
+        let no_table = "ip6tables: can't initialize ip6tables table `filter': Table does not exist";
+        assert!(!has_table(ended(3, no_table)).unwrap());
+
+        let hangs = Error::new(ErrorKind::TimedOut, "ip6tables did not end in time");
+        let error = has_table(Err(hangs)).unwrap_err().to_string();
+        assert!(error.contains("did not end in time; the IPv6"), "{error}");
+        let busy = "Another app is currently holding the xtables lock; waited 5s";
+        let error = has_table(ended(4, busy)).unwrap_err().to_string();
+        assert!(error.contains("waited 5s; the IPv6"), "{error}");
     }
 
     #[test]
