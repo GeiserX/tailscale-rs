@@ -1664,8 +1664,7 @@ impl MagicSock {
     /// addresses on its port instead, selected as Go's `netmon.LocalAddresses` does (see
     /// `local_addresses`), because `0.0.0.0` names no host
     /// a peer can send to. A dual-stack `[::]:port` bind drops its unspecified address and relies on
-    /// the IPv6 enumeration below: whether it also receives IPv4 depends on the platform's
-    /// `IPV6_V6ONLY` default.
+    /// the IPv6 enumeration below. It also receives IPv4, because the bind clears `IPV6_V6ONLY`.
     ///
     /// When `enable_ipv6` is set, the host's real global-unicast IPv6 interface addresses are also
     /// enumerated and advertised as [`SelfEndpointType::Local`] candidates (each paired with the
