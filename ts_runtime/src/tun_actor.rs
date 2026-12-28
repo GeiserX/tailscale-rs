@@ -2560,6 +2560,19 @@ impl TunActor {
         });
     }
 
+    /// Apply the routes again. When they come back after a failed try, DNS comes back with them: no
+    /// retry is left that could do it.
+    #[cfg(any(target_os = "linux", test))]
+    fn apply_routes_and_dns(&mut self) {
+        let exit_node_configured = self.env.exit_node().is_some();
+        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+            log_resteer_failure(&e);
+        }
+        if !self.routes_withdrawn {
+            self.reconcile_host_dns();
+        }
+    }
+
     /// Recompute the host routes from the live preferences and the retained peers, and apply
     /// them on the built device. `None` before the device is built.
     ///
@@ -3131,10 +3144,7 @@ impl Message<RulesDeleted> for TunActor {
             return;
         };
         guard.host.restore_exit_routes();
-        let exit_node_configured = self.env.exit_node().is_some();
-        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-            log_resteer_failure(&e);
-        }
+        self.apply_routes_and_dns();
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
 }
@@ -3149,10 +3159,7 @@ impl Message<UnderlayMoved> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, _msg: UnderlayMoved, ctx: &mut Context<Self, Self::Reply>) {
-        let exit_node_configured = self.env.exit_node().is_some();
-        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-            log_resteer_failure(&e);
-        }
+        self.apply_routes_and_dns();
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
 }
@@ -9813,6 +9820,36 @@ pub(crate) mod tests {
             assert!(routes.routed.contains(&default_v4));
             assert!(routes.routed.contains(&peer_v4));
             assert_eq!(l.dns_calls.last().unwrap().nameservers, magic_dns());
+        }
+
+        /// The routes come back after a failed try, because the firewall follows a new port or because
+        /// rules are put back. DNS must come back with them, since nothing is left to retry then.
+        #[tokio::test]
+        async fn routes_that_come_back_for_another_reason_bring_dns_back() {
+            for rules in [false, true] {
+                if rules && !cfg!(target_os = "linux") {
+                    continue;
+                }
+                let (actor, log, _keep) = start_with_dns(false).await;
+                let peer = super::tailnet_peer("peer", 3, "100.64.0.3", &[]);
+                let live = peer_state_with(&[&peer]);
+                let withdrawn = Arc::new(PeerState {
+                    withdrawn: true,
+                    ..(*live).clone()
+                });
+                actor.ask(withdrawn).await.unwrap();
+                assert_eq!(registered(&log), Vec::<std::net::IpAddr>::new());
+                let busy = Err("route busy".to_owned());
+                log.lock().unwrap().route_results.push_back(busy);
+                actor.ask(live).await.unwrap();
+                assert_eq!(registered(&log), Vec::<std::net::IpAddr>::new());
+                match rules {
+                    #[cfg(target_os = "linux")]
+                    true => actor.ask(super::super::RulesDeleted).await.unwrap(),
+                    _ => actor.ask(super::super::UnderlayMoved).await.unwrap(),
+                }
+                assert_eq!(registered(&log), magic_dns(), "rules: {rules}");
+            }
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947: on withdrawal,
