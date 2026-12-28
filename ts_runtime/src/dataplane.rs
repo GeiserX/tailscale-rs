@@ -403,10 +403,11 @@ impl Intake {
     /// Hand over what was read. What does not fit waits. Returns whether the dataplane is there.
     pub(crate) fn push(&mut self, (peer, path, packets): Read) -> bool {
         // As with `OverlayToDataplane::send_async`, nothing is noted when the dataplane has gone away.
-        // This comes first: the packets wake the dataplane, which then notes what it sends.
-        if !self.to_dataplane.is_closed() {
-            self.to_dataplane.activity.note(peer, &packets);
+        if self.to_dataplane.is_closed() {
+            return false;
         }
+        // This comes first: the packets wake the dataplane, which then notes what it sends.
+        self.to_dataplane.activity.note(peer, &packets);
         if self.is_waiting() {
             self.behind.push((peer, path, packets));
         } else {
@@ -3624,6 +3625,7 @@ mod intake_tests {
             assert!(intake.push((PeerId(1), None, half(n))));
         }
         drop(rx);
+        assert!(!intake.push((PeerId(1), None, half(3))));
         assert!(!intake.room().await);
         assert!(!intake.is_waiting());
         assert!(!intake.push((PeerId(1), None, half(0))));
