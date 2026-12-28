@@ -1009,6 +1009,10 @@ async fn read_head<R: AsyncRead + Unpin>(read: &mut BufReader<R>) -> io::Result<
     loop {
         let mut line = String::new();
         let n = read.read_line(&mut line).await?;
+        if line == "\r\n" || line == "\n" {
+            head.push_str(&line);
+            return Ok(head);
+        }
         if read.limit() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1022,9 +1026,6 @@ async fn read_head<R: AsyncRead + Unpin>(read: &mut BufReader<R>) -> io::Result<
             ));
         }
         head.push_str(&line);
-        if line == "\r\n" || line == "\n" {
-            return Ok(head);
-        }
     }
 }
 
@@ -1326,6 +1327,23 @@ pub(crate) mod tests {
             .await
             .expect_err("an endless head must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A head that ends exactly at the limit is complete. One byte more is too long.
+    #[tokio::test]
+    async fn a_response_head_may_be_as_long_as_the_limit() {
+        let head = |len: usize| {
+            let pad = len - "X-Pad: \r\n\r\n".len();
+            format!("X-Pad: {}\r\n\r\n", "a".repeat(pad))
+        };
+        for len in [MAX_RESPONSE_HEAD - 1, MAX_RESPONSE_HEAD] {
+            let sent = head(len);
+            let mut read = BufReader::new(sent.as_bytes());
+            assert_eq!(read_head(&mut read).await.unwrap(), sent, "{len}");
+        }
+        let sent = head(MAX_RESPONSE_HEAD + 1);
+        let error = read_head(&mut BufReader::new(sent.as_bytes())).await;
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     /// The V1 request is what Go's `net/http` would send for `connectV1`.
