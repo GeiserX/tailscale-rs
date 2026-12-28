@@ -364,6 +364,91 @@ fn root_the_ipv6_port_comes_in_without_ipv6_on_the_tun() {
     assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
 }
 
+/// A rollback puts the `throw` routes of the LAN back, and `ip` hangs after it did so. The next apply that
+/// wants the prefixes in the tunnel puts its routes over them. At no time is there none.
+#[test]
+#[ignore = "needs root"]
+fn root_a_rollback_in_doubt_leaves_no_moment_without_a_route() {
+    if !in_new_netns("root_a_rollback_in_doubt_leaves_no_moment_without_a_route") {
+        return;
+    }
+    let nets = ["198.51.100.0/24", "2001:db8:51::/48"];
+    let table = || sh("ip -4 route show table 52") + &sh("ip -6 route show table 52");
+    links();
+    let mut host = host_net().unwrap();
+    let mut local = routes(&["100.64.0.0/10"]);
+    local.routed_v6 = vec!["fd7a:115c:a1e0::/48".parse().unwrap()];
+    let mut tun = local.clone();
+    local.local_routes = vec![nets[0].parse().unwrap()];
+    local.local_routes_v6 = vec![nets[1].parse().unwrap()];
+    tun.routed.push(nets[0].parse().unwrap());
+    tun.routed_v6.push(nets[1].parse().unwrap());
+    host.apply_routes(&local).unwrap();
+    let before = table();
+    for net in nets {
+        assert!(before.contains(&format!("throw {net} ")), "{before}");
+    }
+
+    // The last route is refused, and each `throw` goes in without an answer.
+    let ip = sh("which ip");
+    let ip = ip.trim();
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*2001:db8:9::/48*) echo refused >&2; exit 2;;\n\
+         *\"replace throw\"*) {ip} \"$@\"; exec sleep 98765;;\nesac\nexec {ip} \"$@\"\n"
+    );
+    std::fs::write("/usr/local/sbin/ip", script).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions("/usr/local/sbin/ip", mode).unwrap();
+    let mut refused = tun.clone();
+    refused.routed_v6.push("2001:db8:9::/48".parse().unwrap());
+    let error = host.apply_routes(&refused).unwrap_err();
+    assert!(!error.routes_in_place(), "{error}");
+    sh("umount /usr/local/sbin");
+    let in_doubt = table();
+    for net in nets {
+        assert!(in_doubt.contains(&format!("throw {net} ")), "{in_doubt}");
+    }
+
+    // The kernel reports each change. A route of the test marks the begin and the end.
+    let log = format!("/tmp/routes-{}", std::process::id());
+    let file = std::fs::File::create(&log).unwrap();
+    let mut monitor = std::process::Command::new("ip")
+        .args(["monitor", "route"])
+        .stdout(file)
+        .spawn()
+        .unwrap();
+    let changes = |marker: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            sh(&format!("ip route replace {marker} dev lan0 table 99"));
+            std::thread::sleep(Duration::from_millis(50));
+            let seen = std::fs::read_to_string(&log).unwrap();
+            if seen.contains(marker) {
+                return seen;
+            }
+            assert!(Instant::now() < end, "no {marker} in:\n{seen}");
+        }
+    };
+    changes("203.0.113.1");
+    let result = host.apply_routes(&tun);
+    let seen = changes("203.0.113.2");
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    std::fs::remove_file(&log).unwrap();
+    result.unwrap();
+    let after = table();
+    for net in nets {
+        assert!(after.contains(&format!("{net} dev ts0 ")), "{after}");
+        assert!(!after.contains(&format!("throw {net} ")), "{after}");
+        let of_net: Vec<_> = seen.lines().filter(|line| line.contains(net)).collect();
+        assert!(of_net.iter().any(|line| line.contains("dev ts0")), "{seen}");
+        assert!(!of_net.iter().any(|l| l.contains("Deleted")), "{seen}");
+    }
+    host.teardown();
+    assert_eq!(table(), "");
+}
+
 /// Put programs that hang before the real ones in `PATH`, in the mount namespace of this test, until
 /// `umount /usr/local/sbin`.
 fn hang(names: &[&str]) {
