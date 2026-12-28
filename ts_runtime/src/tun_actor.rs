@@ -3021,6 +3021,16 @@ impl TunActor {
                 return;
             }
         };
+        #[cfg(target_os = "linux")]
+        let restore_rules = {
+            let actor = ctx.actor_ref().downgrade();
+            crate::netmon::restore_deleted_rules(async move || {
+                let Some(actor) = actor.upgrade() else {
+                    return false;
+                };
+                actor.tell(RulesDeleted).await.is_ok()
+            })
+        };
         if let Err(e) = self.start_host(host, device.name(), ctx.actor_ref().downgrade()) {
             stop_on_start_failure(ctx, "host route programming failed", &e);
             return;
@@ -3033,16 +3043,7 @@ impl TunActor {
         self.env.tun_iface.send_replace(tun_identity);
 
         #[cfg(target_os = "linux")]
-        {
-            let actor = ctx.actor_ref().downgrade();
-            self.joinset
-                .spawn(crate::netmon::restore_deleted_rules(async move || {
-                    let Some(actor) = actor.upgrade() else {
-                        return false;
-                    };
-                    actor.tell(RulesDeleted).await.is_ok()
-                }));
-        }
+        self.joinset.spawn(restore_rules);
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
