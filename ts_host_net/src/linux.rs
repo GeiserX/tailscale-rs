@@ -6692,4 +6692,601 @@ mod tests {
             vec!["revert", "tailscale0"]
         );
     }
+
+    /// Every `ip` call of an update or a stop hangs once, in each way that a caller cannot tell apart. The
+    /// model is the host: its routes, policy rules and addresses.
+    mod hanging {
+        use std::{
+            cell::{Cell, RefCell},
+            collections::{BTreeMap, BTreeSet},
+        };
+
+        use super::*;
+
+        /// Which calls do not end in time, counted from 1, and whether the kernel does their work.
+        #[derive(Clone, Copy, Debug)]
+        enum Hang {
+            /// One call, and nothing changed.
+            Lost(usize),
+            /// One call, and the change is in.
+            Late(usize),
+            /// This call and all later ones, as when `ip` has used up its time.
+            AllLost(usize),
+            AllLate(usize),
+            /// The change of the first one is in, those of the later ones are not.
+            LateThenLost(usize),
+            /// The same, but only the next one hangs too.
+            LateAndLost(usize),
+        }
+
+        const HANGS: [fn(usize) -> Hang; 6] = [
+            Hang::Lost,
+            Hang::Late,
+            Hang::AllLost,
+            Hang::AllLate,
+            Hang::LateThenLost,
+            Hang::LateAndLost,
+        ];
+
+        impl Hang {
+            /// Whether call `n` hangs, and then whether its change is in.
+            fn at(self, n: usize) -> Option<bool> {
+                match self {
+                    Self::Lost(k) => (n == k).then_some(false),
+                    Self::Late(k) => (n == k).then_some(true),
+                    Self::AllLost(k) => (n >= k).then_some(false),
+                    Self::AllLate(k) => (n >= k).then_some(true),
+                    Self::LateThenLost(k) => (n >= k).then_some(n == k),
+                    Self::LateAndLost(k) => (n == k || n == k + 1).then_some(n == k),
+                }
+            }
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct State {
+            /// By table and prefix: a prefix has one route in a table.
+            routes: BTreeMap<(String, IpNet), &'static str>,
+            rules: BTreeSet<String>,
+            addrs: BTreeSet<IpNet>,
+        }
+
+        /// The host as `ip` sees it.
+        struct Model {
+            state: RefCell<State>,
+            policy: bool,
+            policy_v6: bool,
+            calls: Cell<usize>,
+            hang: Cell<Option<Hang>>,
+        }
+
+        impl Model {
+            fn call<T: Default>(
+                &self,
+                work: impl FnOnce(&mut State) -> Result<T, HostNetError>,
+            ) -> Result<T, HostNetError> {
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                let hangs = self.hang.get().and_then(|hang| hang.at(n));
+                match hangs {
+                    None => work(&mut self.state.borrow_mut()),
+                    Some(works) => {
+                        if works {
+                            drop(work(&mut self.state.borrow_mut()));
+                        }
+                        Err(super::late())
+                    }
+                }
+            }
+
+            fn stale(state: &State, family: Family) -> Result<Vec<IpNet>, HostNetError> {
+                let v6 = family == Family::V6;
+                let mut throws = Vec::new();
+                for ((table, net), kind) in &state.routes {
+                    if table == "52" && net.addr().is_ipv6() == v6 {
+                        match *kind {
+                            "throw" => throws.push(*net),
+                            _ => return Err(HostNetError::Route("table 52 is in use".into())),
+                        }
+                    }
+                }
+                Ok(throws)
+            }
+        }
+
+        impl imp::IpOps for Model {
+            fn policy_routing(&self, family: Family) -> Result<bool, HostNetError> {
+                let has = match family {
+                    Family::V4 => self.policy,
+                    Family::V6 => self.policy_v6,
+                };
+                self.call(|_| Ok(has))
+            }
+
+            fn claim(
+                &self,
+                families: &[Family],
+            ) -> Result<(imp::PolicyLease, Vec<IpNet>), HostNetError> {
+                let mut stale = Vec::new();
+                for &family in families {
+                    stale.extend(self.inspect(family)?);
+                }
+                Ok((imp::PolicyLease::fake(), stale))
+            }
+
+            fn inspect(&self, family: Family) -> Result<Vec<IpNet>, HostNetError> {
+                self.call(|s| Self::stale(s, family))
+            }
+
+            fn route_add_new(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+                self.call(|s| match s.routes.contains_key(&(table.to_owned(), *net)) {
+                    true => Err(HostNetError::Route("File exists".into())),
+                    false => {
+                        s.routes.insert((table.to_owned(), *net), "tun");
+                        Ok(())
+                    }
+                })
+            }
+
+            fn route_add(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.routes.insert((table.to_owned(), *net), "tun");
+                    Ok(())
+                })
+            }
+
+            fn route_del(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    let key = (table.to_owned(), *net);
+                    if s.routes.get(&key) == Some(&"tun") {
+                        s.routes.remove(&key);
+                    }
+                    Ok(())
+                })
+            }
+
+            fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.routes.insert(("52".to_owned(), *net), "throw");
+                    Ok(())
+                })
+            }
+
+            fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    let key = ("52".to_owned(), *net);
+                    if s.routes.get(&key) == Some(&"throw") {
+                        s.routes.remove(&key);
+                    }
+                    Ok(())
+                })
+            }
+
+            fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+                let rule = format!("{} {}", argv[0], argv[4]);
+                self.call(|s| {
+                    s.rules.insert(rule.clone());
+                    Ok(())
+                })
+            }
+
+            fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
+                let rule = format!("{} {}", argv[0], argv[4]);
+                self.call(|s| {
+                    s.rules.remove(&rule);
+                    Ok(())
+                })
+            }
+
+            fn addr_add(&self, _: &str, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.addrs.insert(*net);
+                    Ok(())
+                })
+            }
+
+            fn addr_del(&self, _: &str, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.addrs.remove(net);
+                    Ok(())
+                })
+            }
+
+            fn addrs(&self, _: &str) -> Result<Vec<IpNet>, HostNetError> {
+                self.call(|s| Ok(s.addrs.iter().copied().collect()))
+            }
+        }
+
+        const LAN: &str = "192.168.1.0/24";
+
+        fn lan() -> IpNet {
+            LAN.parse().unwrap()
+        }
+
+        const STALE_ADDR: &str = "100.99.9.9/32";
+        const STALE_THROW: &str = "192.168.9.0/24";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Lan {
+            Nowhere,
+            /// Into the tunnel, best effort.
+            Blocked,
+            /// Around the tunnel.
+            Allowed,
+            /// A subnet route of a peer.
+            Required,
+        }
+
+        /// What a node wants. `address` picks one of two IPv6 addresses.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Want {
+            exit: bool,
+            lan: Lan,
+            address: u8,
+        }
+
+        const WANTS: [Want; 7] = [
+            want(false, Lan::Nowhere, 1),
+            want(false, Lan::Required, 1),
+            want(true, Lan::Nowhere, 1),
+            want(true, Lan::Blocked, 1),
+            want(true, Lan::Allowed, 1),
+            want(true, Lan::Required, 1),
+            want(true, Lan::Nowhere, 2),
+        ];
+
+        const fn want(exit: bool, lan: Lan, address: u8) -> Want {
+            Want { exit, lan, address }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Kind {
+            policy: bool,
+            policy_v6: bool,
+            /// Whether the interface has IPv6 at the start, and from the update on that hangs.
+            v6: [bool; 2],
+            /// Another program deletes the policy rules and the exit routes before that update.
+            wiped: bool,
+        }
+
+        struct Node {
+            host: LinuxHostNet,
+            model: Model,
+            v6: bool,
+        }
+
+        impl Node {
+            fn new(kind: Kind) -> Self {
+                let mut state = State::default();
+                state.addrs.insert("100.64.0.1/32".parse().unwrap());
+                state.addrs.insert(STALE_ADDR.parse().unwrap());
+                if kind.policy {
+                    let key = ("52".to_owned(), STALE_THROW.parse().unwrap());
+                    state.routes.insert(key, "throw");
+                }
+                Self {
+                    host: LinuxHostNet::new(),
+                    model: Model {
+                        state: RefCell::new(state),
+                        policy: kind.policy,
+                        policy_v6: kind.policy_v6,
+                        calls: Cell::new(0),
+                        hang: Cell::new(None),
+                    },
+                    v6: kind.v6[0],
+                }
+            }
+
+            /// The kernel takes the IPv6 addresses and routes of an interface without IPv6 away.
+            fn set_v6(&mut self, v6: bool) {
+                self.v6 = v6;
+                if !v6 {
+                    let mut state = self.model.state.borrow_mut();
+                    state.addrs.retain(|net| net.addr().is_ipv4());
+                    let gone = |net: &IpNet, kind: &str| net.addr().is_ipv6() && kind == "tun";
+                    state.routes.retain(|(_, net), kind| !gone(net, kind));
+                }
+            }
+
+            fn wipe(&mut self) {
+                let mut state = self.model.state.borrow_mut();
+                state.rules.clear();
+                state.routes.retain(|(_, net), _| net.prefix_len() != 1);
+                drop(state);
+                crate::HostNet::restore_exit_routes(&mut self.host);
+            }
+
+            fn hang(&self, hang: Option<Hang>) {
+                self.model.calls.set(0);
+                self.model.hang.set(hang);
+            }
+
+            fn apply(&mut self, want: Want, hang: Option<Hang>) -> Result<(), HostNetError> {
+                self.hang(hang);
+                let lan = vec![LAN.parse().unwrap()];
+                let mut routes = HostRoutes {
+                    if_name: "tun0".into(),
+                    self_v4: "100.64.0.1/32".parse().unwrap(),
+                    self_v6: Some(match want.address {
+                        1 => "fd7a:115c:a1e0::1/128".parse().unwrap(),
+                        _ => "fd7a:115c:a1e0::2/128".parse().unwrap(),
+                    }),
+                    routed: vec!["100.64.0.0/10".parse().unwrap()],
+                    routed_v6: vec!["fd7a:115c:a1e0::/48".parse().unwrap()],
+                    service_addrs: Some(vec![]),
+                    new_exit_node: want.exit && !self.host.has_exit_routes_with(self.v6),
+                    ..Default::default()
+                };
+                if want.exit {
+                    routes.routed.push("0.0.0.0/0".parse().unwrap());
+                    routes.routed_v6.push("::/0".parse().unwrap());
+                }
+                match want.lan {
+                    Lan::Nowhere => {}
+                    Lan::Blocked => routes.lan_routes = lan,
+                    Lan::Allowed => routes.local_routes = lan,
+                    // First, so that a rollback starts with it.
+                    Lan::Required => routes.routed.insert(0, lan[0]),
+                }
+                self.host.apply_routes_with(&routes, self.v6, &self.model)
+            }
+
+            fn stop(&mut self, hang: Option<Hang>) {
+                self.hang(hang);
+                self.host.teardown_routes_with(&self.model);
+            }
+
+            fn state(&self) -> State {
+                self.model.state.borrow().clone()
+            }
+        }
+
+        /// Up to the update that hangs.
+        fn before(kind: Kind, from: Option<Want>) -> Node {
+            let mut node = Node::new(kind);
+            if let Some(from) = from {
+                drop(node.apply(from, None));
+            }
+            node.set_v6(kind.v6[1]);
+            if kind.wiped {
+                node.wipe();
+            }
+            node
+        }
+
+        /// What the host must have after an update to `want`.
+        fn expected(kind: Kind, v6: bool, want: Want) -> State {
+            let table = if kind.policy { "52" } else { "main" };
+            let v6_routed = v6 && (!kind.policy || kind.policy_v6);
+            let mut state = State::default();
+            let mut nets = vec!["100.64.0.0/10"];
+            if v6_routed {
+                nets.push("fd7a:115c:a1e0::/48");
+            }
+            if want.exit {
+                nets.extend(["0.0.0.0/1", "128.0.0.0/1"]);
+                if v6_routed {
+                    nets.extend(["::/1", "8000::/1"]);
+                }
+            }
+            if matches!(want.lan, Lan::Blocked | Lan::Required) {
+                nets.push(LAN);
+            }
+            for net in nets {
+                state
+                    .routes
+                    .insert((table.to_owned(), net.parse().unwrap()), "tun");
+            }
+            if want.lan == Lan::Allowed && kind.policy {
+                state
+                    .routes
+                    .insert((table.to_owned(), LAN.parse().unwrap()), "throw");
+            }
+            if kind.policy {
+                let families = if v6_routed {
+                    &Family::ALL[..]
+                } else {
+                    &Family::ALL[..1]
+                };
+                for family in families {
+                    for argv in policy_rules_add_argvs(*family) {
+                        state.rules.insert(format!("{} {}", argv[0], argv[4]));
+                    }
+                }
+            }
+            state.addrs.insert("100.64.0.1/32".parse().unwrap());
+            if v6_routed {
+                let own = if want.address == 1 {
+                    "fd7a:115c:a1e0::1/128"
+                } else {
+                    "fd7a:115c:a1e0::2/128"
+                };
+                state.addrs.insert(own.parse().unwrap());
+            }
+            state
+        }
+
+        /// Whether `node` has what it must have. A LAN route is best effort: if it did not go in, the next
+        /// update adds it.
+        fn is_right(node: &Node, kind: Kind, want: Want, lan_can_wait: bool) -> bool {
+            let mut have = node.state();
+            // IPv6 rules without IPv6 on the interface do nothing.
+            if !node.v6 {
+                have.rules.retain(|rule| rule.starts_with("-4"));
+            }
+            let mut expected = expected(kind, node.v6, want);
+            if have == expected {
+                return true;
+            }
+            expected.routes.retain(|(_, net), _| *net != lan());
+            lan_can_wait && matches!(want.lan, Lan::Blocked | Lan::Allowed) && have == expected
+        }
+
+        /// The next update or the stop, in which nothing hangs. Then the host must be right.
+        fn finish(mut node: Node, kind: Kind, next: Option<Want>, why: &str) {
+            let Some(next) = next else {
+                node.stop(None);
+                let mut left = node.state();
+                // Those of an earlier node, if this one never got to them.
+                left.addrs.remove(&STALE_ADDR.parse().unwrap());
+                left.routes
+                    .remove(&("52".into(), STALE_THROW.parse().unwrap()));
+                assert_eq!(left, State::default(), "{why}, then a stop");
+                return;
+            };
+            let result = node.apply(next, None);
+            // A new exit node is refused if IPv6 would go around it.
+            if kind.policy && !kind.policy_v6 && node.v6 && next.exit && !in_place(&result) {
+                return;
+            }
+            let state = node.state();
+            assert!(!retries(&result), "{why}, then {next:?}: {result:?}");
+            assert!(
+                is_right(&node, kind, next, false),
+                "{why}, then {next:?}: {state:?}"
+            );
+        }
+
+        fn in_place(result: &Result<(), HostNetError>) -> bool {
+            result
+                .as_ref()
+                .map_or_else(|e| e.routes_in_place(), |()| true)
+        }
+
+        fn retries(result: &Result<(), HostNetError>) -> bool {
+            result.as_ref().is_err_and(HostNetError::should_retry)
+        }
+
+        const fn kind(policy: [bool; 2], v6: [bool; 2], wiped: bool) -> Kind {
+            let [policy, policy_v6] = policy;
+            Kind {
+                policy,
+                policy_v6,
+                v6,
+                wiped,
+            }
+        }
+
+        const KINDS: [Kind; 6] = [
+            kind([true, true], [true, true], false),
+            kind([true, true], [true, true], true),
+            kind([true, true], [false, true], false),
+            kind([true, true], [true, false], false),
+            kind([true, false], [true, true], false),
+            kind([false, false], [true, true], false),
+        ];
+
+        /// Runs `check` with each hang, until there are no more calls: `check` returns how many there were.
+        /// Returns how often something hung.
+        fn each_hang(mut check: impl FnMut(Hang) -> usize) -> usize {
+            let mut hung = 0;
+            for hang in HANGS {
+                hung += (1..).take_while(|n| check(hang(*n)) >= *n).count();
+            }
+            hung
+        }
+
+        /// One call of an update hangs, or all from one on. If the update says that it needs no other
+        /// try, the host is right. In any case it is after the next update, and empty after a stop.
+        #[test]
+        fn the_host_is_right_after_an_update_that_hangs() {
+            let mut hung = 0;
+            for kind in KINDS {
+                for from in [None].into_iter().chain(WANTS.map(Some)) {
+                    for to in WANTS {
+                        hung += each_hang(|hang| {
+                            let update = || {
+                                let mut node = before(kind, from);
+                                let result = node.apply(to, Some(hang));
+                                (node, result)
+                            };
+                            let (node, result) = update();
+                            let why = format!("{kind:?}: {from:?} to {to:?}, {hang:?}: {result:?}");
+                            let calls = node.model.calls.get();
+                            assert!(
+                                retries(&result) || is_right(&node, kind, to, true),
+                                "{why}: {:?}",
+                                node.state()
+                            );
+                            for next in WANTS.map(Some).into_iter().chain([None]) {
+                                finish(update().0, kind, next, &why);
+                            }
+                            calls
+                        });
+                    }
+                }
+            }
+            assert!(hung > 10_000, "{hung}");
+        }
+
+        /// The same with a second update that hangs too, for a prefix that changes between the two kinds
+        /// of routes.
+        #[test]
+        fn the_host_is_right_after_two_updates_that_hang() {
+            let allowed = want(true, Lan::Allowed, 1);
+            let mut hung = 0;
+            let blocked = want(true, Lan::Blocked, 1);
+            let required = want(false, Lan::Required, 1);
+            for (kind, from, to, back) in [
+                (KINDS[1], Some(allowed), blocked, allowed),
+                (KINDS[1], Some(blocked), allowed, blocked),
+                (KINDS[1], Some(allowed), required, allowed),
+                (KINDS[1], Some(required), allowed, required),
+                // Without an update before, the policy rules are new and go again.
+                (KINDS[0], None, required, allowed),
+            ] {
+                each_hang(|first| {
+                    let mut calls = 0;
+                    hung += each_hang(|second| {
+                        let updates = || {
+                            let mut node = before(kind, from);
+                            drop(node.apply(to, Some(first)));
+                            let calls = node.model.calls.get();
+                            drop(node.apply(back, Some(second)));
+                            (node, calls)
+                        };
+                        let (node, of_first) = updates();
+                        calls = of_first;
+                        let why = format!("{from:?} to {to:?} {first:?} to {back:?} {second:?}");
+                        for next in [Some(back), Some(to), Some(WANTS[0]), None] {
+                            finish(updates().0, kind, next, &why);
+                        }
+                        node.model.calls.get()
+                    });
+                    calls
+                });
+            }
+            assert!(hung > 1_000, "{hung}");
+        }
+
+        /// The stop of a node hangs. Nobody tries again, so it must name what stays.
+        #[test]
+        fn a_stop_that_hangs_names_what_stays() {
+            let mut hung = 0;
+            for kind in KINDS {
+                for from in WANTS {
+                    hung += each_hang(|hang| {
+                        let mut node = before(kind, Some(from));
+                        node.stop(Some(hang));
+                        let (state, left) = (node.state(), node.host.left_behind());
+                        // The stale address stays if the only update was refused.
+                        let stale = STALE_ADDR.parse().unwrap();
+                        for (stays, name) in [
+                            (!state.rules.is_empty(), "policy rules"),
+                            (!state.routes.is_empty(), "routes"),
+                            (state.addrs.iter().any(|net| *net != stale), "addresses"),
+                        ] {
+                            assert!(
+                                !stays || left.contains(&name),
+                                "{kind:?} {from:?} {hang:?}: {state:?}, but only {left:?}"
+                            );
+                        }
+                        let calls = node.model.calls.get();
+                        finish(node, kind, None, &format!("{kind:?} {from:?} {hang:?}"));
+                        calls
+                    });
+                }
+            }
+            assert!(hung > 1_000, "{hung}");
+        }
+    }
 }
