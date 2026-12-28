@@ -64,6 +64,11 @@ pub struct HostRoutes {
     pub self_v4: Ipv4Net,
     /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
     /// apply and rolls it back.
+    ///
+    /// The exception is a subnet that macOS refuses because it has another route for it already,
+    /// such as that of the Mac's own LAN. That subnet stays out, as with Go (v1.106.8
+    /// `wgengine/router/osrouter/router_userspace_bsd.go:177-195`), and the others go in. Each
+    /// later apply tries it again.
     pub routed: Vec<Ipv4Net>,
     /// This node's own tailnet IPv6 address, if any, as a host prefix. Put on the interface with
     /// the routes, unless IPv6 is off there.
@@ -343,6 +348,13 @@ pub trait HostNet: Send + Sync {
     /// manages no firewall.
     fn firewall_mode(&self) -> &'static str {
         ""
+    }
+
+    /// Whether the host kept a subnet out of the interface because it has another route for it, such
+    /// as that of its own LAN. The runtime then applies the routes again when the host moves to
+    /// another network.
+    fn routes_follow_lan(&self) -> bool {
+        false
     }
 
     /// Reverse everything previously installed via `apply_*`.

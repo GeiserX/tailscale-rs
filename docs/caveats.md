@@ -251,6 +251,27 @@ Only one node on a Mac can run in TUN mode. Every node routes the MagicDNS addre
 library's or Go's `tailscaled`, cannot add it. A node of this library then does not start and names
 the route in its error. Run further nodes in netstack mode.
 
+### macOS: an accepted subnet that is also the local network
+
+A peer can advertise a subnet that is also the subnet of a network this Mac is on, for example
+`192.168.1.0/24` at home. macOS has one route for it, and the first one counts:
+
+- **The node starts, or first accepts the subnet, while the Mac is on that network.** The subnet uses
+  the local network. All other routes go into the tunnel, and a warning in the log names the subnet.
+- **The subnet is in the tunnel already when the Mac joins that network.** The subnet stays in the
+  tunnel. The devices of the local network are then out of reach, except for programs that choose the
+  network interface themselves. A network that happens to have the same subnet cannot take the traffic
+  for the peer.
+
+Go's `tailscaled` does the same. The difference is what follows when the Mac leaves the network:
+Go does not try the subnet again, and this library does, at the next change of the routes. With the
+`network-monitor` feature and `Config::network_monitor` on, a change of the default network starts this
+at once. Without them, and for a second network next to the default one, the subnet waits for the next
+network map or change of settings.
+
+A stop, or a route that is no longer accepted, does not delete the route of the local network. Go can
+delete it.
+
 ### macOS: two versions in TUN mode
 
 Nodes on the same Mac keep their DNS settings apart with file locks and with the interface name in

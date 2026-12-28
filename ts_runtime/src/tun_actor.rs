@@ -3040,13 +3040,18 @@ impl Message<crate::MajorLinkChange> for TunActor {
         let exit_node_configured = self.env.exit_node().is_some();
         let rescan_lan = !self.withdrawn && exit_node_configured;
         let retry_recovery = self.routes_withdrawn && !self.withdrawn;
+        // macOS refuses an accepted subnet that is also the Mac's own. The Mac may have left it.
+        let follow_lan = self
+            .host_guard
+            .as_ref()
+            .is_some_and(|guard| guard.host.routes_follow_lan());
         // The last scan found the old network's subnets. Clear the cache on every major link
         // change (even with LAN access off or no rescan), so a failed scan on the new network
         // gives no stale LAN exception, as Go does when its scan fails
         // (`ipn/ipnlocal/local.go:6978-6986`).
         self.last_lan_subnets.clear();
         let routes_were_withdrawn = self.routes_withdrawn;
-        if (rescan_lan || retry_recovery || self.route_apply_pending)
+        if (rescan_lan || retry_recovery || follow_lan || self.route_apply_pending)
             && let Some(Err(e)) = self.apply_host_routes(exit_node_configured)
         {
             log_resteer_failure(&e);
@@ -8437,6 +8442,8 @@ pub(crate) mod tests {
             firewall_mode: &'static str,
             /// Calls of [`HostNet::restore_exit_routes`].
             restores: usize,
+            /// What [`HostNet::routes_follow_lan`] answers.
+            follow_lan: bool,
         }
 
         struct FakeHostNet {
@@ -8453,6 +8460,10 @@ pub(crate) mod tests {
         impl HostNet for FakeHostNet {
             fn restore_exit_routes(&mut self) {
                 self.log.lock().unwrap().restores += 1;
+            }
+
+            fn routes_follow_lan(&self) -> bool {
+                self.log.lock().unwrap().follow_lan
             }
 
             fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
@@ -11951,10 +11962,14 @@ pub(crate) mod tests {
                 assert!(calls[3].local_routes.is_empty());
             }
 
-            // Without an exit node configured, a major link change does not re-apply routes.
+            // Without an exit node configured, a major link change does not re-apply routes, unless
+            // the host kept a subnet out because it was on it.
             prefs.exit_node.send_replace(None);
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), 4);
+            log.lock().unwrap().follow_lan = true;
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 5);
         }
 
         // A major link change while LAN access is off must still invalidate the cached LAN
