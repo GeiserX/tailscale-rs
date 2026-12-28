@@ -1364,10 +1364,10 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
         if let Err(e) = result {
             let e = e.into();
             tracing::error!(error = %e, %channel_id, ?evt, "handling event");
-            // End the session before closing the channel. Go cancels the session context when its
-            // stdin copy fails, which kills the process (ssh/tailssh/tailssh.go:1556-1561); a
-            // closed channel alone would leave a shell running until its terminal or the session
-            // deadline ended it. The access can be revoked by now, and that is the stronger reason.
+            // End the session before closing the channel, so that a shell gets its hangup. Go does the
+            // same when its stdin copy fails: it cancels the session and closes the terminal, and does
+            // not kill the process (ssh/tailssh/tailssh.go:1556-1561, process_unix.go:112-125). The
+            // access can be revoked by now, and that is the stronger reason: it also kills.
             let why = *shutdown_rx.borrow();
             end_handler(&mut handler, channel_id, why).await;
             close_channel().await;

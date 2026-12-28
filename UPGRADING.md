@@ -180,6 +180,14 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   server makes them. End a pattern that lists its fields with `..`.
 - An `inactivity_timeout` of 10 minutes in the `russh` server config counts as not set, because it is the
   default of `russh`. For a limit of 10 minutes, set the environment variable `TS_SSH_IDLE_TIMEOUT=10m`.
+- A login shell can now outlive its client. Before, the server killed the shell when the client left or
+  its connection was lost. Now the shell gets a hangup, as in Go, and a shell that ignores the hangup
+  runs on.
+  - Once the whole connection has ended, removing the user's access in the policy no longer stops such a
+    shell. While the connection is open, it still does.
+  - To limit how long such a shell can run, set a session duration (`sessionDuration`) in the policy. It
+    also counts after the client has left.
+  - To stop such a shell at once, end its processes on the host.
 - If you have your own `TailnetServer`, keep the sender that `set_login_deadline` gets until the client
   has logged in, then drop it. If you do not keep it, all open connections of a peer count against the
   limit for connections that have not logged in.
