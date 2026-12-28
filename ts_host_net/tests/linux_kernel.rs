@@ -9,7 +9,7 @@ use std::{
 };
 
 use ts_host_net::{HostDns, HostNetError, HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
-use ts_test_util::{firewall_rules, in_new_netns, sh};
+use ts_test_util::{firewall_rules, in_new_netns, log_messages, sh};
 
 /// A LAN with a default route, and an interface that stands for the TUN.
 fn links() {
@@ -114,6 +114,60 @@ fn root_routes_steer_packets_until_teardown() {
 
     host.teardown();
     assert_eq!(state(), without_address(&before));
+}
+
+/// Without its netlink socket, the node checks its rules every 10 s. On a host where nothing is missing,
+/// that must not take anything out for a moment, write the firewall again or fill the log.
+#[test]
+#[ignore = "needs root"]
+fn root_a_check_of_an_unchanged_host_only_adds_what_is_there() {
+    if !in_new_netns("root_a_check_of_an_unchanged_host_only_adds_what_is_there") {
+        return;
+    }
+    links();
+    // Each program writes down its call and then does its work.
+    let names = [
+        "ip",
+        "iptables",
+        "iptables-restore",
+        "ip6tables",
+        "ip6tables-restore",
+        "nft",
+    ];
+    let real = names.map(|name| sh(&format!("which {name}")).trim().to_owned());
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    let calls = "/usr/local/sbin/calls";
+    for (name, real) in names.iter().zip(real) {
+        let script = format!("#!/bin/sh\necho \"{name} $*\" >> {calls}\nexec {real} \"$@\"\n");
+        put_program(name, &script);
+    }
+
+    let mut host = host_net().unwrap();
+    let mut exit = routes(&["100.64.0.0/10", "0.0.0.0/0"]);
+    exit.local_routes = vec!["192.0.2.0/24".parse().unwrap()];
+    exit.netfilter.mode = NetfilterMode::On;
+    host.apply_routes(&exit).unwrap();
+    let first = std::fs::read_to_string(calls).unwrap();
+    assert!(
+        first.lines().any(|call| !call.starts_with("ip ")),
+        "{first}"
+    );
+    let before = state();
+
+    std::fs::write(calls, "").unwrap();
+    let (_guard, log) = log_messages();
+    host.restore_exit_routes();
+    host.apply_routes(&exit).unwrap();
+    let check = std::fs::read_to_string(calls).unwrap();
+    for wanted in [" rule add ", " route replace "] {
+        assert!(check.contains(wanted), "no{wanted}in:\n{check}");
+    }
+    for call in check.lines() {
+        let adds = call.contains(" rule add ") || call.contains(" route replace ");
+        assert!(call.starts_with("ip ") && adds, "{call}");
+    }
+    assert!(log.lock().unwrap().is_empty(), "{log:?}");
+    assert_eq!(state(), before);
 }
 
 #[test]
@@ -454,11 +508,16 @@ fn root_a_rollback_in_doubt_leaves_no_moment_without_a_route() {
 fn hang(names: &[&str]) {
     sh("mount -t tmpfs tmpfs /usr/local/sbin");
     for name in names {
-        let program = format!("/usr/local/sbin/{name}");
-        std::fs::write(&program, "#!/bin/sh\nexec sleep 98765\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(sh(&format!("which {name}")).trim(), program);
+        put_program(name, "#!/bin/sh\nexec sleep 98765\n");
     }
+}
+
+/// Put a program before the real one of that name in `PATH`.
+fn put_program(name: &str, script: &str) {
+    let program = format!("/usr/local/sbin/{name}");
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(sh(&format!("which {name}")).trim(), program);
 }
 
 /// If every program hangs, a change of many routes does not wait for each of them, and neither does the

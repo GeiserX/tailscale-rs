@@ -748,8 +748,8 @@ mod imp {
         fn route_del(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError>;
         fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError>;
         fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError>;
-        /// Adding a rule that is already there is not an error.
-        fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError>;
+        /// Whether the rule was missing. Adding one that is already there is not an error.
+        fn rule_add(&self, argv: &[String]) -> Result<bool, HostNetError>;
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError>;
         fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
@@ -1206,7 +1206,15 @@ mod imp {
                         .families
                         .iter()
                         .flat_map(|f| policy_rules_add_argvs(*f));
-                    match rules.try_for_each(|argv| ops.rule_add(&argv)) {
+                    let mut missing = 0;
+                    let checked = rules.try_for_each(|argv| {
+                        missing += usize::from(ops.rule_add(&argv)?);
+                        Ok(())
+                    });
+                    if missing > 0 {
+                        tracing::warn!(missing, "policy rules were missing; restored them");
+                    }
+                    match checked {
                         Ok(()) => self.recheck_rules = false,
                         Err(e) if exit => return Err(e),
                         // The routes of an exit node that is no longer wanted must still go.
@@ -2088,16 +2096,16 @@ mod imp {
         Some(stale)
     }
 
-    /// Run `ip rule add`, ignoring a duplicate rule (`File exists`, Go
-    /// `wgengine/router/osrouter/router_linux.go:1688`).
-    fn run_ip_rule_add(argv: &[String]) -> Result<(), HostNetError> {
+    /// Run `ip rule add` and return whether the rule was missing. A duplicate one is no error (`File
+    /// exists`, Go `wgengine/router/osrouter/router_linux.go:1688`).
+    fn run_ip_rule_add(argv: &[String]) -> Result<bool, HostNetError> {
         let output = ip(argv)?;
         if output.status.success() {
-            return Ok(());
+            return Ok(true);
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("File exists") {
-            return Ok(());
+            return Ok(false);
         }
         Err(HostNetError::Route(ip_failure(argv, &output)))
     }
@@ -2170,7 +2178,7 @@ mod imp {
             delete_ip_route(throw_del_argv(net))
         }
 
-        fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+        fn rule_add(&self, argv: &[String]) -> Result<bool, HostNetError> {
             run_ip_rule_add(argv)
         }
 
@@ -3443,7 +3451,7 @@ mod tests {
             Ok(())
         }
 
-        fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+        fn rule_add(&self, argv: &[String]) -> Result<bool, HostNetError> {
             self.log.borrow_mut().push(argv.join(" "));
             if self
                 .fail_rule_pref
@@ -3457,7 +3465,7 @@ mod tests {
             {
                 return Err(late());
             }
-            Ok(())
+            Ok(true)
         }
 
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
@@ -4021,6 +4029,23 @@ mod tests {
             fake.apply(&mut host, &exit_routes(), true).unwrap();
             assert!(host.has_exit_routes_with(true));
         }
+    }
+
+    /// Without policy routing the node has no rules, so a check of them must not add any.
+    #[test]
+    fn a_check_adds_no_rules_without_policy_routing() {
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        // `FakeIp::apply` would turn policy routing on.
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        fake.take();
+        crate::HostNet::restore_exit_routes(&mut host);
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        let calls = fake.take();
+        assert!(!calls.is_empty(), "the exit routes go in again");
+        assert!(calls.iter().all(|c| !c.contains("rule")), "{calls:?}");
     }
 
     /// An apply skips a route that it takes for installed. A selected exit node needs its routes, so
@@ -7020,12 +7045,9 @@ mod tests {
                 })
             }
 
-            fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+            fn rule_add(&self, argv: &[String]) -> Result<bool, HostNetError> {
                 let rule = format!("{} {}", argv[0], argv[4]);
-                self.call(|s| {
-                    s.rules.insert(rule.clone());
-                    Ok(())
-                })
+                self.call(|s| Ok(s.rules.insert(rule.clone())))
             }
 
             fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
