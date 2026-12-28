@@ -351,3 +351,66 @@ fn hang(names: &[&str]) {
         assert_eq!(sh(&format!("which {name}")).trim(), program);
     }
 }
+
+/// If every program hangs, a change of many routes does not wait for each of them, and neither does the
+/// stop. The next start cleans up what such a stop leaves, as after a crash.
+#[test]
+#[ignore = "needs root"]
+fn root_a_start_cleans_up_after_a_stop_whose_programs_all_hang() {
+    if !in_new_netns("root_a_start_cleans_up_after_a_stop_whose_programs_all_hang") {
+        return;
+    }
+    links();
+    // The interface of a node goes with it, and the next start makes a new one. With the same hardware
+    // address it gets the same IPv6 routes.
+    let remake = || {
+        for command in [
+            "ip link del ts0",
+            "ip link add ts0 address 02:00:00:00:00:01 type dummy",
+            "ip addr add 100.64.0.1/32 dev ts0",
+            "ip link set ts0 up",
+        ] {
+            sh(command);
+        }
+    };
+    remake();
+    let before = state();
+    let many: Vec<_> = (0..100).map(|n| format!("198.51.100.{n}/32")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    let mut wanted = routes(&many);
+    wanted.netfilter.mode = NetfilterMode::On;
+    // It stays in table 52 when the interface goes.
+    wanted.local_routes = vec!["192.0.2.0/24".parse().unwrap()];
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    let complete = state();
+
+    hang(&[
+        "ip",
+        "iptables",
+        "ip6tables",
+        "iptables-restore",
+        "ip6tables-restore",
+        "nft",
+    ]);
+    let start = Instant::now();
+    host.apply_routes(&routes(&[])).unwrap_err();
+    let apply = start.elapsed();
+    host.teardown();
+    let teardown = start.elapsed() - apply;
+    for took in [apply, teardown] {
+        assert!(took < Duration::from_secs(45), "{apply:?} {teardown:?}");
+    }
+    drop(host);
+    sh("umount /usr/local/sbin");
+    assert_eq!(state(), complete, "nothing went");
+
+    remake();
+    assert!(sh("ip rule").contains("5270:"), "{}", sh("ip rule"));
+    assert!(firewall_rules().contains("ts-input"));
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    assert_eq!(state(), complete);
+    host.teardown();
+    assert_eq!(state(), without_address(&before));
+}
