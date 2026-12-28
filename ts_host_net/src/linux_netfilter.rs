@@ -776,17 +776,20 @@ impl Firewall {
 #[cfg(target_os = "linux")]
 mod system {
     use std::{
-        io::Write,
+        io,
         path::Path,
-        process::{Command, Stdio},
+        process::{Command, Output},
     };
 
     use super::*;
+    use crate::process;
+
+    fn output(program: &str, args: &[&str], input: &str) -> io::Result<Output> {
+        process::output(Command::new(program).args(args), input, process::LIMIT)
+    }
 
     pub(super) fn nft_objects() -> Result<Vec<Value>, HostNetError> {
-        let output = Command::new("nft")
-            .args(["-j", "-a", "list", "ruleset"])
-            .output()
+        let output = output("nft", &["-j", "-a", "list", "ruleset"], "")
             .map_err(|e| HostNetError::Route(format!("nft list ruleset: {e}")))?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
@@ -817,7 +820,7 @@ mod system {
         } else if mode == "nftables" {
             choose(&mode, false, None, None)
         } else {
-            let probe = |bin: &str| Command::new(bin).arg("-S").output();
+            let probe = |bin: &str| output(bin, &["-S"], "");
             let v4 = probe("iptables");
             let v6 = probe("ip6tables");
             let mut results = [&v4, &v6]
@@ -847,10 +850,7 @@ mod system {
         };
         let available = |table| {
             backend == Backend::Nft
-                || Command::new("ip6tables")
-                    .args(["-t", table, "-S"])
-                    .output()
-                    .is_ok_and(|o| o.status.success())
+                || output("ip6tables", &["-t", table, "-S"], "").is_ok_and(|o| o.status.success())
         };
         let v6_filter = available("filter");
         Driver {
@@ -862,21 +862,14 @@ mod system {
     }
 
     fn run(program: &str, args: &[&str], script: &str) -> Result<(), HostNetError> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let output = output(program, args, script)
             .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
-        let written = child.stdin.take().unwrap().write_all(script.as_bytes());
-        let output = child.wait_with_output()?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
                 "{program}: {}",
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
-        written?;
         Ok(())
     }
 
@@ -946,9 +939,7 @@ mod system {
 
     pub(super) fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
         let program = iptables(family);
-        let output = Command::new(program)
-            .args(["--wait", "5", "-t", table, "-S"])
-            .output()
+        let output = output(program, &["--wait", "5", "-t", table, "-S"], "")
             .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
@@ -972,9 +963,7 @@ mod system {
     }
 
     fn iptables_is_nft(family: Family) -> bool {
-        Command::new(iptables(family))
-            .arg("--version")
-            .output()
+        output(iptables(family), &["--version"], "")
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nf_tables"))
     }
 

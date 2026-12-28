@@ -25,6 +25,8 @@ mod macos;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod linux_netfilter;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod process;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows;

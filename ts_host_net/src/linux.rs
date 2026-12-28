@@ -593,7 +593,12 @@ impl InstalledRoutes {
 
 #[cfg(any(target_os = "linux", test))]
 mod imp {
-    use std::process::Command;
+    use std::{
+        ffi::OsStr,
+        io::ErrorKind,
+        process::{Command, Output},
+        time::Instant,
+    };
 
     use ipnet::IpNet;
 
@@ -606,7 +611,7 @@ mod imp {
     };
     use crate::{
         HostDns, HostNet, HostNetError, HostRoutes, expand_all_routes, expand_best_effort,
-        primary_and_domains, valid_dns_name, valid_if_name,
+        primary_and_domains, process, valid_dns_name, valid_if_name,
     };
 
     /// `ip(8)` binary (iproute2).
@@ -659,7 +664,8 @@ mod imp {
     pub(super) trait IpOps {
         /// Whether `ip <family> rule` works, i.e. the kernel has policy routing for that family
         /// (Go `wgengine/router/osrouter/router_linux.go:157-158`).
-        fn policy_routing(&self, family: Family) -> bool;
+        /// An error means that it is not known.
+        fn policy_routing(&self, family: Family) -> Result<bool, HostNetError>;
         /// Claim policy routing in this network namespace and inspect table 52 for each of
         /// `families`. Returns the `throw` routes a crashed run left there.
         fn claim(&self, families: &[Family]) -> Result<(PolicyLease, Vec<IpNet>), HostNetError>;
@@ -927,16 +933,19 @@ mod imp {
                     )));
                 }
             }
-            let policy_routing = *self.policy_routing.get_or_insert_with(|| {
-                let available = ops.policy_routing(Family::V4);
-                if !available {
-                    tracing::warn!(
-                        "kernel has no policy routing; TUN routes go in the main table \
-                         and underlay sockets are not kept out of the tunnel"
-                    );
+            let policy_routing = match self.policy_routing {
+                Some(available) => available,
+                None => {
+                    let available = ops.policy_routing(Family::V4)?;
+                    if !available {
+                        tracing::warn!(
+                            "kernel has no policy routing; TUN routes go in the main table \
+                             and underlay sockets are not kept out of the tunnel"
+                        );
+                    }
+                    *self.policy_routing.insert(available)
                 }
-                available
-            });
+            };
 
             if policy_routing && !self.rules_complete() {
                 if !self.any_rule_installed() {
@@ -1391,15 +1400,24 @@ mod imp {
 
         /// Whether the kernel has IPv6 policy routing (`ip -6 rule` works), probed once.
         fn v6_policy_routing(&mut self, ops: &impl IpOps) -> bool {
-            *self.policy_routing_v6.get_or_insert_with(|| {
-                let available = ops.policy_routing(Family::V6);
-                if !available {
-                    tracing::warn!(
-                        "kernel has no IPv6 policy routing; IPv6 routes are not installed on the TUN"
-                    );
+            if let Some(available) = self.policy_routing_v6 {
+                return available;
+            }
+            match ops.policy_routing(Family::V6) {
+                Ok(available) => {
+                    if !available {
+                        tracing::warn!(
+                            "kernel has no IPv6 policy routing; IPv6 routes are not installed on \
+                             the TUN"
+                        );
+                    }
+                    *self.policy_routing_v6.insert(available)
                 }
-                available
-            })
+                Err(error) => {
+                    tracing::warn!(%error, "IPv6 routes are not installed on the TUN yet");
+                    false
+                }
+            }
         }
 
         /// Add the IPv6 rules next to IPv4 rules that are already in, once IPv6 is usable on
@@ -1583,41 +1601,41 @@ mod imp {
         }
     }
 
-    /// Run `ip` with `argv`, returning `Err(Route)` on non-zero exit.
-    fn run_ip(argv: &[String]) -> Result<(), HostNetError> {
-        let status = Command::new(IP_BIN).args(argv).status()?;
-        if status.success() {
-            Ok(())
+    /// Run `ip` with `argv` and read its messages in English.
+    fn ip<A: AsRef<OsStr>>(argv: impl IntoIterator<Item = A>) -> Result<Output, HostNetError> {
+        let mut command = Command::new(IP_BIN);
+        command.env("LC_ALL", "C").args(argv);
+        Ok(process::output(&mut command, "", process::LIMIT)?)
+    }
+
+    fn ip_failure(argv: &[String], output: &Output) -> String {
+        format!(
+            "{IP_BIN} {} exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+
+    /// Run `ip` with `argv`, returning what it printed, or `Err(Route)` on non-zero exit.
+    fn run_ip(argv: &[String]) -> Result<Vec<u8>, HostNetError> {
+        let output = ip(argv)?;
+        if output.status.success() {
+            Ok(output.stdout)
         } else {
-            Err(HostNetError::Route(format!(
-                "{IP_BIN} {} exited with {status}",
-                argv.join(" ")
-            )))
+            Err(HostNetError::Route(ip_failure(argv, &output)))
         }
     }
 
     /// Delete a route with `argv`, accepting a failure only once `show` proves it is gone.
     fn delete_ip_route(argv: Vec<String>) -> Result<(), HostNetError> {
-        delete_route(argv, run_ip, |argv| {
-            let output = Command::new(IP_BIN).args(argv).output()?;
-            if !output.status.success() {
-                return Err(HostNetError::Route(format!(
-                    "{IP_BIN} {} exited with {}",
-                    argv.join(" "),
-                    output.status
-                )));
-            }
-            Ok(output.stdout)
-        })
+        delete_route(argv, |argv| run_ip(argv).map(drop), run_ip)
     }
 
     /// Take an address off with `argv`. One that is already gone, alone or with its interface, is
     /// what was asked for.
     fn run_ip_addr_del(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(argv)
-            .output()?;
+        let output = ip(argv)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         if output.status.success()
             || stderr.contains("Cannot assign requested address")
@@ -1625,19 +1643,21 @@ mod imp {
         {
             return Ok(());
         }
-        Err(HostNetError::Address(format!(
-            "{IP_BIN} {} exited with {}: {}",
-            argv.join(" "),
-            output.status,
-            stderr.trim()
-        )))
+        Err(HostNetError::Address(ip_failure(argv, &output)))
     }
 
-    fn run_resolvectl(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(RESOLVECTL_BIN).args(argv).output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
+    /// Runs `resolvectl` for one change of the DNS settings, with one time limit for all calls.
+    fn resolvectl() -> impl FnMut(&[String]) -> Result<(), HostNetError> {
+        let end = Instant::now() + process::DNS_LIMIT;
+        move |argv| {
+            let mut limit = end.saturating_duration_since(Instant::now());
+            if argv.first().is_some_and(|verb| verb == "revert") {
+                limit = limit.max(process::UNDO_LIMIT);
+            }
+            let output = process::output(Command::new(RESOLVECTL_BIN).args(argv), "", limit)?;
+            if output.status.success() {
+                return Ok(());
+            }
             Err(HostNetError::Dns(format!(
                 "{RESOLVECTL_BIN} {} exited with {}: {}",
                 argv.join(" "),
@@ -1672,16 +1692,8 @@ mod imp {
 
     /// Dump table 52 for `family` and decide with [`check_policy_table`].
     fn inspect_policy_table(family: Family) -> Result<Vec<IpNet>, HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args([
-                family.flag(),
-                "route",
-                "show",
-                "table",
-                TAILSCALE_ROUTE_TABLE,
-            ])
-            .output()?;
+        let show = ["route", "show", "table", TAILSCALE_ROUTE_TABLE];
+        let output = ip([family.flag()].iter().chain(&show))?;
         check_policy_table(
             family,
             output.status.success(),
@@ -1749,10 +1761,7 @@ mod imp {
     /// Run `ip rule add`, ignoring a duplicate rule (`File exists`, Go
     /// `wgengine/router/osrouter/router_linux.go:1688`).
     fn run_ip_rule_add(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(argv)
-            .output()?;
+        let output = ip(argv)?;
         if output.status.success() {
             return Ok(());
         }
@@ -1760,12 +1769,7 @@ mod imp {
         if stderr.contains("File exists") {
             return Ok(());
         }
-        Err(HostNetError::Route(format!(
-            "{IP_BIN} {} exited with {}: {}",
-            argv.join(" "),
-            output.status,
-            stderr.trim()
-        )))
+        Err(HostNetError::Route(ip_failure(argv, &output)))
     }
 
     /// Whether a failed `ip rule del` means the rule is already gone.
@@ -1780,10 +1784,7 @@ mod imp {
 
     /// Run `ip rule del`, accepting a rule that is already gone ([`rule_already_gone`]).
     fn run_ip_rule_del(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(argv)
-            .output()?;
+        let output = ip(argv)?;
         if output.status.success()
             || rule_already_gone(
                 output.status.code(),
@@ -1792,23 +1793,18 @@ mod imp {
         {
             return Ok(());
         }
-        Err(HostNetError::Route(format!(
-            "{IP_BIN} {} exited with {}: {}",
-            argv.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+        Err(HostNetError::Route(ip_failure(argv, &output)))
     }
 
     /// [`IpOps`] backed by the `ip(8)` binary.
     struct SystemIp;
 
     impl IpOps for SystemIp {
-        fn policy_routing(&self, family: Family) -> bool {
-            Command::new(IP_BIN)
-                .args([family.flag(), "rule"])
-                .output()
-                .is_ok_and(|o| o.status.success())
+        fn policy_routing(&self, family: Family) -> Result<bool, HostNetError> {
+            match ip([family.flag(), "rule"]) {
+                Err(HostNetError::Io(e)) if e.kind() == ErrorKind::TimedOut => Err(e.into()),
+                output => Ok(output.is_ok_and(|o| o.status.success())),
+            }
         }
 
         fn claim(&self, families: &[Family]) -> Result<(PolicyLease, Vec<IpNet>), HostNetError> {
@@ -1820,7 +1816,7 @@ mod imp {
         }
 
         fn route_add(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
-            run_ip(&route_replace_argv(if_name, net, table))
+            run_ip(&route_replace_argv(if_name, net, table)).map(drop)
         }
 
         fn route_add_new(
@@ -1829,7 +1825,7 @@ mod imp {
             net: &IpNet,
             table: &str,
         ) -> Result<(), HostNetError> {
-            run_ip(&route_add_argv(if_name, net, table))
+            run_ip(&route_add_argv(if_name, net, table)).map(drop)
         }
 
         fn route_del(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
@@ -1837,7 +1833,7 @@ mod imp {
         }
 
         fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError> {
-            run_ip(&throw_replace_argv(net))
+            run_ip(&throw_replace_argv(net)).map(drop)
         }
 
         fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError> {
@@ -1853,7 +1849,7 @@ mod imp {
         }
 
         fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
-            run_ip(&addr_replace_argv(if_name, net))
+            run_ip(&addr_replace_argv(if_name, net)).map(drop)
         }
 
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
@@ -1931,7 +1927,7 @@ mod imp {
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
-            self.apply_dns_with(dns, run_resolvectl)
+            self.apply_dns_with(dns, resolvectl())
         }
 
         fn reachable_dns(&self, dns: &HostDns) -> HostDns {
@@ -1966,7 +1962,7 @@ mod imp {
                 }
             }
 
-            if let Err(e) = self.clear_dns(run_resolvectl) {
+            if let Err(e) = self.clear_dns(resolvectl()) {
                 tracing::debug!(error = %e, "ignoring resolvectl revert failure");
             }
         }
@@ -2806,6 +2802,7 @@ mod tests {
         policy_v6: bool,
         /// Whether IPv6 is enabled on the TUN.
         v6_usable: bool,
+        probe_hangs: std::cell::Cell<bool>,
         fail_claim: bool,
         fail_rule_pref: Option<&'static str>,
         fail_rule_del_pref: Option<&'static str>,
@@ -2898,8 +2895,11 @@ mod tests {
     }
 
     impl imp::IpOps for FakeIp {
-        fn policy_routing(&self, family: Family) -> bool {
-            match family {
+        fn policy_routing(&self, family: Family) -> Result<bool, HostNetError> {
+            if self.probe_hangs.get() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            Ok(match family {
                 Family::V4 => {
                     self.log.borrow_mut().push("probe".into());
                     self.policy.get()
@@ -2908,7 +2908,7 @@ mod tests {
                     self.log.borrow_mut().push("probe -6".into());
                     self.policy_v6
                 }
-            }
+            })
         }
 
         fn claim(
@@ -4119,6 +4119,24 @@ mod tests {
 
         fake.teardown(&mut host);
         assert_eq!(addr_calls(&fake), ["addr-del tun0 fd7a::2/128"]);
+    }
+
+    /// An `ip` that hangs says nothing about the kernel. Without policy rules the traffic of the node
+    /// itself could go into the tunnel.
+    #[test]
+    fn a_probe_that_hangs_is_tried_again() {
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        fake.probe_hangs.set(true);
+        let mut host = LinuxHostNet::new();
+        let error = host
+            .apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap_err();
+        assert!(!error.routes_in_place(), "{error}");
+        fake.probe_hangs.set(false);
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        assert!(fake.take().contains(&ADD_RULES[0].to_owned()));
     }
 
     /// No address where the IPv6 routes stay out: IPv6 off on the TUN, or no IPv6 policy routing.
