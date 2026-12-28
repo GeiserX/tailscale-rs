@@ -922,7 +922,10 @@ mod imp {
             let own = [Some(*own_v4), routes.self_v6.map(IpNet::from)];
             let mut failed = Vec::new();
             for net in found {
+                // The node's address from before stays while the new one is refused. `apply_sets` takes
+                // it off later.
                 if own.contains(&Some(net))
+                    || self.address.installed().contains(&net)
                     || !crate::is_tailscale_ip(net.addr())
                     || services.contains(&net.addr())
                 {
@@ -4969,6 +4972,44 @@ mod tests {
         fake.take();
         host.apply_routes_with(&routes, false, &fake).unwrap();
         assert_eq!(fake.take(), ["addr-del tun0 100.64.0.99/32"]);
+    }
+
+    /// The node gets another IPv6 address, and the host refuses it while the list of addresses is still
+    /// due. Then the address from before stays, and only the one of an earlier node goes.
+    #[test]
+    fn the_address_from_before_stays_while_the_new_one_is_refused() {
+        let (old, new) = ("fd7a:115c:a1e0::1/128", "fd7a:115c:a1e0::2/128");
+        let mut fake = FakeIp {
+            policy: true.into(),
+            policy_v6: true,
+            addrs: &["100.64.0.1/32", "fd7a:115c:a1e0::1/128", "100.64.0.99/32"],
+            late_addrs: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            self_v6: Some(old.parse().unwrap()),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        host.apply_routes_with(&routes, true, &fake).unwrap_err();
+        fake.late_addrs.set(false);
+        fake.fail_addr_add.set(true);
+        fake.take();
+        routes.self_v6 = Some(new.parse().unwrap());
+        host.apply_routes_with(&routes, true, &fake).unwrap_err();
+        let dels = |log: Vec<String>| -> Vec<String> {
+            log.into_iter()
+                .filter(|l| l.starts_with("addr-del"))
+                .collect()
+        };
+        assert_eq!(dels(fake.take()), ["addr-del tun0 100.64.0.99/32"]);
+
+        fake.fail_addr_add.set(false);
+        fake.addrs = &["100.64.0.1/32", "fd7a:115c:a1e0::1/128"];
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert_eq!(dels(fake.take()), [format!("addr-del tun0 {old}")]);
     }
 
     /// A change that is cut off gives the host its own network back first.
