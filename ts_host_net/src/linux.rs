@@ -1761,9 +1761,9 @@ mod imp {
         /// What a stop could not take off the host.
         pub(super) fn left_behind(&self) -> Vec<&'static str> {
             #[cfg(target_os = "linux")]
-            let firewall = !self.firewall.is_empty();
+            let (firewall, late) = (!self.firewall.is_empty(), self.firewall.late().is_some());
             #[cfg(not(target_os = "linux"))]
-            let firewall = false;
+            let (firewall, late) = (false, false);
             let routes = !self.installed_routes.is_empty()
                 || !self.throw_routes.is_empty()
                 || !self.throws_in_doubt.is_empty();
@@ -1773,6 +1773,7 @@ mod imp {
                 (routes, "routes"),
                 (addresses, "addresses"),
                 (firewall, "firewall rules"),
+                (late, "perhaps firewall rules of an earlier process"),
                 (self.dns_if.is_some(), "DNS settings"),
             ]
             .into_iter()
@@ -2206,17 +2207,16 @@ mod imp {
             let Err(error) = firewall else {
                 if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
                     self.firewall.restore(&previous);
+                    return result;
                 }
-                // The new rules and routes stay. Only the clean-up is left, and an error makes the
-                // caller try again.
-                if result.is_ok() && self.firewall.sweep_late() {
-                    return Err(HostNetError::Firewall(
-                        "a program did not end in time, so rules of an earlier process can still be \
-                         there"
-                            .into(),
-                    ));
-                }
-                return result;
+                let Some(late) = self.firewall.late() else {
+                    return result;
+                };
+                // The new rules and routes stay. An error makes the caller try the rest again, also
+                // where the error of the routes would not.
+                let routes = result.err().map(|e| format!("\n{e}"));
+                let routes = routes.unwrap_or_default();
+                return Err(HostNetError::Firewall(format!("{late}{routes}")));
             };
             // Netfilter commands use Route for command errors. Report the failing program
             // without implying that the routes themselves failed.
@@ -5177,6 +5177,31 @@ mod tests {
         fake.fail_route_del.set(None);
         host.teardown_routes_with(&fake);
         assert_eq!(host.left_behind(), ["policy rules"]);
+    }
+
+    /// The kernel has no IPv6 policy routing, which nobody tries again. What is left of the firewall
+    /// rules is tried again all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firewall_that_is_not_done_is_tried_again_next_to_another_error() {
+        let fake = FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.netfilter.mode = crate::NetfilterMode::On;
+        let mut apply = |hangs| {
+            host.apply_with_firewall(&desired, true, &fake, |firewall| {
+                firewall.hangs_in_sweep_for_test(hangs);
+                Ok(())
+            })
+            .unwrap_err()
+        };
+        assert!(!apply(false).should_retry());
+        let error = apply(true);
+        assert!(error.should_retry() && error.routes_in_place(), "{error}");
+        assert!(error.to_string().contains("IPv6 policy routing"), "{error}");
     }
 
     /// An `ip` that hangs says nothing about the kernel. Without policy rules the traffic of the node
