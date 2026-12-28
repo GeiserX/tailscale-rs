@@ -262,12 +262,15 @@ The `Device` API is unchanged. For direct users of the async packet engine:
 - `ts_host_net::LinuxNetfilter` has the new fields `udp_port_v4` and `udp_port_v6`. Set them to the port
   of your WireGuard socket if the firewall must let it in, or to `None`. `Device` does this for you.
 - `ts_host_net::HostRoutes` has the new field `service_addrs`. Set it to the addresses of the Tailscale
-  Services that the node hosts. The first apply that succeeds with a list takes every other address in the
-  Tailscale ranges off the interface, whoever put it there, because an earlier process can have left it.
-  Later applies do not look again, also if the list changes. With `None`, nothing that an earlier process
-  left is taken off.
-- `ts_host_net::HostNet::teardown` also takes `HostRoutes::self_v4` off the interface, also if no apply
-  succeeded. If you go on using an interface that outlives the node, put that address on it again.
+  Services that the node hosts. The first apply that has a list and puts the routes in also cleans up. It
+  takes every other address in the Tailscale ranges off the interface, whoever put it there, because an
+  earlier process can have left it. This can happen in an apply that returns an error for another reason,
+  so have the list complete before the first apply. If the addresses cannot be listed or one cannot be
+  taken off, the next apply looks again. After that, no apply does, also if the list changes. With `None`,
+  nothing that an earlier process left is taken off.
+- `ts_host_net::HostNet::teardown` also takes `HostRoutes::self_v4` off the interface, if there was an
+  apply before, also one that failed. If you go on using an interface that outlives the node, put that
+  address on it again if it is gone. It stays if it could not be taken off.
 
 ## 0.70.0
 

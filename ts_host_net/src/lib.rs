@@ -105,10 +105,12 @@ pub struct HostRoutes {
     pub local_routes_v6: Vec<Ipv6Net>,
     /// The addresses of the Tailscale Services that this node hosts. Only Linux needs them.
     ///
-    /// The first apply that has a list takes the Tailscale addresses off the interface that are
-    /// neither here nor the node's own: an earlier process can have left them on an interface that
-    /// outlives it. The operator may have put the ones in this list there, so they stay. `None` means
-    /// that they are not known, and then nothing is taken off.
+    /// The first apply with a list that puts the routes in takes the Tailscale addresses off the
+    /// interface that are neither here nor the node's own: an earlier process can have left them on an
+    /// interface that outlives it. It can do so and still return an error for another reason. If the
+    /// addresses cannot be listed or one stays, the next apply looks again. The operator may have put
+    /// the ones in this list there, so they stay. `None` means that they are not known, and then
+    /// nothing is taken off.
     pub service_addrs: Option<Vec<IpAddr>>,
     /// Linux firewall rules for this route set. Defaults to off.
     pub netfilter: LinuxNetfilter,
@@ -376,8 +378,8 @@ pub trait HostNet: Send + Sync {
         ""
     }
 
-    /// Reverse everything previously installed via `apply_*`. On Linux it also takes
-    /// [`HostRoutes::self_v4`] off the interface.
+    /// Reverse everything previously installed via `apply_*`, as far as the host lets it. On Linux
+    /// this includes [`HostRoutes::self_v4`], also after an apply that failed.
     ///
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
     /// do not call it on an async worker thread.
