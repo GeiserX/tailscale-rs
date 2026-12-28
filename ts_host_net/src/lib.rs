@@ -314,6 +314,15 @@ impl HostNetError {
         matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
     }
 
+    /// Whether this error reads differently from the `last` one, which it then replaces. A caller that
+    /// tries again logs only a new one.
+    pub fn is_new(&self, last: &mut Option<String>) -> bool {
+        let this = Some(self.to_string());
+        let new = *last != this;
+        *last = this;
+        new
+    }
+
     /// Whether the runtime should schedule retries for this error.
     ///
     /// [`PartialFamily`](Self::PartialFamily) mostly lasts until somebody changes the host's

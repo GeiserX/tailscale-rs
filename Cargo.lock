@@ -6647,6 +6647,7 @@ name = "ts_test_util"
 version = "0.70.0"
 dependencies = [
  "tokio",
+ "tracing",
 ]
 
 [[package]]

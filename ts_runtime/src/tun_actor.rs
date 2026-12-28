@@ -198,6 +198,8 @@ pub struct TunActor {
 
     /// Exponential backoff attempt counter for pending withdrawal cleanup / live-recovery retries.
     withdrawal_cleanup_attempt: u32,
+    /// The last failure of a route apply that is in the log, until an apply succeeds.
+    logged_route_failure: Option<String>,
 
     /// Generation counter for [`WithdrawalCleanupRetry`] messages so a retry already queued in
     /// the actor mailbox when cleanup succeeds or the tunnel becomes live is ignored.
@@ -2560,13 +2562,20 @@ impl TunActor {
         });
     }
 
+    /// [`log_resteer_failure`], but not again for each retry that fails for the same reason.
+    fn log_route_failure(&mut self, error: &ts_host_net::HostNetError) {
+        if error.is_new(&mut self.logged_route_failure) {
+            log_resteer_failure(error);
+        }
+    }
+
     /// Apply the routes again. When they come back after a failed try, DNS comes back with them: no
     /// retry is left that could do it.
     #[cfg(any(target_os = "linux", test))]
     fn apply_routes_and_dns(&mut self) {
         let exit_node_configured = self.env.exit_node().is_some();
         if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-            log_resteer_failure(&e);
+            self.log_route_failure(&e);
         }
         if !self.routes_withdrawn {
             self.reconcile_host_dns();
@@ -2646,6 +2655,9 @@ impl TunActor {
                 self.exit_node_applied = true;
             }
         }
+        if result.is_ok() {
+            self.logged_route_failure = None;
+        }
         self.route_apply_pending = result
             .as_ref()
             .is_err_and(ts_host_net::HostNetError::should_retry);
@@ -2720,6 +2732,7 @@ impl kameo::Actor for TunActor {
             withdrawal_cleanup_retry: None,
             withdrawal_cleanup_for_withdrawn: None,
             withdrawal_cleanup_attempt: 0,
+            logged_route_failure: None,
             withdrawal_cleanup_gen: 0,
             dns_view,
             queries: Queries::default(),
@@ -2845,7 +2858,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
         );
         if (routes_went_in(&result) && !without_v4) || self.withdrawn {
             if let Err(ref e) = result {
-                log_resteer_failure(e);
+                self.log_route_failure(e);
             }
             select();
             self.reconcile_host_dns();
@@ -2864,13 +2877,13 @@ impl Message<ApplyHostRoutesNow> for TunActor {
             // its exit routes (such as IPv4 disabled on the Windows TUN adapter), `has_exit_routes`
             // returns false and we fail closed below.
             if let Err(ref e) = result {
-                log_resteer_failure(e);
+                self.log_route_failure(e);
             }
             select();
             Ok(())
         } else {
             if let Err(ref e) = result {
-                log_resteer_failure(e);
+                self.log_route_failure(e);
             }
             Err(Error {
                 kind: crate::ErrorKind::HostRoutesFailed,
@@ -2973,7 +2986,7 @@ impl TunActor {
             let routes = state.and_then(|_| self.apply_host_routes(exit_node_configured));
             self.reconcile_host_dns();
             if let Some(Err(e)) = routes {
-                log_resteer_failure(&e);
+                self.log_route_failure(&e);
             }
         }
         if self.host_guard.is_some() || new_self.is_none() {
@@ -3108,7 +3121,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
         if (rescan_lan || retry_recovery || self.route_apply_pending)
             && let Some(Err(e)) = self.apply_host_routes(exit_node_configured)
         {
-            log_resteer_failure(&e);
+            self.log_route_failure(&e);
         }
 
         // DNS after the routes, as on every other path: which nameservers the host can reach depends
@@ -3276,7 +3289,7 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
             if self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
                 if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-                    log_resteer_failure(&e);
+                    self.log_route_failure(&e);
                 }
             }
             if self.dns_retry_pending.is_some() {
@@ -3292,7 +3305,7 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
             if self.routes_withdrawn || self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
                 if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-                    log_resteer_failure(&e);
+                    self.log_route_failure(&e);
                 }
             }
             if !self.routes_withdrawn || self.dns_retry_pending == Some(PendingDnsRetry::Withdraw) {
@@ -12749,6 +12762,27 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert!(router_health_rx.borrow().is_none());
+
+            // The same failure again is logged once. A different one is logged, and so is the first
+            // one after a success.
+            let (guard, messages) = ts_test_util::log_messages();
+            let apply = async |result: Result<(), &str>| {
+                let result = result.map_err(str::to_owned);
+                log.lock().unwrap().route_results.push_back(result);
+                actor
+                    .ask(crate::tun_actor::ApplyHostRoutesNow::default())
+                    .await
+                    .ok();
+                let messages = messages.lock().unwrap();
+                let failed = |m: &&String| m.starts_with("host route re-steer failed");
+                messages.iter().filter(failed).count()
+            };
+            assert_eq!(apply(Err("one")).await, 1);
+            assert_eq!(apply(Err("one")).await, 1);
+            assert_eq!(apply(Err("two")).await, 2);
+            assert_eq!(apply(Ok(())).await, 2);
+            assert_eq!(apply(Err("two")).await, 3);
+            drop(guard);
         }
     }
 
