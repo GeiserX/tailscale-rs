@@ -3111,8 +3111,8 @@ impl Runtime {
     /// and DNS settings has ended; what could not be removed is logged. On macOS that can wait 30
     /// seconds for another process, and on Linux it can take about 41 seconds if every host program
     /// hangs. After a timeout it goes on in the background, but the end of the process cuts it off.
-    /// The lease does not wait for it: it is released when the control runner and the chain writes
-    /// have ended.
+    /// The lease does not wait for it: it is released when the control runner, the chain writes and
+    /// a write of the netmap cache that has begun have ended.
     pub async fn graceful_shutdown(self, timeout: Option<Duration>) -> bool {
         self.begin_teardown(timeout);
         self.stopped(timeout).await

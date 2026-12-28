@@ -265,9 +265,11 @@ while the old removal still runs. It ends with an error, so start it again later
 
 On a persistent TUN interface, other routes of the node can stay too, because the interface does not go
 away with the node. The next start then refuses to use route table 52, since it cannot tell whose
-routes these are. If no other Tailscale node runs on the host, look at the table with
-`ip route show table 52` and `ip -6 route show table 52`. Then empty it with
-`ip route flush table 52` and `ip -6 route flush table 52`, and start the node again.
+routes these are. This can also happen when the removal ended but a program hung. Look at the table with
+`ip route show table 52` and `ip -6 route show table 52`. Take out only the routes that name the TUN
+interface of the old node, with `ip route del` or `ip -6 route del`, the line that the table shows, and
+`table 52`. Its `throw` routes can stay. If another program has routes in this table, the node cannot
+start until that program uses another table.
 
 ### macOS: one node in TUN mode
 
