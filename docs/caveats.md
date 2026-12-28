@@ -243,6 +243,9 @@ A packet counts as at least 512 bytes. A single packet over the limit still pass
 - **A relay connection can close after a network change.** If the data plane takes nothing for 3 s after
   the change, the connection closes, as in Go. Packets that were not read yet are lost. The home
   connection is opened again at once, the others when they are needed.
+- **A waiting relay reader sees everything later, as in Go.** The node can go on sending to a peer that
+  has left that relay. It can also choose another home relay if it reads nothing from its own for 8 s
+  and a network check gets no answer from it either.
 
 ### Linux: after a node stops
 
