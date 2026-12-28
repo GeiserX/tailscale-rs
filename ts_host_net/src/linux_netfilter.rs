@@ -2630,8 +2630,10 @@ flush chain ip filter ts-input
             };
             assert_eq!(hooks(), [1, 1]);
 
-            // To iptables without IPv6: its old rules go as well.
-            firewall(Backend::Ipt).apply(&on, false).unwrap();
+            // To iptables without IPv6 and without an IPv6 port: its old rules go as well.
+            let mut without_v6 = on.clone();
+            without_v6.netfilter.udp_port_v6 = None;
+            firewall(Backend::Ipt).apply(&without_v6, false).unwrap();
             assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 0] });
             let ip6 = sh("nft list ruleset ip6; ip6tables-save");
             assert!(!ip6.contains("ts-"), "{ip6}");
