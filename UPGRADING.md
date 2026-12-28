@@ -3,7 +3,7 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased
+## 0.71.0
 
 ### Types of the control protocol
 
@@ -30,6 +30,8 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   - `deserialize_string_option`: use `text`, take empty text as `None`, and parse the rest.
   - `null_values_dropped`: use `ts_packetfilter_serde::deserialize_map`. It takes a function that returns
     `None` for an entry to leave out.
+- `ts_control_serde::util::deserialize_string_list` now needs `T: DeserializeOwned`. It was
+  `T: Deserialize<'de>`. Use a type for `T` that owns its text, for example `String` in place of `&str`.
 
 ### Packet filters
 
@@ -71,6 +73,13 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - Unknown names under this node's own MagicDNS suffix now return `NXDOMAIN` (with the zone's SOA)
   for `TXT`, `MX`, `ANY`, and `SOA` queries instead of `NODATA` or `NOTIMP`, matching Go
   tailscaled.
+
+### Encrypted nameservers
+
+- DNS over HTTPS needs TLS 1.3, as in Go. A custom `https://` nameserver that has only TLS 1.2 is no
+  longer asked, so names that only this server answers do not resolve. If your tailnet has such a
+  nameserver, turn on TLS 1.3 there before you upgrade the nodes. Or set another nameserver in the DNS
+  settings of the tailnet. The public providers that the node knows by address need no change.
 
 ### Forwarder
 
@@ -169,6 +178,10 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 
 ### SSH server
 
+- A policy rule for every user but root (`autogroup:nonroot`) no longer lets a client log in as root, or
+  as a user that the host does not have. The next rule is tried instead, as in Go. If people log in as
+  root on purpose, add `root` to the `users` of a rule for them before you upgrade the node. If nobody
+  should, there is nothing to do.
 - `SshPolicy::evaluate`, `evaluate_at_unix` and `evaluate_with_end_at_unix` of `ts_control` take an
   `SshRequestedUser` in place of the username. Put the username in `name`. Set `may_run_as_itself` to
   `true` only if the name is a local account that exists and is not the superuser's. If you are not sure,
@@ -235,6 +248,14 @@ The `Device` API is unchanged. For direct users of the async packet engine:
   `install_disco_key_hook` with a nonblocking callback. If you combine pending advertisements, retain
   the last two distinct keys per peer so the tracker can distinguish a rotation from a duplicate.
 
+### MTU of a WireGuard endpoint
+
+- If you use `ts_tunnel::Endpoint` without `Device`, call the new `Endpoint::set_mtu` with the MTU of the
+  interface that your packets come from. Call it again when that MTU changes. Then the padding of a
+  packet does not go past it. A new endpoint has no limit, which 0 also stands for, and pads as before.
+  With an MTU that is not a multiple of 16, for example 1420, a full packet can then be up to 15 bytes
+  too large for the path.
+
 ### Protocol of a WireGuard session
 
 - `ts_tunnel::Endpoint::set_session_state_hook` calls the hook with a `PeerSessionInfo` instead of a
@@ -259,6 +280,19 @@ The `Device` API is unchanged. For direct users of the async packet engine:
 
 ### Host networking on Linux
 
+- With `NetfilterMode::On`, the node now adds a rule that lets in the UDP port of WireGuard. As in Go, it
+  comes before the other rules of the `INPUT` chain, so a rule of your own there can no longer drop these
+  packets. If you want that port open, there is nothing to do. If your own rules must decide, use
+  `NetfilterMode::NoDivert`. The node then fills its chains but adds no jumps and no connection mark
+  rules. Add the jumps to `ts-input`, `ts-forward` and `ts-postrouting` that you need, in the order that
+  you want.
+- If a program that the node runs for the first routes hangs, for example `ip`, the start of the node now
+  fails after a time limit of about 10 seconds. Before, the start waited for it without end. A start also
+  fails if these routes cannot go in for another reason, which is not new. So let your service manager
+  start the node again after a failure. The log has the reason.
+- The node takes the programs it runs, such as `ip` and `iptables`, only from absolute directories in
+  `PATH`. Check the `PATH` of the service that starts the node. Replace a relative directory, `.` or an
+  empty entry with the full path of the directory that has these programs.
 - `ts_host_net::LinuxNetfilter` has the new fields `udp_port_v4` and `udp_port_v6`. Set them to the port
   of your WireGuard socket if the firewall must let it in, or to `None`. `Device` does this for you.
 - `ts_host_net::HostRoutes` has the new field `service_addrs`. Set it to the addresses of the Tailscale

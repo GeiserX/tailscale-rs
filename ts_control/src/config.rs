@@ -412,8 +412,9 @@ pub struct Config {
     ///
     /// The cached frame is sensitive — it is the tailnet's peer list with their public keys and
     /// endpoints, the DNS configuration and the packet filter — so the directory is created `0700`
-    /// and the file `0600` on Unix. Point it somewhere only this node's user can read. The `tsnet`
-    /// facade sets it to `<Server::dir>/netmap-cache` when a state directory is configured.
+    /// and the file `0600` on Unix. On Windows the permissions of the folder are not checked, so it must
+    /// be one that only the user of the program can read and write. The `tsnet` facade sets it to
+    /// `<Server::dir>/netmap-cache` when a state directory is configured.
     ///
     /// The runtime also keeps the profile's Tailnet-Lock chain here (`tka-chain`, whatever the
     /// grant says) and owns the directory for its lifetime through an exclusive OS lock on
