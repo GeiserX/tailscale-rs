@@ -592,6 +592,14 @@ impl InstalledRoutes {
         self.unverified.retain(|net| !prefixes.contains(net));
     }
 
+    /// Have the next apply that wants `net` add it again.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn doubt(&mut self, net: IpNet) {
+        if !self.unverified.contains(&net) {
+            self.unverified.push(net);
+        }
+    }
+
     /// Have the next apply add the routes of an exit node again.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn recheck_exit_routes(&mut self) {
@@ -1394,6 +1402,8 @@ mod imp {
                             // whose rollback kept a fallback throw.
                             let mut restored = Vec::new();
                             let mut remaining_fallbacks = Vec::new();
+                            // Either route can be there. The next apply puts the wanted one over it.
+                            let mut late = Vec::new();
                             for net in std::mem::take(&mut self.fallback_throws) {
                                 if self.installed_routes.installed().contains(&net) {
                                     continue;
@@ -1406,6 +1416,10 @@ mod imp {
                                     Ok(()) => {
                                         self.installed_routes.record(&routes.if_name, net);
                                         restored.push(net);
+                                    }
+                                    Err(e) if e.is_timeout() => {
+                                        self.installed_routes.record(&routes.if_name, net);
+                                        late.push(net);
                                     }
                                     Err(e) => {
                                         tracing::warn!(%net, error = %e, "failed to restore TUN route");
@@ -1433,6 +1447,7 @@ mod imp {
                                 }
                                 match ops.route_add(&routes.if_name, &net, table) {
                                     Ok(()) => restored.push(net),
+                                    Err(e) if e.is_timeout() => late.push(net),
                                     Err(e) => {
                                         tracing::warn!(%net, error = %e, "failed to restore TUN route");
                                         self.installed_routes.forget(&[net]);
@@ -1443,6 +1458,13 @@ mod imp {
                                 }
                             }
                             self.throw_routes.forget(&restored);
+                            self.throw_routes.forget(&late);
+                            for net in late {
+                                self.installed_routes.doubt(net);
+                                if !self.throws_in_doubt.contains(&net) {
+                                    self.throws_in_doubt.push(net);
+                                }
+                            }
                             // Keep throws from the last applied configuration (including pending
                             // rollback restores that belong to it) and active fallback throws,
                             // while never overwriting a TUN route that survived rollback, and
@@ -4760,6 +4782,55 @@ mod tests {
             let gap = fake.watch.borrow().as_ref().unwrap().1;
             assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
             fake.check(&host);
+        }
+    }
+
+    /// A failed update put a `throw` route over a TUN route, and the rollback puts the TUN route back.
+    /// `ip` does not end in time. Then nobody knows which of the two is there. The same goes for a later
+    /// rollback, which tries again after the first one was refused.
+    #[test]
+    fn a_tun_route_that_comes_back_too_late_is_not_trusted() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut tun = exit_routes();
+        tun.routed.push(lan.parse().unwrap());
+        let mut fails = local.clone();
+        fails.routed.push("10.9.0.0/16".parse().unwrap());
+        for refused_first in [false, true] {
+            for (next, want) in [
+                (Some(&tun), Some("unicast")),
+                (Some(&local), Some("throw")),
+                (Some(&exit_routes()), None),
+                (None, None),
+            ] {
+                let mut fake = FakeIp::default();
+                fake.policy.set(true);
+                let mut host = LinuxHostNet::new();
+                host.apply_routes_with(&tun, false, &fake).unwrap();
+                fake.fail_route = Some("10.9.0.0/16");
+                if refused_first {
+                    fake.fail_routes.borrow_mut().push(lan);
+                    host.apply_routes_with(&fails, false, &fake).unwrap_err();
+                    assert_eq!(fake.kernel_entry(lan), Some("throw"));
+                    fake.fail_routes.borrow_mut().clear();
+                }
+                fake.late_route.set(Some(lan));
+                host.apply_routes_with(&fails, false, &fake).unwrap_err();
+                assert_eq!(fake.kernel_entry(lan), Some("unicast"));
+
+                fake.fail_route = None;
+                fake.late_route.set(None);
+                *fake.watch.borrow_mut() = Some((lan.to_owned(), false));
+                match next {
+                    Some(next) => host.apply_routes_with(next, false, &fake).unwrap(),
+                    None => host.teardown_routes_with(&fake),
+                }
+                assert_eq!(fake.kernel_entry(lan), want, "{refused_first} {next:?}");
+                let gap = fake.watch.borrow().as_ref().unwrap().1;
+                assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
+                fake.check(&host);
+            }
         }
     }
 
