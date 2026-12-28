@@ -704,10 +704,10 @@ mod tests {
         let start = tokio::time::Instant::now();
         let mut calls = Vec::new();
         // Another program that deletes the rules as soon as they are back.
-        tx.send(()).await.unwrap();
+        tx.send(RuleHint::Deleted).await.unwrap();
         pace_restores(deleted, async || {
             calls.push(start.elapsed());
-            tx.send(()).await.unwrap();
+            tx.send(RuleHint::Deleted).await.unwrap();
             calls.len() < 13
         })
         .await;
@@ -726,7 +726,7 @@ mod tests {
         let socket = Arc::new(());
         let watched = socket.clone();
         let (tx, hints) = tokio::sync::mpsc::channel(1);
-        tx.send(()).await.unwrap();
+        tx.send(RuleHint::Deleted).await.unwrap();
         let watch = async move {
             let _open = (watched, tx);
             std::future::pending::<()>().await;
@@ -739,13 +739,151 @@ mod tests {
 
         let (tx, hints) = tokio::sync::mpsc::channel(1);
         let mut restores = 0;
-        let watch = async move { tx.send(()).await.unwrap() };
+        let watch = async move { tx.send(RuleHint::Deleted).await.unwrap() };
         let restore = async || {
             restores += 1;
             true
         };
         restore_while(watch, hints, restore).await;
         assert_eq!(restores, 1);
+    }
+
+    type TestWatch = std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
+
+    /// [`restore_with`], which must end within an hour of the paused clock.
+    async fn restore_in_time(
+        open: impl FnMut(tokio::sync::mpsc::Sender<RuleHint>) -> std::io::Result<TestWatch>,
+        restore: impl AsyncFnMut() -> bool,
+    ) {
+        let hour = Duration::from_secs(3600);
+        let restored = tokio::time::timeout(hour, restore_with(open, restore)).await;
+        restored.expect("no more checks");
+    }
+
+    /// When `restore` is called, until `count` calls, if the watches come from `open`.
+    async fn checks(
+        count: usize,
+        open: impl FnMut(tokio::sync::mpsc::Sender<RuleHint>) -> std::io::Result<TestWatch>,
+    ) -> Vec<Duration> {
+        let start = tokio::time::Instant::now();
+        let mut calls = Vec::new();
+        restore_in_time(open, async || {
+            calls.push(start.elapsed());
+            calls.len() < count
+        })
+        .await;
+        calls
+    }
+
+    fn seconds_and_settle(seconds: &[u64]) -> Vec<Duration> {
+        let settle = Duration::from_millis(250);
+        let at = |s: &u64| Duration::from_secs(*s) + settle;
+        seconds.iter().map(at).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rules_are_checked_after_the_watch_is_open_again() {
+        let mut opened = 0;
+        let mut calls = Vec::new();
+        let start = tokio::time::Instant::now();
+        let (open_now, is_open) = watch::channel(false);
+        let restored = restore_in_time(
+            |tx| {
+                opened += 1;
+                let first = opened == 1;
+                open_now.send_replace(!first);
+                let watch: TestWatch = Box::pin(async move {
+                    if first {
+                        return Err(std::io::ErrorKind::ConnectionReset.into());
+                    }
+                    // A hint of the new watch arrives too.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tx.send(RuleHint::Deleted).await.unwrap();
+                    std::future::pending().await
+                });
+                Ok(watch)
+            },
+            async || {
+                assert!(*is_open.borrow(), "a deletion could fall between the two");
+                calls.push(start.elapsed());
+                calls.len() < 2
+            },
+        );
+        restored.await;
+        assert_eq!(calls, seconds_and_settle(&[1, 61]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_watch_the_rules_are_checked_from_time_to_time() {
+        let never = |_| Err(std::io::ErrorKind::Unsupported.into());
+        assert_eq!(
+            checks(6, never).await,
+            seconds_and_settle(&[1, 3, 7, 15, 25, 35])
+        );
+    }
+
+    /// A watch that opens and ends at once must not bring back the short pauses, but one that held does.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_watch_that_held_brings_back_the_short_pause() {
+        let lasts = |seconds: u64| -> TestWatch {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            })
+        };
+        let at_once = |_| Ok(lasts(0));
+        assert_eq!(
+            checks(5, at_once).await,
+            seconds_and_settle(&[1, 3, 7, 15, 25])
+        );
+        let mut held = [0, 0, 0, 11, 0].into_iter();
+        let one_holds = |_| Ok(lasts(held.next().unwrap()));
+        // The fourth watch opens at 7 s and ends at 18 s.
+        assert_eq!(
+            checks(4, one_holds).await,
+            seconds_and_settle(&[1, 3, 7, 19])
+        );
+    }
+
+    /// A check can take longer than the pause when `ip` hangs. The others must not wait in a line.
+    #[tokio::test(start_paused = true)]
+    async fn checks_do_not_pile_up_behind_a_slow_one() {
+        let start = tokio::time::Instant::now();
+        let mut calls = Vec::new();
+        let never = |_| -> std::io::Result<TestWatch> { Err(std::io::ErrorKind::Other.into()) };
+        restore_in_time(never, async || {
+            calls.push(start.elapsed());
+            if calls.len() == 1 {
+                tokio::time::sleep(Duration::from_secs(100)).await;
+            }
+            calls.len() < 3
+        })
+        .await;
+        let slow_end = Duration::from_millis(101_250);
+        let settle = Duration::from_millis(250);
+        assert_eq!(calls[1], slow_end + settle, "one waited");
+        assert_eq!(calls[2], Duration::from_secs(105) + settle, "and no more");
+    }
+
+    /// The device can end while no watch is open, and nothing may stay open after that.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_device_ends_the_pause() {
+        let socket = Arc::new(());
+        let opened = socket.clone();
+        let open = move |_| -> std::io::Result<TestWatch> {
+            let held = opened.clone();
+            Ok(Box::pin(async move {
+                let _open = held;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }))
+        };
+        let mut task = tokio::spawn(restore_with(open, async || true));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(Arc::strong_count(&socket), 2, "in the pause: only `open`");
+        task.abort();
+        assert!((&mut task).await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&socket), 1);
     }
 
     /// End-to-end through the REAL `NetmonSupervisor` actor and a REAL `ManualLinkMonitor`, driving
@@ -893,24 +1031,87 @@ mod tests {
 /// does not work.
 ///
 /// It sees every deletion from this call on, also before the future is polled. So call it before the
-/// rules go in.
+/// rules go in. While the watch is broken, it calls `restore` from time to time: see [`keep_watching`].
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) fn restore_deleted_rules<R: AsyncFnMut() -> bool>(
     restore: R,
 ) -> impl Future<Output = ()> + use<R> {
+    restore_with(system::deleted_rules, restore)
+}
+
+/// [`restore_deleted_rules`] with `open` to start a watch.
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+fn restore_with<O, W, R>(mut open: O, restore: R) -> impl Future<Output = ()> + use<O, W, R>
+where
+    O: FnMut(tokio::sync::mpsc::Sender<RuleHint>) -> std::io::Result<W>,
+    W: Future<Output = std::io::Result<()>>,
+    R: AsyncFnMut() -> bool,
+{
     // One waiting hint is enough: it covers everything before the next call.
-    let (tx, deleted) = tokio::sync::mpsc::channel(1);
-    let watching = system::deleted_rules(tx);
-    let watch = async {
-        let result = match watching {
-            Ok(watch) => watch.await,
-            Err(e) => Err(e),
+    let (tx, hints) = tokio::sync::mpsc::channel(1);
+    let first = open(tx.clone());
+    restore_while(keep_watching(first, open, tx), hints, restore)
+}
+
+/// Why the policy rules need a look.
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleHint {
+    /// Somebody deleted one, or the kernel dropped messages.
+    Deleted,
+    /// Nobody watched for a while, so one can be missing.
+    Unwatched,
+}
+
+/// Run the watch `current`, and after an error a new one from `open`, until nobody takes the hints.
+///
+/// The pause before each try grows from 1 s to 10 s, the interval at which Go polls the interfaces when
+/// it cannot subscribe (v1.106.8 `net/netmon/polling.go:59-80`). A watch that held for longer than that
+/// starts it again. After each try the rules are checked: a new watch does not see what went before it,
+/// and without one nothing else tells of a deletion.
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+async fn keep_watching<W: Future<Output = std::io::Result<()>>>(
+    mut current: std::io::Result<W>,
+    mut open: impl FnMut(tokio::sync::mpsc::Sender<RuleHint>) -> std::io::Result<W>,
+    hints: tokio::sync::mpsc::Sender<RuleHint>,
+) {
+    const FIRST: Duration = Duration::from_secs(1);
+    const LONGEST: Duration = Duration::from_secs(10);
+
+    let mut pause = FIRST;
+    // The last error in the log, so that each new one is there once.
+    let mut logged = None;
+    loop {
+        let error = match current {
+            Ok(watch) => {
+                let mut watch = std::pin::pin!(watch);
+                let result = match tokio::time::timeout(LONGEST, &mut watch).await {
+                    Ok(result) => result,
+                    Err(_held) => {
+                        pause = FIRST;
+                        if logged.take().is_some() {
+                            tracing::info!("watching for deleted policy rules again");
+                        }
+                        watch.await
+                    }
+                };
+                let Err(error) = result else { return };
+                error
+            }
+            Err(error) => error,
         };
-        if let Err(error) = result {
-            tracing::warn!(%error, "cannot see whether other programs delete the policy rules");
+        let reason = Some(error.to_string());
+        if logged != reason {
+            tracing::warn!(%error, "cannot see whether other programs delete the policy rules; checking them from time to time");
+            logged = reason;
         }
-    };
-    restore_while(watch, deleted, restore)
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST);
+        current = open(hints.clone());
+        // After the new watch is there, so that no deletion falls between the two. If a hint waits
+        // already, that one is enough.
+        let _one_waits = hints.try_send(RuleHint::Unwatched);
+    }
 }
 
 /// [`pace_restores`] beside the `watch` that sends the hints. It ends when `restore` returns `false`,
@@ -918,7 +1119,7 @@ pub(crate) fn restore_deleted_rules<R: AsyncFnMut() -> bool>(
 #[cfg(any(test, all(target_os = "linux", feature = "tun")))]
 async fn restore_while(
     watch: impl Future<Output = ()>,
-    hints: tokio::sync::mpsc::Receiver<()>,
+    hints: tokio::sync::mpsc::Receiver<RuleHint>,
     restore: impl AsyncFnMut() -> bool,
 ) {
     let watch = async {
@@ -936,7 +1137,7 @@ async fn restore_while(
 /// every 5 s, so that it does not fight with the other program at full speed.
 #[cfg(any(test, all(target_os = "linux", feature = "tun")))]
 async fn pace_restores(
-    mut deleted: tokio::sync::mpsc::Receiver<()>,
+    mut hints: tokio::sync::mpsc::Receiver<RuleHint>,
     mut restore: impl AsyncFnMut() -> bool,
 ) {
     const SETTLE: Duration = Duration::from_millis(250);
@@ -945,13 +1146,18 @@ async fn pace_restores(
 
     // When all of the free calls are there again.
     let mut full = tokio::time::Instant::now();
-    while deleted.recv().await.is_some() {
+    while let Some(hint) = hints.recv().await {
         let now = tokio::time::Instant::now();
         full = full.max(now) + EVERY;
         tokio::time::sleep((full - now).saturating_sub(EVERY * BURST) + SETTLE).await;
         // Those that came while waiting are part of this one.
-        while deleted.try_recv().is_ok() {}
-        tracing::warn!("policy rules were deleted; restoring them");
+        let mut deleted = hint == RuleHint::Deleted;
+        while let Ok(hint) = hints.try_recv() {
+            deleted |= hint == RuleHint::Deleted;
+        }
+        if deleted {
+            tracing::warn!("policy rules were deleted; restoring them");
+        }
         if !restore().await {
             return;
         }
@@ -1009,13 +1215,14 @@ mod system {
     ) -> io::Result<impl Future<Output = io::Result<()>>> {
         // No route payload becomes state. Even a truncated or multi-message
         // datagram can only schedule a fresh snapshot after the burst settles.
-        forward(open()?, tx, interesting)
+        forward(open()?, tx, (), interesting)
     }
 
-    /// Send a hint for each message on `fd` that is `wanted`.
-    fn forward(
+    /// Send `hint` for each message on `fd` that is `wanted`.
+    fn forward<T: Copy>(
         fd: OwnedFd,
-        tx: mpsc::Sender<()>,
+        tx: mpsc::Sender<T>,
+        hint: T,
         wanted: fn(&[u8]) -> bool,
     ) -> io::Result<impl Future<Output = io::Result<()>>> {
         // SAFETY: the nonblocking OwnedFd is moved into AsyncFd and its descriptor
@@ -1024,6 +1231,7 @@ mod system {
             .map_err(io::Error::other)?;
         Ok(async move {
             let mut buf = [0u8; 2048];
+            let mut dropped = false;
             loop {
                 let mut ready = socket.readable().await?;
                 let result = ready.try_io(|fd| {
@@ -1037,11 +1245,19 @@ mod system {
                         Ok(n as usize)
                     }
                 });
-                let Ok(n) = result else { continue };
+                let Ok(n) = result else {
+                    // The socket is empty. Up to here Linux dropped every new message after `ENOBUFS`,
+                    // without another error (`netlink_overrun` in net/netlink/af_netlink.c).
+                    if std::mem::take(&mut dropped) && tx.send(hint).await.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                };
                 let n = match n {
                     // The kernel dropped messages, and any of them can be a wanted one.
                     Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                        if tx.send(()).await.is_err() {
+                        dropped = true;
+                        if tx.send(hint).await.is_err() {
                             return Ok(());
                         }
                         continue;
@@ -1051,7 +1267,7 @@ mod system {
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                if wanted(&buf[..n]) && tx.send(()).await.is_err() {
+                if wanted(&buf[..n]) && tx.send(hint).await.is_err() {
                     return Ok(());
                 }
             }
@@ -1075,13 +1291,14 @@ mod system {
     /// has the same rules for IPv6.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     pub(super) fn deleted_rules(
-        tx: mpsc::Sender<()>,
-    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        tx: mpsc::Sender<super::RuleHint>,
+    ) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
         // `RTNLGRP_IPV6_RULE` is group 19. It has no `RTMGRP_` name.
         let ipv6_rules = 1 << (libc::RTNLGRP_IPV6_RULE - 1);
         forward(
             netlink(libc::RTMGRP_IPV4_RULE | ipv6_rules)?,
             tx,
+            super::RuleHint::Deleted,
             is_deleted_rule,
         )
     }
@@ -1520,6 +1737,94 @@ mod system {
                 // Without a watch it ends too, but restores nothing.
                 assert_eq!(restores, 1, "{family}");
             }
+        }
+
+        /// The first watch ends with an error, and the rule goes before the next one is open.
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        #[tokio::test]
+        #[ignore = "needs root"]
+        async fn root_a_rule_that_goes_while_the_watch_is_broken_comes_back() {
+            use ts_test_util::sh;
+
+            if !ts_test_util::in_new_netns(
+                "netmon::system::tests::root_a_rule_that_goes_while_the_watch_is_broken_comes_back",
+            ) {
+                return;
+            }
+            type Watch = std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>;
+            for family in ["-4", "-6"] {
+                let add = format!("ip {family} rule add pref 5270 table 52");
+                let del = format!("ip {family} rule del pref 5270");
+                let list = format!("ip {family} rule show pref 5270");
+                sh(&add);
+                let mut broken = true;
+                let mut restores = 0;
+                let open = |tx| -> io::Result<Watch> {
+                    if std::mem::take(&mut broken) {
+                        return Ok(Box::pin(async {
+                            Err(io::ErrorKind::ConnectionReset.into())
+                        }));
+                    }
+                    // Before the new socket is there, so only the check can find it.
+                    sh(&del);
+                    Ok(Box::pin(deleted_rules(tx)?))
+                };
+                let restored = super::super::restore_with(open, async || {
+                    assert!(sh(&list).trim().is_empty(), "{family}: nothing to restore");
+                    sh(&add);
+                    restores += 1;
+                    if restores == 1 {
+                        // The new watch must see this one.
+                        sh(&del);
+                    }
+                    restores < 2
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(10), restored)
+                    .await
+                    .expect(family);
+                assert!(!sh(&list).trim().is_empty(), "{family}");
+            }
+        }
+
+        /// Nobody reads the socket during a restore here, so other messages fill it and the kernel drops
+        /// the one about our rule.
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        #[tokio::test]
+        #[ignore = "needs root"]
+        async fn root_a_deletion_that_the_full_socket_dropped_counts() {
+            use ts_test_util::sh;
+
+            if !ts_test_util::in_new_netns(
+                "netmon::system::tests::root_a_deletion_that_the_full_socket_dropped_counts",
+            ) {
+                return;
+            }
+            let batch = std::env::temp_dir().join(format!("ts-rules-{}", std::process::id()));
+            let two = "rule add pref 99 table 99\nrule del pref 99\n";
+            std::fs::write(&batch, two.repeat(2000)).unwrap();
+            for family in ["-4", "-6"] {
+                let flood = format!("ip {family} -batch {}", batch.display());
+                let add = format!("ip {family} rule add pref 5270 table 52");
+                let del = format!("ip {family} rule del pref 5270");
+                let list = format!("ip {family} rule show pref 5270");
+                sh(&add);
+                let mut restores = 0;
+                let restored = super::super::restore_deleted_rules(async || {
+                    assert!(sh(&list).trim().is_empty(), "{family}: nothing to restore");
+                    sh(&add);
+                    restores += 1;
+                    if restores == 1 {
+                        sh(&flood);
+                        sh(&del);
+                    }
+                    restores < 2
+                });
+                sh(&del);
+                tokio::time::timeout(std::time::Duration::from_secs(20), restored)
+                    .await
+                    .expect(family);
+            }
+            std::fs::remove_file(&batch).unwrap();
         }
 
         /// The datagram that the kernel sent for `ip -4 rule del pref 5210`, cut to the priority and

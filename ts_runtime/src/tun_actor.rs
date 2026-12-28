@@ -3041,7 +3041,8 @@ impl TunActor {
                 let Some(actor) = actor.upgrade() else {
                     return false;
                 };
-                actor.tell(RulesDeleted).await.is_ok()
+                // Wait for the end of it: `ip` can hang, and the next ones must not wait in a line.
+                actor.ask(RulesDeleted).await.is_ok()
             })
         };
         if let Err(e) = self.start_host(host, device.name(), ctx.actor_ref().downgrade()) {
@@ -3144,12 +3145,12 @@ impl Message<crate::MajorLinkChange> for TunActor {
     }
 }
 
-/// Another program deleted policy rules of this device: put back what is missing (Go v1.106.8
-/// `wgengine/router/osrouter/router_linux.go:334-373`).
-#[cfg(target_os = "linux")]
+/// Another program deleted policy rules of this device, or can have done so while nobody watched: put
+/// back what is missing (Go v1.106.8 `wgengine/router/osrouter/router_linux.go:334-373`).
+#[cfg(any(target_os = "linux", test))]
 struct RulesDeleted;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl Message<RulesDeleted> for TunActor {
     type Reply = ();
 
@@ -8586,6 +8587,8 @@ pub(crate) mod tests {
             firewall_mode: &'static str,
             /// Calls of [`HostNet::restore_exit_routes`].
             restores: usize,
+            /// Changes of the host after [`HostNet::teardown`].
+            after_teardown: usize,
         }
 
         struct FakeHostNet {
@@ -8606,6 +8609,7 @@ pub(crate) mod tests {
 
             fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
                 let mut log = self.log.lock().unwrap();
+                log.after_teardown += log.teardowns;
                 log.route_calls.push(routes.clone());
                 log.v6_unaddressed = log.v6_off;
                 match log.route_results.pop_front() {
@@ -9864,6 +9868,50 @@ pub(crate) mod tests {
                 }
                 assert_eq!(registered(&log), magic_dns(), "rules: {rules}");
             }
+        }
+
+        /// Without its netlink socket, the node checks its rules every 10 s. If nothing is missing, that
+        /// must not reach the resolver of the host or fill the log.
+        #[tokio::test]
+        async fn a_check_of_the_rules_leaves_the_dns_settings_alone() {
+            let (actor, log, _keep) = start_with_dns(false).await;
+            let peer = super::tailnet_peer("peer", 3, "100.64.0.3", &[]);
+            actor.ask(peer_state_with(&[&peer])).await.unwrap();
+            let before = log.lock().unwrap().dns_calls.len();
+            assert!(before > 0);
+            let (_guard, messages) = ts_test_util::log_messages();
+            for _ in 0..3 {
+                actor.ask(super::super::RulesDeleted).await.unwrap();
+            }
+            let log = log.lock().unwrap();
+            assert_eq!((log.restores, log.dns_calls.len()), (3, before));
+            // A debug line, and only on macOS.
+            let mut messages = messages.lock().unwrap();
+            messages.retain(|message| message != "should_use_one_cgnat_route");
+            assert!(messages.is_empty(), "{messages:?}");
+        }
+
+        /// A stop takes the policy rules out. A check that waits then, or comes later, must not put them
+        /// back.
+        #[tokio::test]
+        async fn a_check_of_the_rules_does_not_outlive_the_stop() {
+            let (actor, log, _keep) = start_with_dns(false).await;
+            actor.ask(super::super::RulesDeleted).await.unwrap();
+            assert_eq!(log.lock().unwrap().restores, 1);
+            let applies = log.lock().unwrap().route_calls.len();
+            for _ in 0..3 {
+                actor.tell(super::super::RulesDeleted).await.unwrap();
+            }
+            TunActor::stop(&actor).await;
+            // The watch ends with this error.
+            assert!(actor.ask(super::super::RulesDeleted).await.is_err());
+            let log = log.lock().unwrap();
+            assert_eq!((log.teardowns, log.after_teardown), (1, 0));
+            assert_eq!(
+                log.route_calls.len(),
+                applies,
+                "the ones that waited are gone"
+            );
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947: on withdrawal,
