@@ -1058,9 +1058,14 @@ mod system {
     fn sweep_other_stores(used: Option<Backend>) {
         // A host can have the nf_tables variant for one family and the legacy one for the other.
         for family in Family::ALL {
-            // Without an answer, the other store can be the one with the new rules.
-            let Some(is_nft) = iptables_is_nft(family) else {
-                continue;
+            let is_nft = match used {
+                // Both stores then, so an iptables that hangs does not keep the rules of nft in.
+                None => false,
+                // Without an answer, the other store can be the one with the new rules.
+                Some(_) => match iptables_is_nft(family) {
+                    Some(is_nft) => is_nft,
+                    None => continue,
+                },
             };
             for backend in other_stores(used, is_nft) {
                 sweep(backend, family, &TABLES, used.is_some());
@@ -2908,6 +2913,21 @@ flush chain ip filter ts-input
             assert_eq!(hooks(), [1, 1]);
             assert!(late, "the caller has to know that it must try again");
             assert!(!nft.sweep_late());
+
+            // Without firewall management, the rules of nft go although ip6tables hangs.
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/works; mv {dir}/hangs {dir}/ip6tables"
+            ));
+            let mut off = Firewall::default();
+            process::change(process::REST_LIMIT, || {
+                off.apply(&with_mode(NetfilterMode::Off), true)
+            })
+            .unwrap();
+            assert_eq!(hooks(), [0, 0]);
+            assert!(off.sweep_late(), "ip6tables can still have some");
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/hangs; mv {dir}/works {dir}/ip6tables"
+            ));
         }
 
         // With legacy iptables the two backends hold separate rules, and the kernel applies both.
