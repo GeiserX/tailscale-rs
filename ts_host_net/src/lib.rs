@@ -297,6 +297,12 @@ impl HostNetError {
         )
     }
 
+    /// Whether a program was stopped because it did not end in time. It can still have done its work.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+
     /// Whether the runtime should schedule retries for this error.
     ///
     /// [`PartialFamily`](Self::PartialFamily) mostly lasts until somebody changes the host's

@@ -1,7 +1,9 @@
 //! Programs with a time limit. A program that hangs must not stop the node with it.
 
 use std::{
+    cell::RefCell,
     env,
+    ffi::{OsStr, OsString},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -19,6 +21,58 @@ pub(crate) const DNS_LIMIT: Duration = Duration::from_secs(5);
 /// For a program that has to undo a change whose time is over.
 pub(crate) const UNDO_LIMIT: Duration = Duration::from_secs(1);
 
+/// For one program after another one hung, and for all that is left to do with the one that did, in the
+/// same change of the host ([`change`]). Each route takes a program of its own, so with 10 s for each a
+/// change could take hours.
+pub(crate) const REST_LIMIT: Duration = Duration::from_secs(5);
+
+/// One [`change`] of the host.
+struct Change {
+    rest: Duration,
+    /// The programs that hung, and until when each can still run.
+    hung: Vec<(OsString, Instant)>,
+}
+
+thread_local! {
+    static CHANGE: RefCell<Option<Change>> = const { RefCell::new(None) };
+}
+
+/// Make one change of the host with `work`, which runs its programs with [`output`] on this thread.
+///
+/// As long as they end in time, a change can take as long as it needs. A program that hung has only
+/// `rest` for all of its other calls together, also to undo what was done. Then it does not start again,
+/// and each call fails with [`ErrorKind::TimedOut`] at once. The other programs go on, because a firewall
+/// that hangs must not keep the routes of an exit node out. They have at most `rest` for each call.
+pub(crate) fn change<T>(rest: Duration, work: impl FnOnce() -> T) -> T {
+    struct Before(Option<Change>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            CHANGE.set(self.0.take());
+        }
+    }
+    let hung = Vec::new();
+    let _before = Before(CHANGE.replace(Some(Change { rest, hung })));
+    work()
+}
+
+impl Change {
+    fn limit(&self, program: &OsStr, limit: Duration) -> Duration {
+        let own = self.hung.iter().find(|(name, _)| name == program);
+        match own {
+            Some((_, end)) => limit.min(end.saturating_duration_since(Instant::now())),
+            None if self.hung.is_empty() => limit,
+            None => limit.min(self.rest),
+        }
+    }
+
+    fn hangs(&mut self, program: &OsStr) {
+        if !self.hung.iter().any(|(name, _)| name == program) {
+            let end = Instant::now() + self.rest;
+            self.hung.push((program.to_owned(), end));
+        }
+    }
+}
+
 /// Run `command` with `input` and return what it printed. After `limit`, kill it and fail with
 /// [`ErrorKind::TimedOut`]. The program comes from an absolute directory, see [`absolute`].
 ///
@@ -27,8 +81,13 @@ pub(crate) const UNDO_LIMIT: Duration = Duration::from_secs(1);
 ///
 /// On Windows it has no input, and what it prints is lost.
 pub(crate) fn output(command: &mut Command, input: &str, limit: Duration) -> io::Result<Output> {
+    let name = command.get_program().to_owned();
+    let limit = CHANGE.with_borrow(|change| match change {
+        Some(change) => change.limit(&name, limit),
+        None => limit,
+    });
     let end = Instant::now() + limit;
-    let program = command.get_program().to_string_lossy();
+    let program = name.to_string_lossy();
     let late = io::Error::new(
         ErrorKind::TimedOut,
         format!("{program} did not end in time"),
@@ -60,6 +119,13 @@ pub(crate) fn output(command: &mut Command, input: &str, limit: Duration) -> io:
         child.kill().ok();
         // Not here: a program can be in a system call that it cannot leave yet.
         thread::Builder::new().spawn(move || child.wait()).ok();
+    }
+    if matches!(&result, Ok(None)) {
+        CHANGE.with_borrow_mut(|change| {
+            if let Some(change) = change {
+                change.hangs(&name);
+            }
+        });
     }
     result?.ok_or(late)
 }

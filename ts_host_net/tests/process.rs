@@ -156,3 +156,38 @@ fn nothing_starts_when_the_time_is_over() {
     let error = process::output(&mut Command::new("/no/such/program"), "", Duration::ZERO);
     assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
 }
+
+/// A change with many calls that all hang ends soon. Without that, each would take its whole limit. A
+/// program that works still does its part, also when the time of the other one is over.
+#[test]
+fn a_program_that_hung_has_a_short_time_for_the_rest() {
+    let start = Instant::now();
+    let hang = |limit| process::output(&mut shell("exec sleep 60"), "", limit);
+    let other = |time: &str| process::output(Command::new("sleep").arg(time), "", LONG);
+    let (rest, quick) = (Duration::from_secs(1), Duration::from_millis(200));
+    process::change(rest, || {
+        // Slow is not hung.
+        for _ in 0..3 {
+            let out = process::output(&mut shell("sleep 0.5"), "", LONG).unwrap();
+            assert!(out.status.success());
+        }
+        assert!(start.elapsed() > rest, "more than the time after a hang");
+        assert_eq!(hang(quick).unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(process::output(&mut shell("exit 0"), "", LONG).is_ok());
+        for _ in 0..20 {
+            assert_eq!(hang(LONG).unwrap_err().kind(), ErrorKind::TimedOut);
+        }
+        assert!(process::output(&mut shell("exit 0"), "", LONG).is_err());
+        for _ in 0..3 {
+            assert!(other("0.4").is_ok(), "not the one that hung");
+        }
+        let one = Instant::now();
+        assert_eq!(other("60").unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(one.elapsed() < LONG / 2, "at most `rest` for each call");
+    });
+    assert!(start.elapsed() < LONG);
+    // The next change starts afresh.
+    process::change(rest, || {
+        assert!(process::output(&mut shell("sleep 0.5"), "", LONG).is_ok());
+    });
+}
