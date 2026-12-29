@@ -109,6 +109,9 @@ pub(crate) struct Backend {
     /// Control accepted the explicit login, and no map came since. What is known of an expiry or a
     /// removal is from before that login.
     accepted: bool,
+    /// Control called the new key of the login under way expired too. The client goes on trying, but
+    /// nothing says that it can succeed.
+    new_key_expired: bool,
     /// Go ipn/ipnlocal/local.go:1954-1958,2002,7278-7284. A map 404 can
     /// arrive before the first self node and survives registration retries.
     node_removed: bool,
@@ -138,6 +141,7 @@ impl Backend {
             auth_url: None,
             login_events: None,
             accepted: false,
+            new_key_expired: false,
             node_removed: false,
             expiry: Expiry::Live,
             health,
@@ -160,12 +164,14 @@ impl Backend {
             Phase::Registered => match (self.expiry, &self.auth_url) {
                 // A URL does not override an automatic re-auth in flight: on a headless auth-key
                 // node nobody can visit it.
-                (Expiry::Pending(_), _) => DeviceState::Reauthenticating,
+                (Expiry::Pending(_), _) if !self.new_key_expired => DeviceState::Reauthenticating,
                 (_, Some((url, _))) => DeviceState::NeedsLogin(url.clone()),
                 (Expiry::Expired | Expiry::Spent, None) if self.renewing() => {
                     DeviceState::Reauthenticating
                 }
-                (Expiry::Expired | Expiry::Spent, None) => DeviceState::Expired,
+                (Expiry::Expired | Expiry::Pending(_) | Expiry::Spent, None) => {
+                    DeviceState::Expired
+                }
                 (Expiry::Live, None) if !self.mapped => DeviceState::Connecting,
                 (Expiry::Live, None) => DeviceState::Running,
             },
@@ -174,9 +180,10 @@ impl Backend {
 
     /// Whether a login that the program started is under way, or control took it and the map that
     /// shows its effect is still to come. Go's `tsnet.Server.Up` waits through both
-    /// (v1.106.8 `tsnet/tsnet.go:622-631`), so neither may show as a settled state.
+    /// (v1.106.8 `tsnet/tsnet.go:622-631`), so neither may show as a settled state. A login whose new
+    /// key control calls expired too is not under way in this sense.
     fn renewing(&self) -> bool {
-        self.login_events.is_some() || self.accepted
+        (self.login_events.is_some() && !self.new_key_expired) || self.accepted
     }
 
     /// Whether the tunnel is blocked: the self key expired, an automatic re-auth is under way, or
@@ -361,6 +368,7 @@ impl Backend {
         let (tx, rx) = watch::channel(None);
         self.login_events = Some(tx);
         self.accepted = false;
+        self.new_key_expired = false;
         if self.refused() {
             // The new login takes the place of the first registration that was refused.
             self.phase = Phase::Registering(None);
@@ -372,6 +380,14 @@ impl Backend {
     /// Accepted results only. Committed-key maps while a URL is pending are
     /// not a completed login (Go ipn/ipnlocal/local.go:2045-2048).
     pub(crate) fn login_event(&mut self, kind: &AuthKind) {
+        match kind {
+            AuthKind::Failed(failure) => {
+                // Another failure, such as one of the network, says nothing about the key.
+                self.new_key_expired |=
+                    RegistrationError::from(&*failure.error) == RegistrationError::KeyExpired;
+            }
+            _ => self.new_key_expired = false,
+        }
         let terminal = matches!(kind, AuthKind::Succeeded | AuthKind::Rejected(_));
         if terminal || matches!(kind, AuthKind::NeedsMachineApproval | AuthKind::UrlGone) {
             self.auth_url = None;
@@ -454,6 +470,7 @@ impl Backend {
 
     pub(crate) fn on_auto_login(&mut self, key: ts_keys::NodePublicKey) {
         self.expiry = Expiry::Pending(key);
+        self.new_key_expired = false;
         self.publish_if_modified();
     }
 
@@ -504,8 +521,8 @@ impl Backend {
 
     /// Log out: `submit` hands the logout under the next epoch to the client. Unless the
     /// queue is full, the epoch moves (the cell first) and no login goal is current any more.
-    /// The device state changes only during the first registration, which has failed for good:
-    /// nothing registers this device again, so whoever waits for it is told.
+    /// The first registration has failed for good then: nothing registers this device again, so
+    /// whoever waits for it is told. Whoever waits for a later login sees the state without it.
     pub(crate) fn logout<F>(
         &mut self,
         submit: impl FnOnce(Epoch) -> Result<F, SubmitError>,
@@ -532,10 +549,14 @@ impl Backend {
         self.current_login = None;
         self.login_events = None;
         self.accepted = false;
+        // The automatic login has ended too.
+        if matches!(self.expiry, Expiry::Pending(_)) {
+            self.expiry = Expiry::Spent;
+        }
         if self.registering() {
             self.phase = Phase::Failed(RegistrationError::LoggedOut);
-            self.publish_if_modified();
         }
+        self.publish_if_modified();
     }
 }
 
@@ -1178,6 +1199,90 @@ mod tests {
             b.on_self_node(None);
             assert_eq!(wait(), Some(Ok(())));
             assert!(!b.blocked());
+        }
+    }
+
+    /// A wait for a login goes on only while something can still end it: the login itself, a person, an
+    /// admin or the next map. `auto` is the login that the node starts by itself.
+    #[tokio::test]
+    async fn a_wait_for_a_login_ends_when_nothing_can_end_it() {
+        use ts_control::{Error, InternalErrorKind, Operation};
+        let failed = |error| {
+            let error = std::sync::Arc::new(error);
+            AuthKind::Failed(ts_control::AuthFailure { error })
+        };
+        let network = || failed(Error::NetworkError(Operation::Registration));
+        let key_expired = || {
+            failed(Error::Internal(
+                InternalErrorKind::NodeKeyExpired,
+                Operation::Registration,
+            ))
+        };
+        let expired = Some(Err(RegistrationError::KeyExpired));
+
+        for auto in [false, true] {
+            let login = |b: &mut Backend| {
+                if auto {
+                    b.on_auto_login(expired_key());
+                } else {
+                    drop(b.watch_login());
+                }
+            };
+            let node = || {
+                let (mut b, rx, _erx, _) = registered();
+                b.on_self_node(Some(expired_key()));
+                (b, rx)
+            };
+            let wait = |rx: &watch::Receiver<DeviceState>| {
+                use futures::FutureExt as _;
+                crate::device_state::wait_for_running(rx.clone(), None).now_or_never()
+            };
+
+            // Control calls the new key expired too. The client goes on, so a later try can help.
+            let (mut b, rx) = node();
+            login(&mut b);
+            b.login_event(&network());
+            assert_eq!(wait(&rx), None, "auto {auto}");
+            b.login_event(&key_expired());
+            assert_eq!(wait(&rx), expired, "auto {auto}");
+            b.login_event(&network());
+            assert_eq!(wait(&rx), expired, "auto {auto}");
+            b.login_event(&AuthKind::Succeeded);
+            assert_eq!(wait(&rx), None, "auto {auto}");
+            b.on_self_node(None);
+            assert_eq!(wait(&rx), Some(Ok(())), "auto {auto}");
+
+            // Another login begins anew.
+            let (mut b, rx) = node();
+            login(&mut b);
+            b.login_event(&key_expired());
+            drop(b.watch_login());
+            assert_eq!(wait(&rx), None, "auto {auto}");
+
+            // An admin, a new URL and a map after a lost connection can still come.
+            for kind in [AuthKind::NeedsMachineApproval, AuthKind::UrlGone] {
+                b.login_event(&kind);
+                assert_eq!(wait(&rx), None, "auto {auto} {kind:?}");
+            }
+            b.login_event(&AuthKind::Succeeded);
+            let lost = std::sync::Arc::new(Error::NetworkError(Operation::MapRequest));
+            b.on_poll_error(&StatusError::Poll(lost));
+            assert_eq!(wait(&rx), None, "auto {auto}");
+            b.on_self_node(None);
+            assert_eq!(wait(&rx), Some(Ok(())), "auto {auto}");
+
+            // A logout ends the login, before and after control took it.
+            for accepted in [false, true] {
+                let (mut b, rx) = node();
+                login(&mut b);
+                if accepted {
+                    b.login_event(&AuthKind::Succeeded);
+                }
+                assert_eq!(wait(&rx), None, "auto {auto} {accepted}");
+                assert!(matches!(b.logout(|_| Ok(())), LogoutStep::Submitted(())));
+                assert_eq!(wait(&rx), expired, "auto {auto} {accepted}");
+                assert!(b.blocked());
+            }
         }
     }
 
