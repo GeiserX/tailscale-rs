@@ -823,9 +823,9 @@ impl Backend {
             Self::Direct(direct) => direct
                 .is_ours()
                 .then_some("DNS settings in /etc/resolv.conf"),
-            Self::Debian(_) => {
-                Some("perhaps DNS settings in resolvconf and /etc/resolvconf/update-libc.d/tailscale")
-            }
+            Self::Debian(_) => Some(
+                "perhaps DNS settings in resolvconf and /etc/resolvconf/update-libc.d/tailscale",
+            ),
             Self::Openresolv(_) => Some("perhaps DNS settings in openresolv"),
         }
     }
