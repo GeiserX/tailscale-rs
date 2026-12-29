@@ -1142,7 +1142,8 @@ revision does not re-derive them.
   it on the same connection, once for each login, also at the first registration after a start
   (`on_login` in [`ts_control/src/tokio/client.rs`](ts_control/src/tokio/client.rs)). While Tailnet Lock
   is on, only an auth key that is signed for it (`--TL`) signs the new key; without one the login ends
-  with `TAILNET_LOCK_REFUSAL` and the new key is not sent. Go signs it
+  with `TAILNET_LOCK_REFUSAL`, or `TAILNET_LOCK_DEMAND` if control asked for the signature, and the
+  new key is not sent. Go signs it
   again with the old signature if control returned that one, and sends it unsigned if control only said
   that the key expired. The crypto it calls (`tka/sig.go`: `ResignNKS`,
   `maybeTrimRotationSignatureChain`) is ported as `ts_tka::resign_nks`. The outbound wire half is

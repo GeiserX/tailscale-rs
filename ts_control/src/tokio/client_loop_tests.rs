@@ -2721,7 +2721,7 @@ async fn signature_demand_ends_the_goal() {
     assert_eq!(first, reg(&b, Some(&a)));
     assert!(matches!(
         next_auth(&mut client).await,
-        AuthKind::Rejected(reason) if reason == TAILNET_LOCK_REFUSAL
+        AuthKind::Rejected(reason) if reason == TAILNET_LOCK_DEMAND
     ));
     assert_eq!(next_reg(&mut client).await, reg(&a, None), "A again");
     let rest = settled(&mut client).await;
@@ -4733,7 +4733,7 @@ async fn the_first_registration_makes_one_key_for_an_expired_one_and_none_for_a_
                 } else {
                     for _ in 0..4 {
                         let kind = next_auth(&mut client).await;
-                        let refused = AuthKind::Rejected(TAILNET_LOCK_REFUSAL.into());
+                        let refused = AuthKind::Rejected(TAILNET_LOCK_DEMAND.into());
                         assert_eq!(kind, refused, "{case}");
                         assert_eq!(next_reg(&mut client).await, reg(&key, None), "{case}");
                     }
@@ -4927,7 +4927,7 @@ async fn a_key_refused_during_a_followup_drops_the_login_url() {
         if new_key {
             assert!(is_expired_failure(&kind), "{kind:?}");
         } else {
-            assert_eq!(kind, AuthKind::Rejected(TAILNET_LOCK_REFUSAL.into()));
+            assert_eq!(kind, AuthKind::Rejected(TAILNET_LOCK_DEMAND.into()));
         }
         let mut seen = Vec::new();
         for _ in 0..4 {

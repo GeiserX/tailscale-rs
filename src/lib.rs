@@ -1580,9 +1580,10 @@ impl Device {
     /// removes the local chain from storage, and clears enforcement. The node keeps its keys and its
     /// address.
     ///
-    /// This works on a device that reports [`RegistrationError::TailnetLocked`], and its login then
-    /// goes on by itself. A stored chain that cannot be read is removed too. It has no StateID to
-    /// record, so a later sync may take the same lock again.
+    /// This works on a device that reports [`RegistrationError::TailnetLocked`], and the login of its
+    /// start then goes on by itself. If a [`login`](Device::login) was refused, call it again. A stored
+    /// chain that cannot be read is removed too. It has no StateID to record, so a later sync may take the
+    /// same lock again.
     ///
     /// # Errors
     /// [`std::io::ErrorKind::NotFound`] when Tailnet Lock is not active on this node;

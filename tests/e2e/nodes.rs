@@ -533,6 +533,51 @@ async fn a_refused_new_login_keeps_the_old_node_key() {
     );
 }
 
+/// A login of the program ends when a stored Tailnet Lock refuses it. Removing the lock does not bring
+/// that login back, so the device says so until the program logs in again. That login works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_works_again_when_the_lock_that_refused_it_is_gone() {
+    let net = Net::start().await;
+    let cache = std::env::temp_dir().join(format!("tsrs-login-lock-{}", std::process::id()));
+    std::fs::remove_dir_all(&cache).ok();
+    let mut config = net.config("a");
+    config.netmap_cache_dir = Some(cache.clone());
+    let auth_key = || Some("tskey-auth-test".to_owned());
+    let device = start_again(&net, &config, auth_key().as_deref()).await;
+    config.key_state = device.watch_key_state().borrow().clone();
+    device.shutdown(None).await;
+    let first = net.control.node("a");
+    store_chain(&cache, &stored_lock());
+
+    // Another refusal lets a login take the place of the first registration. That one ends with the
+    // same answer, so from then on nothing goes out unless the program asks for it.
+    net.control.refuse_logins("invalid key");
+    let device = Device::new(&config, auth_key()).await.unwrap();
+    let wait = async || within("an answer", device.wait_until_running(None)).await;
+    let rejected = RegistrationError::AuthRejected("invalid key".to_owned());
+    assert_eq!(wait().await, Err(rejected));
+    let refused = async || {
+        let mut login = device.login(LoginFlags::default()).await.unwrap();
+        let end = login.wait_for(|e| matches!(e, Some(LoginEvent::Rejected(_))));
+        within("the refusal", end).await.unwrap();
+    };
+    refused().await;
+    net.control.expire("a");
+    net.control.refuse_logins("");
+    refused().await;
+    assert_eq!(wait().await, Err(RegistrationError::TailnetLocked));
+
+    device.tka_force_local_disable().await.unwrap();
+    assert_eq!(wait().await, Err(RegistrationError::TailnetLocked));
+    device.login(LoginFlags::default()).await.unwrap();
+    assert_eq!(wait().await, Ok(()));
+    let second = net.control.node("a");
+    assert_ne!(second.key, first.key);
+    assert_eq!((second.id, &second.machine), (first.id, &first.machine));
+    device.shutdown(None).await;
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
 /// Tailnet Lock went off while the node was away, and its key expired. The node knows only its stored
 /// lock, so it sends no unsigned key and says why. A lock that it cannot read counts as one. Removing
 /// the stored lock is the way out: the login then goes on by itself, as the same machine.

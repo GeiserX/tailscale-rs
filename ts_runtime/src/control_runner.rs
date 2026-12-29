@@ -3274,6 +3274,15 @@ impl ControlRunner {
     /// A result of the client's first registration, which the client repeats until control
     /// authorizes this node.
     async fn on_first_auth(&mut self, kind: AuthKind) {
+        // The program can switch the lock off while the refusal is on its way. The next try goes
+        // through then, so the old answer counts no more.
+        if matches!(&kind, AuthKind::Rejected(reason) if reason == ts_control::TAILNET_LOCK_REFUSAL)
+            && self.backend.repeats_start()
+            && !self.rotation_locked()
+        {
+            tracing::debug!("the lock that held the login back is gone; the client tries again");
+            return;
+        }
         self.apply_first_auth(kind.clone()).await;
         // A program that replaced a refused first registration watches its own login. It hears of the
         // result after the state shows it, and of no URL that this node may not open.
