@@ -678,6 +678,7 @@ fn nothing_to_list(error: &HostNetError) -> bool {
     let why = error.to_string();
     [
         // The program is not installed.
+        crate::process::MISSING,
         "No such file or directory",
         // iptables: the kernel has no such table, or no iptables at all.
         "Table does not exist",
@@ -1961,8 +1962,8 @@ mod tests {
     #[test]
     #[tracing_test::traced_test]
     fn a_clean_up_that_cannot_read_a_table_gives_a_warning() {
-        struct Fails(&'static str);
-        impl Kernel for Fails {
+        struct Fails<'a>(&'a str);
+        impl Kernel for Fails<'_> {
             fn live(&self, _: Family, _: &str) -> Result<Live, HostNetError> {
                 Err(HostNetError::Route(self.0.into()))
             }
@@ -1970,7 +1971,7 @@ mod tests {
                 panic!("wrote without reading")
             }
         }
-        let clean_up = |why| {
+        let clean_up = |why: &str| {
             commit(
                 &Fails(why),
                 IPT.backend,
@@ -1983,7 +1984,10 @@ mod tests {
             .unwrap();
         };
         let warned = || logs_contain("WARN") && logs_contain("cannot read a netfilter table");
+        let mut missing = std::process::Command::new("ts-no-such-program");
+        let missing = crate::process::output(&mut missing, "", crate::process::LIMIT).unwrap_err();
         for nothing in [
+            &*format!("nft list ruleset: {missing}"),
             "nft list ruleset: No such file or directory (os error 2)",
             "iptables -t nat -S: iptables v1.8.10 (legacy): can't initialize iptables table `nat': \
              Table does not exist (do you need to insmod?)",
