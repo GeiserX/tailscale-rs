@@ -62,16 +62,22 @@ impl CacheDir {
     /// it does not verify, so it vouches for no peer, and the next sync with control replaces it. Both
     /// are new files, because somebody can still have the old ones open.
     pub fn secure(&self, dir: &Path) -> io::Result<()> {
+        let now = windows_acl::access(&self.folder)?;
+        // If the folder is private by now, another start did that while this one waited for the lock, and
+        // what is there is what that node wrote.
+        let planted =
+            now.others == Others::Write || (self.planted && now.others != Others::Nothing);
         // First while the folder still shows that others could write: if this process ends here, the
         // next one sees it too. Then again for what came in between.
-        if self.planted {
+        if planted {
             clean(dir, true)?;
         }
-        if !windows_acl::access(&self.folder)?.protected {
+        // A list of its own can let others in too.
+        if now.others != Others::Nothing || !now.protected {
             windows_acl::restrict(&self.folder)?;
         }
         windows_acl::ensure_private(&self.folder)?;
-        clean(dir, self.planted)
+        clean(dir, planted)
     }
 }
 
@@ -101,18 +107,20 @@ fn kind(name: &std::ffi::OsStr) -> Option<Kind> {
     if name == TKA_CHAIN_LOCK_FILE {
         return Some(Kind::Lock);
     }
-    let staged = |file: &str| {
-        name.strip_prefix(file)
-            .and_then(|rest| rest.strip_suffix(".tmp"))
-            .is_some_and(|middle| {
-                middle.is_empty()
-                    || middle.strip_prefix('.').is_some_and(|ids| {
-                        !ids.is_empty() && ids.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-                    })
-            })
+    // Only the exact names that a write uses for a file that is not complete yet. Any other name, such
+    // as `tka-chain.2026-12-29.tmp`, can be a copy that somebody made.
+    let stage_of_chain = || {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        name.strip_prefix(TKA_CHAIN_CACHE_FILE)
+            .and_then(|rest| rest.strip_prefix('.')?.strip_suffix(".tmp"))
+            .and_then(|ids| ids.split_once('-'))
+            .is_some_and(|(pid, n)| digits(pid) && digits(n))
     };
-    let disposable =
-        name == NETMAP_CACHE_FILE || staged(NETMAP_CACHE_FILE) || staged(TKA_CHAIN_CACHE_FILE);
+    let whole_stage = |file: &str| name.strip_prefix(file) == Some(".tmp");
+    let disposable = name == NETMAP_CACHE_FILE
+        || whole_stage(NETMAP_CACHE_FILE)
+        || whole_stage(TKA_CHAIN_CACHE_FILE)
+        || stage_of_chain();
     disposable.then_some(Kind::Disposable)
 }
 
@@ -398,6 +406,100 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// Only the names that a write uses count as files of the cache. A copy with a similar name keeps the
+    /// whole folder from being changed.
+    #[test]
+    fn a_copy_with_a_similar_name_is_not_removed() {
+        for ours in ["netmap.json.tmp", "tka-chain.tmp", STAGE] {
+            assert!(kind(ours.as_ref()) == Some(Kind::Disposable), "{ours}");
+        }
+        for name in [
+            "tka-chain.2026-12-29.tmp",
+            "tka-chain.20261229.tmp",
+            "tka-chain.12-.tmp",
+            "tka-chain.-3.tmp",
+            "tka-chain..tmp",
+            "netmap.json.12-3.tmp",
+            "netmap.json.1.tmp",
+        ] {
+            let dir = old_folder("similar", &EVERYONE_FULL);
+            fill(&dir);
+            std::fs::write(dir.join(name), b"mine").unwrap();
+            let error = CacheDir::open(&dir).unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+            assert_eq!(read(&dir, name).as_deref(), Some(&b"mine"[..]));
+            assert_eq!(
+                read(&dir, TKA_CHAIN_CACHE_FILE).as_deref(),
+                Some(&b"old"[..])
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A folder whose list does not come from its parent can let others in all the same.
+    #[test]
+    fn a_folder_with_its_own_list_that_lets_others_in_becomes_private() {
+        let dir = old_folder("own-list", &["/inheritance:d"]);
+        icacls(&dir, &EVERYONE_FULL);
+        fill(&dir);
+        let before = access(&dir);
+        assert!(before.protected);
+        assert_eq!(before.others, Others::Write);
+
+        secure(&dir).unwrap();
+
+        assert_private(&dir);
+        assert_eq!(read(&dir, NETMAP_CACHE_FILE), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two starts open the same old folder. The second one gets the lock when the first has made the
+    /// folder private and written its state, and keeps that state.
+    #[test]
+    fn a_start_that_waited_for_the_lock_keeps_what_the_first_one_wrote() {
+        let dir = old_folder("second-start", &EVERYONE_FULL);
+        fill(&dir);
+        let [first, second] = [(); 2].map(|()| CacheDir::open(&dir).unwrap());
+        first.secure(&dir).unwrap();
+        for name in [NETMAP_CACHE_FILE, TKA_CHAIN_CACHE_FILE] {
+            std::fs::write(dir.join(name), b"new").unwrap();
+        }
+        drop(first);
+
+        second.secure(&dir).unwrap();
+
+        for name in [NETMAP_CACHE_FILE, TKA_CHAIN_CACHE_FILE] {
+            assert_eq!(read(&dir, name).as_deref(), Some(&b"new"[..]), "{name}");
+        }
+        drop(second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The folder is private when the second start gets the lock, but others can still write to the files
+    /// in it. The second start does not use them.
+    #[test]
+    fn a_start_that_waited_for_the_lock_still_judges_each_file() {
+        let dir = old_folder("second-start-files", &EVERYONE_FULL);
+        fill(&dir);
+        let [first, second] = [(); 2].map(|()| CacheDir::open(&dir).unwrap());
+        first.secure(&dir).unwrap();
+        for name in [NETMAP_CACHE_FILE, TKA_CHAIN_CACHE_FILE] {
+            std::fs::write(dir.join(name), b"planted").unwrap();
+            icacls(&dir.join(name), &["/grant", "*S-1-1-0:M"]);
+            assert_eq!(access(&dir.join(name)).others, Others::Write, "{name}");
+        }
+        drop(first);
+        assert_private(&dir);
+
+        second.secure(&dir).unwrap();
+
+        assert_eq!(read(&dir, NETMAP_CACHE_FILE), None);
+        assert_eq!(read(&dir, TKA_CHAIN_CACHE_FILE).as_deref(), Some(&b""[..]));
+        assert_private(&dir.join(TKA_CHAIN_CACHE_FILE));
+        drop(second);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A file that is not of the cache is no problem while nobody else can reach the folder.
