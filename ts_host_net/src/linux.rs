@@ -1670,7 +1670,8 @@ mod imp {
         /// routes would stay out of the TUN until a restart.
         ///
         /// On failure the IPv4 rules stay, IPv6 routes stay out, and [`Self::name_ipv6_around_exit`] has
-        /// the apply tried again.
+        /// the apply tried again. The routes and rules of a crashed run stay too: without them, the
+        /// traffic of an exit node would go around the tunnel.
         fn add_v6_rules(&mut self, if_name: &str, ops: &impl IpOps) {
             if !self.v6_policy_routing(ops) {
                 return;
@@ -1684,9 +1685,6 @@ mod imp {
                     return self.v6_rules_failed(&e);
                 }
             }
-            for net in &left.tun {
-                self.installed_routes.record(if_name, *net);
-            }
             let v6 = Family::V6.index();
             if left.tun.is_empty() {
                 for (idx, argv) in policy_rules_del_argvs(Family::V6).iter().enumerate() {
@@ -1696,18 +1694,22 @@ mod imp {
                     self.rules_installed[v6][idx] = false;
                 }
             } else {
-                // The rules of the crashed run stay, as in [`Self::take_over`], and only the missing ones
-                // are added. Without them the traffic of an exit node would go around the tunnel.
+                // As in [`Self::take_over`], only the missing rules are added. A stop takes out all four.
                 self.rules_installed[v6] = [true; 4];
             }
             for (idx, argv) in policy_rules_add_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_add(argv) {
-                    // Of a crashed run it can be there all the same.
-                    self.rules_installed[v6][idx] = e.is_timeout() || !left.tun.is_empty();
-                    self.delete_family_rules(Family::V6, ops);
+                    if left.tun.is_empty() {
+                        self.rules_installed[v6][idx] = e.is_timeout();
+                        self.delete_family_rules(Family::V6, ops);
+                    }
                     return self.v6_rules_failed(&e);
                 }
                 self.rules_installed[v6][idx] = true;
+            }
+            // Only now does the apply delete those that it does not want.
+            for net in &left.tun {
+                self.installed_routes.record(if_name, *net);
             }
             self.families.push(Family::V6);
             self.v6_rules_failure = None;
@@ -6010,15 +6012,12 @@ mod tests {
     }
 
     /// The same after a crash: the routes and the rules that the earlier run left for IPv6 stay, so that
-    /// no traffic of the exit node goes around the tunnel. A failure still takes out all of the rules.
+    /// no traffic of the exit node goes around the tunnel. That is also so when the probe hangs or a rule
+    /// cannot be added. The next apply tries again.
     #[test]
     fn late_ipv6_after_a_crash_keeps_the_rules_that_are_there() {
-        for fail_rule_pref in [None, Some("5250")] {
-            let mut host = LinuxHostNet::new();
-            let v4 = FakeIp::default();
-            v4.policy.set(true);
-            host.apply_routes_with(&exit_routes(), false, &v4).unwrap();
-
+        let mut host = LinuxHostNet::new();
+        let fake = |fail_rule_pref| {
             let fake = FakeIp {
                 policy_v6: true,
                 fail_rule_pref,
@@ -6027,24 +6026,33 @@ mod tests {
                 ..FakeIp::default()
             };
             fake.policy.set(true);
-            let result = host.apply_routes_with(&exit_routes(), true, &fake);
-            let log = fake.take();
-            if fail_rule_pref.is_some() {
-                result.unwrap_err();
-                for argv in v6_rules("del") {
-                    assert!(log.contains(&argv), "{log:?}");
-                }
-                continue;
-            }
-            result.unwrap();
-            let mut want = vec!["probe -6".to_owned(), "inspect -6".to_owned()];
-            want.extend(v6_rules("add"));
-            assert_eq!(log, want);
-            host.teardown_routes_with(&fake);
-            let log = fake.take();
-            for argv in v6_rules("del") {
-                assert!(log.contains(&argv), "{log:?}");
-            }
+            fake
+        };
+        let v4 = FakeIp::default();
+        v4.policy.set(true);
+        host.apply_routes_with(&exit_routes(), false, &v4).unwrap();
+
+        let failing = fake(Some("5250"));
+        failing.probe_hangs.set(true);
+        host.apply_routes_with(&exit_routes(), true, &failing)
+            .unwrap_err();
+        assert!(failing.take().is_empty());
+        failing.probe_hangs.set(false);
+        host.apply_routes_with(&exit_routes(), true, &failing)
+            .unwrap_err();
+        let log = failing.take();
+        assert!(!log.iter().any(|call| call.contains("del")), "{log:?}");
+
+        let works = fake(None);
+        host.apply_routes_with(&exit_routes(), true, &works)
+            .unwrap();
+        let mut want = vec!["inspect -6".to_owned()];
+        want.extend(v6_rules("add"));
+        assert_eq!(works.take(), want);
+        host.teardown_routes_with(&works);
+        let log = works.take();
+        for argv in v6_rules("del") {
+            assert!(log.contains(&argv), "{log:?}");
         }
     }
 
