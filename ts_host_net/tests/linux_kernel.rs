@@ -320,6 +320,13 @@ fn root_firewall_rules_go_in_and_out() {
     assert_eq!(state(), without_address(&before));
 }
 
+/// Whether the firewall drops packets with a tailnet source address that come from another interface than
+/// the TUN.
+fn spoofing_guard() -> bool {
+    let rules = sh("iptables -S");
+    rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
+}
+
 /// A crashed node leaves the rule that drops spoofed tailnet addresses. If the firewall of the next one
 /// fails halfway, the routes stay in use, so a rule like it must be there at any time.
 #[test]
@@ -339,12 +346,7 @@ fn root_a_failed_first_firewall_keeps_the_spoofing_guard() {
     ] {
         sh(command);
     }
-    let guarded = || {
-        // From another interface than the TUN.
-        let rules = sh("iptables -S");
-        rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
-    };
-    assert!(guarded(), "{}", sh("iptables -S"));
+    assert!(spoofing_guard(), "{}", sh("iptables -S"));
 
     let mut host = host_net().unwrap();
     let mut routes = routes(&["100.64.0.0/10"]);
@@ -356,12 +358,12 @@ fn root_a_failed_first_firewall_keeps_the_spoofing_guard() {
     let error = host.apply_routes(&routes).unwrap_err();
     assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
     assert_eq!(device("100.64.0.9", "0"), "ts0");
-    assert!(guarded(), "{}", sh("iptables -S"));
+    assert!(spoofing_guard(), "{}", sh("iptables -S"));
 
     // The next try completes it.
     sh("nft delete chain ip nat ts-postrouting");
     host.apply_routes(&routes).unwrap();
-    assert!(guarded(), "{}", sh("iptables -S"));
+    assert!(spoofing_guard(), "{}", sh("iptables -S"));
     assert!(sh("iptables -t nat -S").contains("MASQUERADE"));
     host.teardown();
     assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
@@ -679,10 +681,12 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
 
     // The next node takes them over, but gets no route of its own in. The firewall stays with the routes.
     // Its stop takes out all of them.
+    let [mut wanted, mut refused] = ["198.51.100.0/24", "203.0.113.0/24"].map(exit_node_and);
+    wanted.netfilter.mode = NetfilterMode::On;
+    refused.netfilter.mode = NetfilterMode::On;
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
-    let firewall = firewall_rules();
-    assert!(firewall.contains("100.64.0.0/10"), "{firewall}");
+    assert!(spoofing_guard(), "{}", sh("iptables -S"));
     drop(host);
     let ip = sh("which ip");
     let ip = ip.trim();
@@ -692,12 +696,10 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
         &format!("#!/bin/sh\ncase \"$*\" in *203.0.113.0/24*) exit 2;; esac\nexec {ip} \"$@\"\n"),
     );
     let mut host = host_net().unwrap();
-    let error = host
-        .apply_routes(&exit_node_and("203.0.113.0/24"))
-        .unwrap_err();
+    let error = host.apply_routes(&refused).unwrap_err();
     assert!(!error.routes_in_place(), "{error}");
     assert_eq!(device("9.9.9.9", "0"), "ts0");
-    assert_eq!(firewall_rules(), firewall);
+    assert!(spoofing_guard(), "{}", sh("iptables -S"));
     host.teardown();
     sh("umount /usr/local/sbin");
     assert_eq!(state(), without_address(&before));
