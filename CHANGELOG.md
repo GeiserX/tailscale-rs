@@ -83,6 +83,13 @@ Record breaking or significant changes here. All dates are UTC.
 * **linux:** do not warn about old firewall rules when the program is missing ([708e15c](https://github.com/GeiserX/tailscale-rs/commit/708e15c85bb8e62b53d1e92d32d7856bab4cdb81))
 * **linux:** warn when old firewall rules could not be looked for ([7d35813](https://github.com/GeiserX/tailscale-rs/commit/7d358135a37cfbec200f0d1c4fe7b793f5bb2b89))
 
+<!-- changelog.d -->
+### Change details
+
+* **linux:** If a node starts and cannot read a firewall table to look for rules of an earlier node, the log
+  now has a warning. Before, only the debug log said so.
+<!-- /changelog.d -->
+
 ## [0.71.0](https://github.com/GeiserX/tailscale-rs/compare/v0.70.0...v0.71.0) (2026-12-29)
 
 
