@@ -19,8 +19,13 @@ longer logs in by itself when its node key expires, at its date or because an ad
   before. `Device::login` does not work on that device. Shut it down, call `Config::rotate_node_key()`, and
   make a new device from that config with an auth key. Save the new keys as you do for a new device.
 - A stored `ts_control::Config` without the field `reauth_on_expiry` changes too. Add the field to keep `true`.
-- The packages for C, Python and Elixir use the new default. They have no setting for it and no call to log
-  in. After an expiry, start with a new key file. The node then joins as a new machine.
+- C, Python and Elixir have the new option `reauth_on_expiry`: the last field of `ts_config`, and an option of
+  `connect`. Turn it on before the key expires, because these packages have no call to log in yet. After an
+  expiry without it, start with a new key file. The node then joins as a new machine.
+- For C, compile your code again with the new header. The size of `ts_config` stays the same, but the new
+  field is in bytes that an older program does not set. Zero the struct, and set the field to `true` or `false`.
+- `tsnet::Server` has the new default too, as in Go. In Rust, set the option with `Server::configure`. The
+  `Server` of the packages has no option for it.
 
 ### Files on Windows
 

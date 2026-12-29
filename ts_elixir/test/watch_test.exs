@@ -69,6 +69,18 @@ defmodule Tailscale.WatchTest do
     end
   end
 
+  test "reauth_on_expiry is an option" do
+    {_, url} = silent_control()
+
+    for value <- [true, false] do
+      assert {:ok, _} = Tailscale.connect(control_url: url, reauth_on_expiry: value)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Tailscale.connect(control_url: url, reauth_on_expiry: "yes")
+    end
+  end
+
   test "peerapi_port is an option" do
     {_, url} = silent_control()
 

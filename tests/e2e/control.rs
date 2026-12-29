@@ -43,7 +43,7 @@ pub struct Node {
     pub id: u64,
     /// The current node key, `nodekey:<hex>`.
     pub key: String,
-    machine: String,
+    pub machine: String,
     name: String,
     disco: Value,
     endpoints: Value,

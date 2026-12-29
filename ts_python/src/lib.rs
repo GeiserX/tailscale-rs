@@ -82,12 +82,17 @@ pub mod _internal {
     ///
     /// `auto_update_check` (bool, off by default) looks for a newer client version: `status()` then
     /// has the one control offers in `client_version`. Nothing is installed.
+    ///
+    /// `reauth_on_expiry` (bool, off by default): log in again with a new node key and the auth key when
+    /// the node key expires while the node runs. Without it, an expired node stays offline. With it,
+    /// the node also comes back after an admin expired its key, because it cannot tell the two apart.
+    /// The auth key must still be valid. The option has no effect at a start.
     #[pyfunction]
     #[pyo3(signature = (
         key_file_path=None, /, auth_key=None, *, control_server_url=None, hostname=None, tags=None, keys=None,
         accept_routes=None, exit_node=None, advertise_routes=None, advertise_exit_node=None,
         forward_tcp_ports=None, forward_udp_ports=None, forward_all_ports=None, forward_exit_egress=None,
-        auto_update_check=None, peerapi_port=None
+        auto_update_check=None, peerapi_port=None, reauth_on_expiry=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn connect(
@@ -108,6 +113,7 @@ pub mod _internal {
         forward_exit_egress: Option<bool>,
         auto_update_check: Option<bool>,
         peerapi_port: Option<u16>,
+        reauth_on_expiry: Option<bool>,
     ) -> PyFut<'_> {
         static TRACING_ONCE: Once = Once::new();
         TRACING_ONCE.call_once(|| {
@@ -145,10 +151,6 @@ pub mod _internal {
                 config.key_state = keys.try_into().map_err(|_| py_value_err("invalid keys"))?;
             }
 
-            if let Some(accept_routes) = accept_routes {
-                config.accept_routes = accept_routes;
-            }
-
             if let Some(exit_node) = exit_node {
                 // `ExitNodeSelector::from_str` is infallible (non-IP strings become MagicDNS
                 // names), matching the Go CLI's `--exit-node`.
@@ -163,10 +165,6 @@ pub mod _internal {
                     .map_err(py_value_err)?;
             }
 
-            if let Some(advertise_exit_node) = advertise_exit_node {
-                config.advertise_exit_node = advertise_exit_node;
-            }
-
             if let Some(forward_tcp_ports) = forward_tcp_ports {
                 config.forward_tcp_ports = forward_tcp_ports;
             }
@@ -175,17 +173,15 @@ pub mod _internal {
                 config.forward_udp_ports = forward_udp_ports;
             }
 
-            if let Some(forward_all_ports) = forward_all_ports {
-                config.forward_all_ports = forward_all_ports;
+            Switches {
+                accept_routes,
+                advertise_exit_node,
+                forward_all_ports,
+                forward_exit_egress,
+                auto_update_check,
+                reauth_on_expiry,
             }
-
-            if let Some(forward_exit_egress) = forward_exit_egress {
-                config.forward_exit_egress = forward_exit_egress;
-            }
-
-            if let Some(auto_update_check) = auto_update_check {
-                config.auto_update_check = auto_update_check;
-            }
+            .apply(&mut config);
 
             // Port 0 turns it off, as in the C API.
             config.peerapi_port = peerapi_port.filter(|&port| port != 0);
@@ -200,6 +196,32 @@ pub mod _internal {
                 key_writer: Mutex::new(key_writer),
             })
         })
+    }
+}
+
+/// The options of `connect` that are on or off. One that is not given keeps the engine's default.
+#[derive(Default)]
+struct Switches {
+    accept_routes: Option<bool>,
+    advertise_exit_node: Option<bool>,
+    forward_all_ports: Option<bool>,
+    forward_exit_egress: Option<bool>,
+    auto_update_check: Option<bool>,
+    reauth_on_expiry: Option<bool>,
+}
+
+impl Switches {
+    fn apply(self, config: &mut ts::Config) {
+        for (given, field) in [
+            (self.accept_routes, &mut config.accept_routes),
+            (self.advertise_exit_node, &mut config.advertise_exit_node),
+            (self.forward_all_ports, &mut config.forward_all_ports),
+            (self.forward_exit_egress, &mut config.forward_exit_egress),
+            (self.auto_update_check, &mut config.auto_update_check),
+            (self.reauth_on_expiry, &mut config.reauth_on_expiry),
+        ] {
+            *field = given.unwrap_or(*field);
+        }
     }
 }
 
@@ -1150,6 +1172,39 @@ fn py_value_err(e: impl ToString) -> PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every switch reaches its own field, and none is on without the caller.
+    #[test]
+    fn switches_reach_the_config() {
+        fn fields(config: &ts::Config) -> [bool; 6] {
+            [
+                config.accept_routes,
+                config.advertise_exit_node,
+                config.forward_all_ports,
+                config.forward_exit_egress,
+                config.auto_update_check,
+                config.reauth_on_expiry,
+            ]
+        }
+        let mut config = ts::Config::default();
+        Switches::default().apply(&mut config);
+        assert_eq!(fields(&config), [false; 6]);
+
+        for on in 0..6 {
+            let given = |i| Some(i == on);
+            let mut config = ts::Config::default();
+            Switches {
+                accept_routes: given(0),
+                advertise_exit_node: given(1),
+                forward_all_ports: given(2),
+                forward_exit_egress: given(3),
+                auto_update_check: given(4),
+                reauth_on_expiry: given(5),
+            }
+            .apply(&mut config);
+            assert_eq!(fields(&config), core::array::from_fn(|i| i == on));
+        }
+    }
 
     #[test]
     fn whois_addr_accepts_bare_ip() {
