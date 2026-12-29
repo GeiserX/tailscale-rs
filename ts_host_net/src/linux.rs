@@ -2180,13 +2180,14 @@ mod imp {
         let dump = String::from_utf8_lossy(stdout);
         let mut left = Leftovers::default();
         let mut foreign = Vec::new();
-        for route in read_routes(&dump) {
+        let routes = read_routes(&dump);
+        for route in &routes {
             let own = if route.kind == Some("throw") && route.value("proto") == Some(ROUTE_PROTO) {
                 let net = route.net(family);
                 net.map(|net| left.throws.push(net))
                     .ok_or_else(|| "its destination cannot be read".to_owned())
             } else {
-                own_tun_route(&route, family, if_name).map(|net| left.tun.push(net))
+                own_tun_route(route, family, if_name).map(|net| left.tun.push(net))
             };
             if let Err(reason) = own {
                 foreign.push((route, reason));
@@ -2195,7 +2196,12 @@ mod imp {
         let Some((route, reason)) = foreign.first() else {
             return Ok(left);
         };
-        let remove = route.remove_command(family).map_or_else(
+        // The kernel can keep several routes with one key (`ip route append`). A command for one of them can
+        // remove another one, so there is none then.
+        let same = |other: &&ShownRoute<'_>| other.key(family) == route.key(family);
+        let alone = routes.iter().filter(same).count() == 1;
+        let command = route.remove_command(family).filter(|_| alone);
+        let remove = command.map_or_else(
             || {
                 let flag = family.flag();
                 format!("look at it with `ip {flag} route show table 52` and remove it by hand")
@@ -2260,7 +2266,23 @@ mod imp {
             (net.addr().is_ipv6() == (family == Family::V6)).then_some(net)
         }
 
-        /// The command that removes this route and no other, if its words can go in a command.
+        /// What tells routes apart in one table: destination, source, type of service and metric. What
+        /// `ip` does not show has the default of the kernel. Only IPv6 routes can have a source, and only
+        /// IPv4 routes a type of service.
+        fn key(&self, family: Family) -> [&str; 3] {
+            let (key, default, metric) = match family {
+                Family::V4 => ("tos", "0", "0"),
+                Family::V6 => ("from", "all", "1024"),
+            };
+            let value = match self.value(key) {
+                None | Some("0x0" | "0x00" | "default" | "::/0") => default,
+                Some(value) => value,
+            };
+            [self.dst, value, self.value("metric").unwrap_or(metric)]
+        }
+
+        /// The command that removes this route, if its words can go in a command. It removes no other one if
+        /// no other one has the same [`Self::key`].
         fn remove_command(&self, family: Family) -> Option<String> {
             let mut argv = vec!["ip", family.flag(), "route", "del"];
             argv.extend(self.kind);
@@ -5069,6 +5091,66 @@ mod tests {
         let two = "throw 10.0.0.0/8\nthrow 10.0.0.0/9\n";
         let error = check(Family::V4, two).unwrap_err().to_string();
         assert!(error.contains("(1 more like this in the table)"), "{error}");
+        // `ip route append` adds a route with the destination and the metric of one of ours. A command for
+        // it can take ours, so there is none. With another metric it gets its command.
+        let hops = "proto 82 \n\tnexthop dev tun0 weight 1 \n\tnexthop dev tun1 weight 1 ";
+        let hops_v6 = "proto 82 metric 1024 pref medium\n\t\
+                       nexthop via fe80::1 dev tun0 weight 1 \n\tnexthop via fe80::2 dev tun1 weight 1 ";
+        for (family, ours, route, remove) in [
+            (
+                Family::V4,
+                v4,
+                "100.64.0.9 dev tun0 scope link".to_owned(),
+                None,
+            ),
+            (
+                Family::V4,
+                v4,
+                "100.64.0.9 tos 0x00 dev tun1 scope link metric 0".to_owned(),
+                None,
+            ),
+            (Family::V4, v4, format!("100.64.0.9 {hops}"), None),
+            (
+                Family::V4,
+                v4,
+                "100.64.0.9 dev tun0 scope link metric 7".to_owned(),
+                Some("`ip -4 route del 100.64.0.9 dev tun0 metric 7 table 52`"),
+            ),
+            (
+                Family::V4,
+                v4,
+                format!("100.64.0.9 metric 7 {hops}"),
+                Some("`ip -4 route del 100.64.0.9 proto 82 metric 7 table 52`"),
+            ),
+            (Family::V6, v6, "::/1 dev tun1 pref medium".to_owned(), None),
+            (
+                Family::V6,
+                v6,
+                "::/1 from default dev tun1 metric 1024 pref medium".to_owned(),
+                None,
+            ),
+            (Family::V6, v6, format!("::/1 {hops_v6}"), None),
+            (
+                Family::V6,
+                v6,
+                "::/1 dev tun0 metric 7 pref medium".to_owned(),
+                Some("`ip -6 route del ::/1 dev tun0 metric 7 table 52`"),
+            ),
+        ] {
+            let error = check(family, &format!("{ours}{route}\n"))
+                .unwrap_err()
+                .to_string();
+            match remove {
+                Some(remove) => assert!(error.contains(remove), "no {remove} in: {error}"),
+                None => {
+                    assert!(!error.contains("route del"), "{error}");
+                    assert!(
+                        error.contains("route show table 52` and remove it by hand"),
+                        "{error}"
+                    );
+                }
+            }
+        }
         // The name of an interface can hold almost anything. It must not get into a command.
         let odd = "10.0.0.0/8 dev a;`id` scope link\n";
         let error = check(Family::V4, odd).unwrap_err().to_string();

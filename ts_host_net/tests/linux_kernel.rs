@@ -324,7 +324,14 @@ fn root_firewall_rules_go_in_and_out() {
 /// the TUN.
 fn spoofing_guard() -> bool {
     let rules = sh("iptables -S");
-    rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
+    let mut rules = rules.lines();
+    let drops = |rule: &str| {
+        rule.starts_with("-A ts-input -s 100.64.0.0/10 ! -i ts0 ") && rule.ends_with("-j DROP")
+    };
+    rules
+        .clone()
+        .any(|rule| rule.starts_with("-A INPUT ") && rule.ends_with("-j ts-input"))
+        && rules.any(drops)
 }
 
 /// A crashed node leaves the rule that drops spoofed tailnet addresses. If the firewall of the next one
@@ -817,6 +824,27 @@ fn root_a_route_of_another_program_in_table_52_stays() {
         let (remove, _) = remove.unwrap_or_else(|| panic!("no command for {route}: {error}"));
         sh(remove);
         assert_eq!(state(), crashed, "{route}: {remove}");
+    }
+    // Next to one of ours with the same prefix and metric. A command can take ours then, so there is none.
+    let net = "198.51.100.0/24";
+    for (route, remove) in [
+        ("dev ts0", "dev ts0 proto boot"),
+        (
+            "proto 82 nexthop dev ts0 nexthop dev lan0",
+            "proto 82 nexthop dev ts0 nexthop dev lan0",
+        ),
+    ] {
+        sh(&format!("ip -4 route append {net} table 52 {route}"));
+        let mut host = host_net().unwrap();
+        let error = host.apply_routes(&wanted).unwrap_err().to_string();
+        host.teardown();
+        sh("ip addr add 100.64.0.1/32 dev ts0");
+        assert!(
+            error.contains(net) && !error.contains("route del"),
+            "{error}"
+        );
+        sh(&format!("ip -4 route del {net} table 52 {remove}"));
+        assert_eq!(state(), crashed, "{route}");
     }
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
