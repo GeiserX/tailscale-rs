@@ -1688,15 +1688,22 @@ mod imp {
                 self.installed_routes.record(if_name, *net);
             }
             let v6 = Family::V6.index();
-            for (idx, argv) in policy_rules_del_argvs(Family::V6).iter().enumerate() {
-                if let Err(e) = ops.rule_del(argv) {
-                    return self.v6_rules_failed(&e);
+            if left.tun.is_empty() {
+                for (idx, argv) in policy_rules_del_argvs(Family::V6).iter().enumerate() {
+                    if let Err(e) = ops.rule_del(argv) {
+                        return self.v6_rules_failed(&e);
+                    }
+                    self.rules_installed[v6][idx] = false;
                 }
-                self.rules_installed[v6][idx] = false;
+            } else {
+                // The rules of the crashed run stay, as in [`Self::take_over`], and only the missing ones
+                // are added. Without them the traffic of an exit node would go around the tunnel.
+                self.rules_installed[v6] = [true; 4];
             }
             for (idx, argv) in policy_rules_add_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_add(argv) {
-                    self.rules_installed[v6][idx] = e.is_timeout();
+                    // Of a crashed run it can be there all the same.
+                    self.rules_installed[v6][idx] = e.is_timeout() || !left.tun.is_empty();
                     self.delete_family_rules(Family::V6, ops);
                     return self.v6_rules_failed(&e);
                 }
@@ -2221,8 +2228,9 @@ mod imp {
             "throw",
             "nat",
         ];
-        const WITH_VALUE: [&'static str; 11] = [
-            "via", "dev", "proto", "scope", "metric", "pref", "src", "tos", "nhid", "error", "mtu",
+        const WITH_VALUE: [&'static str; 12] = [
+            "from", "via", "dev", "proto", "scope", "metric", "pref", "src", "tos", "nhid",
+            "error", "mtu",
         ];
 
         fn value(&self, key: &str) -> Option<&'a str> {
@@ -2250,7 +2258,11 @@ mod imp {
                 (None, true) => &[],
                 (None, false) => &["via", "dev"],
             };
-            for key in ["tos"].iter().chain(hop).chain(&["proto", "metric"]) {
+            for key in ["from", "tos"]
+                .iter()
+                .chain(hop)
+                .chain(&["proto", "metric"])
+            {
                 if let Some(value) = self.value(key) {
                     argv.extend([*key, value]);
                 }
@@ -5006,6 +5018,15 @@ mod tests {
             assert_eq!(error.contains(old), reason == old, "{error}");
             assert!(!error.contains("more like this"), "{error}");
         }
+        // IPv6 can have routes for one source only. One for every source can have the same destination.
+        let from = "fd00:9::/48 from fd00:8::/64 dev tun0 proto 82 metric 1024 pref medium\n";
+        let error = check(Family::V6, from).unwrap_err().to_string();
+        for part in [
+            "never sets `from fd00:8::/64`",
+            "`ip -6 route del fd00:9::/48 from fd00:8::/64 dev tun0 proto 82 metric 1024 table 52`",
+        ] {
+            assert!(error.contains(part), "no {part:?} in: {error}");
+        }
         let two = "throw 10.0.0.0/8\nthrow 10.0.0.0/9\n";
         let error = check(Family::V4, two).unwrap_err().to_string();
         assert!(error.contains("(1 more like this in the table)"), "{error}");
@@ -5985,6 +6006,45 @@ mod tests {
         let log = fake.take();
         for argv in v6_rules("del") {
             assert!(log.contains(&argv), "{log:?}");
+        }
+    }
+
+    /// The same after a crash: the routes and the rules that the earlier run left for IPv6 stay, so that
+    /// no traffic of the exit node goes around the tunnel. A failure still takes out all of the rules.
+    #[test]
+    fn late_ipv6_after_a_crash_keeps_the_rules_that_are_there() {
+        for fail_rule_pref in [None, Some("5250")] {
+            let mut host = LinuxHostNet::new();
+            let v4 = FakeIp::default();
+            v4.policy.set(true);
+            host.apply_routes_with(&exit_routes(), false, &v4).unwrap();
+
+            let fake = FakeIp {
+                policy_v6: true,
+                fail_rule_pref,
+                table_dump: b"::/1 dev tun0 proto 82 metric 1024 pref medium\n\
+                              8000::/1 dev tun0 proto 82 metric 1024 pref medium\n",
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            let result = host.apply_routes_with(&exit_routes(), true, &fake);
+            let log = fake.take();
+            if fail_rule_pref.is_some() {
+                result.unwrap_err();
+                for argv in v6_rules("del") {
+                    assert!(log.contains(&argv), "{log:?}");
+                }
+                continue;
+            }
+            result.unwrap();
+            let mut want = vec!["probe -6".to_owned(), "inspect -6".to_owned()];
+            want.extend(v6_rules("add"));
+            assert_eq!(log, want);
+            host.teardown_routes_with(&fake);
+            let log = fake.take();
+            for argv in v6_rules("del") {
+                assert!(log.contains(&argv), "{log:?}");
+            }
         }
     }
 
