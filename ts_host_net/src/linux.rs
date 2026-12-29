@@ -811,6 +811,9 @@ mod imp {
         policy_routing_v6: Option<bool>,
         /// Why the IPv6 rules are not in, as the log has it already.
         v6_rules_failure: Option<String>,
+        /// IPv6 routes of a crashed run on the TUN that stay while the IPv6 rules are not all in
+        /// ([`Self::add_v6_rules`]). An apply does not touch them, but a stop takes them out.
+        left_v6: Vec<IpNet>,
         /// Families whose rules this instance installs. Chosen when no rule is installed.
         families: Vec<Family>,
         /// Track each successful add, per family, until its delete succeeds,
@@ -845,6 +848,7 @@ mod imp {
                 policy_routing: None,
                 policy_routing_v6: None,
                 v6_rules_failure: None,
+                left_v6: Vec::new(),
                 families: Vec::new(),
                 rules_installed: [[false; 4]; 2],
                 recheck_rules: false,
@@ -1680,12 +1684,17 @@ mod imp {
                 Ok(left) => left,
                 Err(e) => return self.v6_rules_failed(&e),
             };
+            let v6 = Family::V6.index();
+            if !left.tun.is_empty() {
+                // As in [`Self::take_over`], only the missing rules are added. A stop takes out all four.
+                self.rules_installed[v6] = [true; 4];
+            }
+            self.left_v6.clone_from(&left.tun);
             for net in &left.throws {
                 if let Err(e) = ops.throw_del(net) {
                     return self.v6_rules_failed(&e);
                 }
             }
-            let v6 = Family::V6.index();
             if left.tun.is_empty() {
                 for (idx, argv) in policy_rules_del_argvs(Family::V6).iter().enumerate() {
                     if let Err(e) = ops.rule_del(argv) {
@@ -1693,9 +1702,6 @@ mod imp {
                     }
                     self.rules_installed[v6][idx] = false;
                 }
-            } else {
-                // As in [`Self::take_over`], only the missing rules are added. A stop takes out all four.
-                self.rules_installed[v6] = [true; 4];
             }
             for (idx, argv) in policy_rules_add_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_add(argv) {
@@ -1708,8 +1714,8 @@ mod imp {
                 self.rules_installed[v6][idx] = true;
             }
             // Only now does the apply delete those that it does not want.
-            for net in &left.tun {
-                self.installed_routes.record(if_name, *net);
+            for net in std::mem::take(&mut self.left_v6) {
+                self.installed_routes.record(if_name, net);
             }
             self.families.push(Family::V6);
             self.v6_rules_failure = None;
@@ -1815,6 +1821,11 @@ mod imp {
         pub(super) fn teardown_routes_with(&mut self, ops: &impl IpOps) {
             self.delete_rules(ops);
             let table = self.route_table();
+            if let Some((iface, _)) = &self.own_v4 {
+                for net in std::mem::take(&mut self.left_v6) {
+                    self.installed_routes.record(iface, net);
+                }
+            }
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
@@ -6028,7 +6039,6 @@ mod tests {
     /// cannot be added. The next apply tries again.
     #[test]
     fn late_ipv6_after_a_crash_keeps_the_rules_that_are_there() {
-        let mut host = LinuxHostNet::new();
         let fake = |fail_rule_pref| {
             let fake = FakeIp {
                 policy_v6: true,
@@ -6040,31 +6050,39 @@ mod tests {
             fake.policy.set(true);
             fake
         };
-        let v4 = FakeIp::default();
-        v4.policy.set(true);
-        host.apply_routes_with(&exit_routes(), false, &v4).unwrap();
+        for stops_after_failure in [false, true] {
+            let mut host = LinuxHostNet::new();
+            let v4 = FakeIp::default();
+            v4.policy.set(true);
+            host.apply_routes_with(&exit_routes(), false, &v4).unwrap();
 
-        let failing = fake(Some("5250"));
-        failing.probe_hangs.set(true);
-        host.apply_routes_with(&exit_routes(), true, &failing)
-            .unwrap_err();
-        assert!(failing.take().is_empty());
-        failing.probe_hangs.set(false);
-        host.apply_routes_with(&exit_routes(), true, &failing)
-            .unwrap_err();
-        let log = failing.take();
-        assert!(!log.iter().any(|call| call.contains("del")), "{log:?}");
+            let failing = fake(Some("5250"));
+            failing.probe_hangs.set(true);
+            host.apply_routes_with(&exit_routes(), true, &failing)
+                .unwrap_err();
+            assert!(failing.take().is_empty());
+            failing.probe_hangs.set(false);
+            host.apply_routes_with(&exit_routes(), true, &failing)
+                .unwrap_err();
+            let log = failing.take();
+            assert!(!log.iter().any(|call| call.contains("del")), "{log:?}");
 
-        let works = fake(None);
-        host.apply_routes_with(&exit_routes(), true, &works)
-            .unwrap();
-        let mut want = vec!["inspect -6".to_owned()];
-        want.extend(v6_rules("add"));
-        assert_eq!(works.take(), want);
-        host.teardown_routes_with(&works);
-        let log = works.take();
-        for argv in v6_rules("del") {
-            assert!(log.contains(&argv), "{log:?}");
+            let works = fake(None);
+            if !stops_after_failure {
+                host.apply_routes_with(&exit_routes(), true, &works)
+                    .unwrap();
+                let mut want = vec!["inspect -6".to_owned()];
+                want.extend(v6_rules("add"));
+                assert_eq!(works.take(), want);
+            }
+            host.teardown_routes_with(&works);
+            let log = works.take();
+            let mut gone = v6_rules("del");
+            gone.extend(["::/1", "8000::/1"].map(|net| format!("route-del tun0 {net} table 52")));
+            for call in gone {
+                assert!(log.contains(&call), "no {call} in: {log:?}");
+            }
+            assert_eq!(host.left_behind(), [""; 0]);
         }
     }
 
