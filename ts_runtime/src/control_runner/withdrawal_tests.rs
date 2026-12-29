@@ -1557,6 +1557,7 @@ async fn control_gets_the_ipv6_facts_and_the_firewall_mode() {
     let measured = |ipv6| crate::derp_latency::DerpLatencyMeasurement {
         measurement: Arc::default(),
         ipv6,
+        icmpv4: None,
     };
     let sent = async || rig.runner.ask(SentNetInfo).await.unwrap().0;
     let facts = |working, os_has| Some(ts_control::Ipv6Facts { working, os_has });
@@ -1589,6 +1590,29 @@ async fn control_gets_the_ipv6_facts_and_the_firewall_mode() {
         told.unwrap_or_else(|_| panic!("{mode} never reached control"));
     }
     assert_eq!(sent().await["OSHasIPv6"], false);
+}
+
+/// Go sends `WorkingICMPv4` after every report (`wgengine/magicsock/magicsock.go:1095`). Control gets
+/// nothing before the first one, and a measurement without a report changes nothing.
+#[tokio::test]
+async fn control_hears_about_icmp_after_every_report() {
+    let rig = Rig::start().await;
+    for (icmpv4, want) in [
+        (None, None),
+        (Some(false), Some(false)),
+        (Some(true), Some(true)),
+        (None, Some(true)),
+        (Some(false), Some(false)),
+    ] {
+        let measured = crate::derp_latency::DerpLatencyMeasurement {
+            measurement: Arc::default(),
+            ipv6: None,
+            icmpv4,
+        };
+        rig.runner.ask(measured).await.unwrap();
+        let info = rig.runner.ask(SentNetInfo).await.unwrap().0;
+        assert_eq!(info["WorkingICMPv4"].as_bool(), want, "{icmpv4:?}");
+    }
 }
 
 /// Go `setNetMapLocked` gives health the messages of every netmap, and none when a logout drops the

@@ -3,6 +3,14 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.72.1
+
+### Data that the node sends to the control server
+
+- `WorkingICMPv4` is new. It says whether a DERP server answered an ICMP ping in the last netcheck, as in Go.
+  `false` can also mean that the node sent no ping, because UDP works or because the program may not open a
+  raw socket.
+
 ## 0.72.0
 
 ### A node whose key expires stays offline

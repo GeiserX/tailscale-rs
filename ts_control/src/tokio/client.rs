@@ -91,6 +91,9 @@ pub(super) struct CarriedNodeState {
     /// What the last netcheck report said about IPv6 (Go `NetInfo.WorkingIPv6`/`OSHasIPv6`), set by
     /// `set_ipv6`.
     ipv6: Option<crate::Ipv6Facts>,
+    /// Whether a ping got an answer in the last netcheck report (Go `NetInfo.WorkingICMPv4`), set by
+    /// `set_working_icmpv4`.
+    working_icmpv4: Option<bool>,
     /// Which Linux firewall the node uses and why (Go `NetInfo.FirewallMode`), set by
     /// `set_firewall_mode`. Empty (nothing sent) until the node manages one.
     firewall_mode: &'static str,
@@ -278,6 +281,9 @@ impl CarriedNodeState {
             if let Some(v) = ipv6.working {
                 builder = builder.working_ipv6(v);
             }
+        }
+        if let Some(v) = self.working_icmpv4 {
+            builder = builder.working_icmpv4(v);
         }
         if !self.firewall_mode.is_empty() {
             builder = builder.firewall_mode(self.firewall_mode);
@@ -980,6 +986,17 @@ impl ControlHandle {
     pub fn set_ipv6(&self, facts: crate::Ipv6Facts) {
         self.carried
             .send_if_modified(|carried| carried.ipv6.replace(facts) != Some(facts));
+    }
+
+    /// Set whether a ping got an answer in the last netcheck report (Go `NetInfo.WorkingICMPv4`).
+    ///
+    /// Go sets it from every report (v1.106.8 `wgengine/magicsock/magicsock.go:1095`), and only an
+    /// answered ping makes it true (`net/netcheck/netcheck.go:1264`). So `false` also means that no ping
+    /// was sent, because UDP works or the process may not open a raw socket. Control gets nothing only
+    /// until the first report.
+    pub fn set_working_icmpv4(&self, working: bool) {
+        self.carried
+            .send_if_modified(|carried| carried.working_icmpv4.replace(working) != Some(working));
     }
 
     /// Set which Linux firewall this node uses and why (Go `NetInfo.FirewallMode`,
@@ -4011,15 +4028,18 @@ mod tests {
             ),
         ] {
             carried.ipv6 = ipv6;
+            carried.working_icmpv4 = ipv6.map(|f| f.os_has);
             carried.firewall_mode = firewall_mode;
             let json = register(&carried).await;
             let sent = &json["Hostinfo"]["NetInfo"];
             let text = |key| sent[key].as_str().unwrap_or_default();
             assert_eq!(sent["OSHasIPv6"].as_bool(), ipv6.map(|f| f.os_has));
             assert_eq!(sent["WorkingIPv6"].as_bool(), ipv6.and_then(|f| f.working));
+            assert_eq!(sent["WorkingICMPv4"].as_bool(), carried.working_icmpv4);
             assert_eq!(text("FirewallMode"), firewall_mode);
         }
         (carried.ipv6, carried.firewall_mode) = (None, "");
+        carried.working_icmpv4 = None;
         // The same NetInfo a map request built from `carried` sends.
         let map_request = carried.apply(MapRequestBuilder::new(&node_keys)).build();
         assert_eq!(

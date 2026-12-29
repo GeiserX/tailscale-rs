@@ -308,7 +308,7 @@ with the remaining API-surface gaps already tracked in `MIGRATION_STATUS.md` §3
 | `Port` pin equivalence nuance | PARTIAL | `tsr-reh3` |
 | ~~Per-peer `Status`/`WhoIs` `online` / `last_seen`~~ | PRESENT (kept and reported, corrected 2026-10-14) | `tsr-x72n` (closed in the tree) |
 | `WhoIsForIP` / `WhoIsForService` (VIP/service-scoped) | ABSENT | — |
-| `LocalClient.Netcheck` full `netcheck.Report` | PRESENT (`Device::run_netcheck`, `Device::last_netcheck_report`); the ICMP probe is missing | `tsr-dsjq` |
+| `LocalClient.Netcheck` full `netcheck.Report` | PRESENT (`Device::run_netcheck`, `Device::last_netcheck_report`) | `tsr-dsjq` |
 | Serve stored-state runtime + `ServeConfig` Go-wire-compat | PARTIAL (handlers ship; Go's `ipn.ServeConfig` wire shape since `50611ab`; deliberate refusals at `ts_control/src/serve/ipn.rs:386-394`) | `tsr-0xn` (closed) |
 | `ListenFunnel` public ingress relay leg | PARTIAL (external-blocked, Tailscale infra) | `tsr-am9.11` |
 | Multi-profile mgmt / `BugReport` / `DisconnectControl` | ABSENT | — |
