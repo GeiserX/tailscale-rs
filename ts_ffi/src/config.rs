@@ -113,7 +113,8 @@ pub struct config<'a> {
     ///
     /// Defaults to `false`: an expired node stays offline. With `true` the node also comes back after
     /// an admin expired its key, because it cannot tell the two apart. The login needs an auth token
-    /// that control still accepts. The option has no effect at a start.
+    /// that control still accepts. The option has no effect at a start: a node that starts with an
+    /// expired key always logs in again with a new one.
     pub reauth_on_expiry: bool,
 }
 

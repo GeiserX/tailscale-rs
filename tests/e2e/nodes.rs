@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use tailscale::{
     Config, Device, DeviceState, Error, LoginError, LoginEvent, LoginFlags, RegistrationError,
@@ -198,12 +199,12 @@ async fn a_rotated_node_key_reaches_the_peer() {
 }
 
 /// A node whose key expired stays offline by default, though it has an auth key. The program logs in
-/// again. After a restart with an expired key it needs a new device with a new node key.
+/// again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_node_waits_for_its_program() {
     let net = Net::start().await;
     let auth_key = || Some("tskey-auth-test".to_owned());
-    let mut config = net.config("a");
+    let config = net.config("a");
     let device = Device::new(&config, auth_key()).await.unwrap();
     within("the login", device.wait_until_running(None))
         .await
@@ -242,29 +243,246 @@ async fn an_expired_node_waits_for_its_program() {
     let second = net.control.node("a");
     assert_eq!(second.id, first.id);
     assert_ne!(second.key, first.key);
+    assert_eq!(device.ipv4_addr().await.unwrap(), address);
+}
 
-    // The next key expires while the program does not run.
+/// Wait for the login URL of `device`, and approve it as a person does.
+async fn visit(net: &Net, device: &Device) {
+    let mut state = device.watch_state();
+    let asks = state.wait_for(|s| matches!(s, DeviceState::NeedsLogin(_)));
+    let DeviceState::NeedsLogin(url) = within("a login URL", asks).await.unwrap().clone() else {
+        unreachable!()
+    };
+    net.control.visit(&url);
+}
+
+/// Start "a" with these keys, visit its login URL if it has no auth key, and wait until it runs.
+async fn start_again(net: &Net, config: &Config, auth_key: Option<&str>) -> Device {
+    let device = Device::new(config, auth_key.map(ToOwned::to_owned));
+    let device = device.await.unwrap();
+    if auth_key.is_none() {
+        visit(net, &device).await;
+    }
+    let running = async {
+        // A login URL ends the wait early, so ask again until the person was there.
+        while let Err(e) = device.wait_until_running(None).await {
+            assert!(matches!(e, RegistrationError::NeedsLogin(_)), "{e:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    within("the node", running).await;
+    device
+}
+
+/// A start with an expired key logs in with a new one, with the auth key or at a login URL, and the
+/// node stays the same machine (Go `doLoginOrRegen`, `control/controlclient/direct.go:539-550`). A
+/// crash after control took the new key and before the program stored it does not change that: the
+/// next start still has the old key and logs in again. The network map that is stored from before says
+/// that the key expired. It does not hold the node back, and its traffic flows again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_node_logs_in_again_at_its_start() {
+    let round = async |auth_key: Option<&str>| {
+        let net = Net::start().await;
+        let peer = net.join("b").await;
+        if auth_key.is_none() {
+            net.control.ask_for_visits();
+        }
+        let cache = format!("tsrs-relogin-{}-{}", std::process::id(), auth_key.is_some());
+        let cache = std::env::temp_dir().join(cache);
+        std::fs::remove_dir_all(&cache).ok();
+        let mut config = net.config("a");
+        config.netmap_cache_dir = Some(cache.clone());
+        let device = start_again(&net, &config, auth_key).await;
+        let first = net.control.node("a");
+        let address = device.ipv4_addr().await.unwrap();
+        net.control.expire("a");
+        let mut state = device.watch_state();
+        let expiry = state.wait_for(|s| matches!(s, DeviceState::Expired));
+        within("the expiry", expiry).await.unwrap();
+        config.key_state = device.watch_key_state().borrow().clone();
+        device.shutdown(None).await;
+
+        // The second round is the start after such a crash: it has the first key again.
+        let mut last = first.key.clone();
+        for (case, port) in [("a start", 80), ("a start after a crash", 81)] {
+            let device = start_again(&net, &config, auth_key).await;
+            let node = net.control.node("a");
+            assert_ne!(node.key, last, "{case}");
+            assert_eq!(node.id, first.id, "{case}");
+            assert_eq!(node.machine, first.machine, "{case}");
+            assert_eq!(node.replaced.as_deref(), Some(first.key.as_str()), "{case}");
+            assert_eq!(net.control.machines(), 2, "{case}");
+            assert_eq!(device.ipv4_addr().await.unwrap(), address, "{case}");
+            assert_eq!(*device.watch_state().borrow(), DeviceState::Running);
+            let (mut client, mut server) = connect(&device, &peer, port).await;
+            round_trip(&mut client, &mut server, case.as_bytes()).await;
+            // The program gets the new key to store.
+            let stored = device.watch_key_state().borrow().clone();
+            assert_eq!(stored.node_key.public_key().to_string(), node.key, "{case}");
+            last = node.key;
+            device.shutdown(None).await;
+        }
+        std::fs::remove_dir_all(cache).unwrap();
+    };
+    tokio::join!(round(Some("tskey-auth-test")), round(None));
+}
+
+/// Control refuses the login of an expired node at its start. The stored key stays the old one, and
+/// the program can log in on the same device: it has no auth key, so it gets a login URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_of_an_expired_node_can_be_repeated() {
+    let net = Net::start().await;
+    let mut config = net.config("a");
+    let device = start_again(&net, &config, Some("tskey-auth-test")).await;
     config.key_state = device.watch_key_state().borrow().clone();
     device.shutdown(None).await;
+    let first = net.control.node("a");
     net.control.expire("a");
-    let device = Device::new(&config, auth_key()).await.unwrap();
-    let refused = within("the refusal", device.wait_until_running(None)).await;
-    assert_eq!(refused, Err(RegistrationError::KeyExpired));
-    let login = device.login(LoginFlags::default()).await;
-    assert_eq!(login.err(), Some(LoginError::Starting));
-    device.shutdown(None).await;
 
-    config.rotate_node_key();
-    let device = Device::new(&config, auth_key()).await.unwrap();
-    within("the new device", device.wait_until_running(None))
-        .await
-        .unwrap();
-    let third = net.control.node("a");
-    assert_ne!(third.key, second.key);
-    // It is still the same machine, with the same address.
-    assert_eq!(third.id, first.id);
-    assert_eq!(third.machine, first.machine);
-    assert_eq!(device.ipv4_addr().await.unwrap(), address);
+    net.control.refuse_logins("invalid key");
+    let device = Device::new(&config, None).await.unwrap();
+    let refused = within("the refusal", device.wait_until_running(None)).await;
+    let reason = RegistrationError::AuthRejected("invalid key".to_owned());
+    assert_eq!(refused, Err(reason));
+    let stored = || device.watch_key_state().borrow().node_key.public_key();
+    assert_eq!(stored().to_string(), first.key);
+
+    let mut login = device.login(LoginFlags::default()).await.unwrap();
+    let end = login.wait_for(|e| matches!(e, Some(LoginEvent::Rejected(_))));
+    within("the second refusal", end).await.unwrap();
+    assert_eq!(stored().to_string(), first.key);
+
+    net.control.refuse_logins("");
+    net.control.ask_for_visits();
+    let mut login = device.start_login_interactive().await.unwrap();
+    let asks = login.wait_for(|e| matches!(e, Some(LoginEvent::Url(_))));
+    within("a login URL", asks).await.unwrap();
+    visit(&net, &device).await;
+    let end = login.wait_for(|e| matches!(e, Some(LoginEvent::Succeeded)));
+    within("the login", end).await.unwrap();
+    let mut state = device.watch_state();
+    let runs = state.wait_for(|s| matches!(s, DeviceState::Running));
+    within("the node", runs).await.unwrap();
+    let second = net.control.node("a");
+    assert_ne!(second.key, first.key);
+    assert_eq!(second.id, first.id);
+    assert_eq!(stored().to_string(), second.key);
+}
+
+/// A chain that a node with Tailnet Lock stores: one checkpoint that trusts one key.
+fn stored_lock() -> Vec<u8> {
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let key = ts_tka::AumKey {
+        kind: ts_tka::KeyKind::Ed25519,
+        votes: 1,
+        public: signer.verifying_key().to_bytes().to_vec(),
+        meta: Vec::new(),
+    };
+    let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]]).unwrap();
+    genesis.sign(&signer);
+    format!("ts-tka-chain-v1\n{}", STANDARD.encode(genesis.serialize())).into_bytes()
+}
+
+/// Put `chain` where the node keeps its Tailnet Lock in `cache`.
+fn store_chain(cache: &std::path::Path, chain: &[u8]) -> std::path::PathBuf {
+    let file = cache.join("tka-chain");
+    std::fs::write(&file, chain).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    file
+}
+
+/// Control refuses the auth key of a node whose node key is still good. A plain login then sends that
+/// same node key again (Go "Try refreshing the current key first", `direct.go:725-727`). So a stored
+/// Tailnet Lock does not hold it back: there is no new key to sign.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_after_a_refusal_keeps_a_good_node_key() {
+    let round = async |name: &str, chain: Option<Vec<u8>>| {
+        let net = Net::start().await;
+        let cache = format!("tsrs-good-key-{}-{name}", std::process::id());
+        let cache = std::env::temp_dir().join(cache);
+        std::fs::remove_dir_all(&cache).ok();
+        let mut config = net.config("a");
+        config.netmap_cache_dir = Some(cache.clone());
+        let device = start_again(&net, &config, Some("tskey-auth-test")).await;
+        config.key_state = device.watch_key_state().borrow().clone();
+        device.shutdown(None).await;
+        let first = net.control.node("a");
+        if let Some(chain) = chain {
+            store_chain(&cache, &chain);
+        }
+
+        net.control.refuse_logins("invalid key");
+        let device = Device::new(&config, None).await.unwrap();
+        let refused = within("the refusal", device.wait_until_running(None)).await;
+        let reason = RegistrationError::AuthRejected("invalid key".to_owned());
+        assert_eq!(refused, Err(reason), "{name}");
+
+        net.control.refuse_logins("");
+        let mut login = device.login(LoginFlags::default()).await.expect(name);
+        let end = login.wait_for(|e| matches!(e, Some(LoginEvent::Succeeded)));
+        within("the login", end).await.unwrap();
+        let second = net.control.node("a");
+        assert_eq!(second.key, first.key, "{name}");
+        assert_eq!(second.replaced, None, "{name}");
+        device.shutdown(None).await;
+        std::fs::remove_dir_all(cache).unwrap();
+    };
+    tokio::join!(round("plain", None), round("locked", Some(stored_lock())));
+}
+
+/// Tailnet Lock went off while the node was away, and its key expired. The node knows only its stored
+/// lock, so it sends no unsigned key and says why. A lock that it cannot read counts as one. Removing
+/// the stored lock is the way out: the login then goes on by itself, as the same machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_lock_holds_the_login_back_until_it_is_removed() {
+    let round = async |name: &str, chain: &[u8], readable: bool| {
+        let net = Net::start().await;
+        let cache = format!("tsrs-stored-lock-{}-{name}", std::process::id());
+        let cache = std::env::temp_dir().join(cache);
+        std::fs::remove_dir_all(&cache).ok();
+        let mut config = net.config("a");
+        config.netmap_cache_dir = Some(cache.clone());
+        let device = start_again(&net, &config, Some("tskey-auth-test")).await;
+        config.key_state = device.watch_key_state().borrow().clone();
+        device.shutdown(None).await;
+        let first = net.control.node("a");
+        net.control.expire("a");
+        let file = store_chain(&cache, chain);
+
+        let device = Device::new(&config, Some("tskey-auth-test".to_owned()));
+        let device = device.await.unwrap();
+        let refused = within("the refusal", device.wait_until_running(None)).await;
+        assert_eq!(refused, Err(RegistrationError::TailnetLocked), "{name}");
+        let login = device.login(LoginFlags::default()).await;
+        assert_eq!(login.err(), Some(LoginError::TailnetLocked), "{name}");
+        assert_eq!(net.control.node("a").key, first.key, "{name}");
+
+        device.tka_force_local_disable().await.unwrap();
+        assert!(!file.exists(), "{name}");
+        within("the node", device.wait_until_running(None))
+            .await
+            .unwrap();
+        let second = net.control.node("a");
+        assert_ne!(second.key, first.key, "{name}");
+        assert_eq!(second.id, first.id, "{name}");
+        assert_eq!(second.machine, first.machine, "{name}");
+        let stored = device.watch_key_state().borrow().clone();
+        assert_eq!(stored.node_key.public_key().to_string(), second.key);
+        // This node never takes that lock again. The damaged one has no name to refuse.
+        let refused_locks = stored.disallowed_tka_state_ids.len();
+        assert_eq!(refused_locks, usize::from(readable), "{name}");
+        device.shutdown(None).await;
+        std::fs::remove_dir_all(cache).unwrap();
+    };
+    let lock = stored_lock();
+    tokio::join!(
+        round("whole", &lock, true),
+        round("damaged", &lock[..lock.len() / 2], false)
+    );
 }
 
 /// When control goes away, the nodes keep talking. Then they come back to control by themselves

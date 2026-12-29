@@ -1549,7 +1549,12 @@ impl Device {
     ///
     /// Records `"{state_id1}:{state_id2}"` in [`PersistState::disallowed_tka_state_ids`](ts_keys::PersistState::disallowed_tka_state_ids)
     /// (published via [`watch_key_state`](Device::watch_key_state) so the embedder persists it),
-    /// removes the local chain from storage, and clears enforcement.
+    /// removes the local chain from storage, and clears enforcement. The node keeps its keys and its
+    /// address.
+    ///
+    /// This works on a device that reports [`RegistrationError::TailnetLocked`], and its login then
+    /// goes on by itself. A stored chain that cannot be read is removed too. It has no StateID to
+    /// record, so a later sync may take the same lock again.
     ///
     /// # Errors
     /// [`std::io::ErrorKind::NotFound`] when Tailnet Lock is not active on this node;
@@ -1816,8 +1821,8 @@ impl Device {
     /// Read the current [`LoginProgress`] value first, then await changes.
     /// A resumed [`LoginEvent::Url`] may already be available. See [`Self::login`]
     /// for completion and cancellation. During initial registration the
-    /// existing prompt is in [`Self::watch_state`] and this returns [`LoginError::Starting`],
-    /// also when control refused the start-up key as [expired](RegistrationError::KeyExpired).
+    /// existing prompt is in [`Self::watch_state`] and this returns [`LoginError::Starting`]. Once
+    /// that registration was refused, this starts a new login in its place.
     pub async fn start_login_interactive(&self) -> Result<LoginProgress, LoginError> {
         self.runtime.login(LoginFlags::INTERACTIVE, true).await
     }
@@ -2429,8 +2434,11 @@ impl Device {
     ///   keeps registering with backoff and reaches `Running` once control can be reached.
     /// - [`Control`](RegistrationError::Control): control answered with an error, for example an
     ///   HTTP 500. **Transient** like the one above.
-    /// - [`KeyExpired`](RegistrationError::KeyExpired): control says that the start-up key is no
-    ///   good; **permanent**. The error's own documentation says how to log in again.
+    /// - [`KeyExpired`](RegistrationError::KeyExpired): control refused the start-up key as expired,
+    ///   and the new one too; **permanent**.
+    /// - [`TailnetLocked`](RegistrationError::TailnetLocked): the start-up key expired, and Tailnet
+    ///   Lock needs a signature for a new one; **permanent**. The error's own documentation names
+    ///   the ways out.
     /// - [`LoggedOut`](RegistrationError::LoggedOut): [`logout`](Self::logout) was called before
     ///   control had authorized the node; **permanent**. Only a new device logs in again.
     /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits

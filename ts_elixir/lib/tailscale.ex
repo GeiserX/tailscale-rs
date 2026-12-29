@@ -84,7 +84,8 @@ defmodule Tailscale do
   - `reauth_on_expiry`: whether to log in again with a new node key and the `auth_key` when the node
     key expires while the node runs. Off when omitted: an expired node stays offline. With `true`,
     the node also comes back after an admin expired its key, because it cannot tell the two apart.
-    The auth key must still be valid. The option has no effect at a start.
+    The auth key must still be valid. The option has no effect at a start: a node that starts with an
+    expired key always logs in again with a new one.
   """
   @type options :: [
           auth_key: String.t(),

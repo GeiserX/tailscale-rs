@@ -370,6 +370,8 @@ ts_http_util.workspace = true
 # The exit node of `tests/e2e/exit_node.rs`, whose packets the test writes itself.
 etherparse = "0.19"
 ts_tunnel.workspace = true
+# The Tailnet Lock chain that a test of `tests/e2e/nodes.rs` stores for a node.
+ed25519-dalek = "2"
 zeroize.workspace = true
 
 # The `exit_node` example refuses a key file with more than one hard link.

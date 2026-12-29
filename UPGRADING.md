@@ -15,18 +15,36 @@ longer logs in by itself when its node key expires, at its date or because an ad
   also comes back after an admin expired its key. Or turn off key expiry for the node in the admin console.
 - To log in from a running program, call `Device::login(LoginFlags::default())`. It uses the auth key of the
   device. Without one it gives a login URL.
-- A program that starts with an expired key gets `RegistrationError::KeyExpired`, with either value and as
-  before. `Device::login` does not work on that device. Shut it down, call `Config::rotate_node_key()`, and
-  make a new device from that config with an auth key. Save the new keys as you do for a new device.
+- A start with an expired key logs in again, with either value. See the next section.
 - A stored `ts_control::Config` without the field `reauth_on_expiry` changes too. Add the field to keep `true`.
 - C, Python and Elixir have the new option `reauth_on_expiry`: the last field of `ts_config`, and an option of
-  `connect`. Turn it on before the key expires, because these packages have no call to log in yet. After an
-  expiry without it, start with a new key file. The node then joins as a new machine.
+  `connect`. These packages have no call to log in yet. After an expiry without the option, start the program
+  again with an auth key that is still valid. The node stays the same machine.
 - For C, compile your code again with the new header. The size of `ts_config` stays the same, but the new
   field is in bytes that an older program does not set. Zero the struct, and set the field to `true` or `false`.
 - `tsnet::Server` has the new default too, as in Go. In Rust, set the option with `Server::configure`. The
   `Server` type of the C, Python and Elixir packages has no such option. A program that needs it there uses the
   device type instead: `ts_init` with `ts_config` in C, and `connect` in Python and Elixir.
+
+### A start with an expired key logs in again
+
+A device that started with an expired node key got `RegistrationError::KeyExpired` and stayed offline. Now it
+makes a new node key and logs in, as Go does. With an auth key it does that at once. Without one it shows
+`DeviceState::NeedsLogin` with a login URL. The node keeps its machine key, its node ID and its address.
+
+- A restart with an auth key that is still valid brings an expired node back, also after an admin expired
+  its key. To keep a node out, revoke its auth key and delete the node on the server. Do both: a deleted
+  node joins again with an auth key that is still valid.
+- Save the new keys, as you do after any login: `Device::watch_key_state` shows them once control has accepted
+  the new key. The old ones are good enough for another login if the program ends before it saved them.
+- `Config::rotate_node_key()` is no longer needed for this.
+- `Device::login` works on a device whose first registration was refused. It returned `LoginError::Starting`.
+- With Tailnet Lock the new node key needs a signature, and this library cannot sign it with the old one yet.
+  The device then reports the new `RegistrationError::TailnetLocked` and sends no new key. It does the same if
+  it cannot read its stored lock. Use an auth key that is signed for Tailnet Lock.
+- If the tailnet no longer uses the lock, call `Device::tka_force_local_disable()` on that device. It removes
+  the stored lock from this node, and the login goes on by itself. The node keeps its identity, but it never
+  accepts that same lock again. The call now also removes a stored lock that cannot be read.
 
 ### Files on Windows
 

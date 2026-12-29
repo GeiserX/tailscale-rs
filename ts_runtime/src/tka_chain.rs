@@ -883,6 +883,8 @@ async fn store_verified(
 /// [`finish`](Self::finish) return.
 pub(crate) struct TkaAuthority {
     chain: ChainState,
+    /// Whether `chain` is [`ChainState::Unverifiable`], which only an adopted chain or a removal ends.
+    unreadable: watch::Sender<bool>,
     store: TkaChainStore,
     /// The running task and what it asks control for.
     task: Option<(AuthorityTask, SyncKind)>,
@@ -909,6 +911,7 @@ impl TkaAuthority {
     pub(crate) async fn open(store: TkaChainStore) -> Self {
         let chain = store.load().await;
         Self {
+            unreadable: watch::Sender::new(matches!(chain, ChainState::Unverifiable)),
             chain,
             store,
             task: None,
@@ -922,6 +925,12 @@ impl TkaAuthority {
     /// The chain this node holds.
     pub(crate) fn chain(&self) -> &ChainState {
         &self.chain
+    }
+
+    /// Whether a chain may be stored that this node cannot read or verify. Shared, so that the control
+    /// client asks for it when it needs it.
+    pub(crate) fn unreadable(&self) -> watch::Receiver<bool> {
+        self.unreadable.subscribe()
     }
 
     /// The profile lease the store holds; `None` in memory.
@@ -1126,6 +1135,7 @@ impl TkaAuthority {
     fn adopt(&mut self, synced: SyncedTka) -> AuthorityChange {
         let authority = synced.authority.clone();
         self.chain = ChainState::Verified(synced);
+        self.unreadable.send_replace(false);
         self.held_disable = false;
         self.disable_retry_at = None;
         AuthorityChange::Enforce(authority)
@@ -1143,6 +1153,7 @@ impl TkaAuthority {
             return None;
         }
         self.chain = ChainState::None;
+        self.unreadable.send_replace(false);
         if self.pending.as_ref().is_some_and(TkaStatus::is_enabled) {
             tracing::info!(
                 "control's disablement secret verifies, but control reports the lock on again; \
@@ -1201,6 +1212,7 @@ impl TkaAuthority {
     pub(crate) async fn force_local_disable(&mut self) -> Result<AuthorityChange, ChainStoreError> {
         self.store.remove().await?;
         self.chain = ChainState::None;
+        self.unreadable.send_replace(false);
         self.held_disable = false;
         self.disable_retry_at = None;
         self.pending = None;

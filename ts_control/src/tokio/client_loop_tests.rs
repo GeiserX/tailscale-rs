@@ -36,6 +36,8 @@ pub(super) struct Setup {
     /// The loop does the first registration ([`AsyncControlClient::start`]).
     pub(super) unregistered: bool,
     pub(super) auth_key: Option<&'static str>,
+    /// Whether Tailnet Lock is on, for the guard of the first registration.
+    pub(super) locked: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for Setup {
@@ -47,6 +49,7 @@ impl Default for Setup {
             cache: None,
             unregistered: false,
             auth_key: None,
+            locked: None,
         }
     }
 }
@@ -115,7 +118,10 @@ pub(super) fn start_waiting(
         netmap_cache: setup.cache,
     });
     if setup.unregistered {
-        client_loop.register_first();
+        let guard = setup
+            .locked
+            .map(|locked| RotationGuard(Arc::new(move || locked.load(Ordering::SeqCst))));
+        client_loop.register_first(guard);
     }
     Loop {
         handle,
@@ -2712,7 +2718,7 @@ async fn signature_demand_ends_the_goal() {
     assert_eq!(first, reg(&b, Some(&a)));
     assert!(matches!(
         next_auth(&mut client).await,
-        AuthKind::Rejected(reason) if reason == SIGNATURE_DEMAND
+        AuthKind::Rejected(reason) if reason == TAILNET_LOCK_REFUSAL
     ));
     assert_eq!(next_reg(&mut client).await, reg(&a, None), "A again");
     let rest = settled(&mut client).await;
@@ -3495,9 +3501,9 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
         })
         .await;
     let new: ts_keys::NodePublicKey = register["NodeKey"].as_str().unwrap().parse().unwrap();
-    // The first map status after the register, within one deadline: statuses without a map, the
-    // login result among them, carry no `Persist` and are skipped, and that map must already
-    // carry the new key.
+    // The first map status after the register, within one deadline, must already carry the new key,
+    // and so does the result of the login before it. Other statuses without a map carry no `Persist`.
+    let mut at_login = None;
     let deadline = tokio::time::Instant::now() + WAIT;
     let persist = loop {
         let st = tokio::time::timeout_at(deadline, client.statuses.recv())
@@ -3507,12 +3513,15 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
         if st.map.is_some() {
             break st.persist.expect("a map status carries a persist");
         }
-        assert!(
-            st.persist.is_none(),
-            "a status without a map carries no persist: {:?}",
-            st.auth
-        );
+        let accepted = st
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.kind == AuthKind::Succeeded);
+        assert_eq!(st.persist.is_some(), accepted, "{:?}", st.auth);
+        at_login = at_login.or(st.persist);
     };
+    let at_login = at_login.expect("the result of the login carries the key");
+    assert_eq!((at_login.node_key(), derived(&at_login)), (new, new));
     assert_eq!(persist.node_key(), new, "the registered key");
     assert_eq!(derived(&persist), new, "its secret derives that key");
     assert_eq!(persist.old_node_key, None, "control accepted it");
@@ -4693,30 +4702,38 @@ async fn a_logout_ends_the_first_registration() {
 }
 
 /// Go tells an expired key and a signature demand from success before it reads the URL or the
-/// authorization (`direct.go:536-547`, `:857-872`). The first registration reports each as its own
-/// failure, sends the same key again, and opens no map poll on it.
+/// authorization (`direct.go:539-550`, `:866-876`). After an expired key the first registration makes
+/// one new key C, sends it on the same connection, and keeps it for each retry. A signature demand is
+/// reported as Tailnet Lock's refusal, and the same key goes again. No map poll starts.
 #[tokio::test(start_paused = true)]
-async fn the_first_registration_refuses_an_expired_key_and_a_signature_demand() {
+async fn the_first_registration_makes_one_key_for_an_expired_one_and_none_for_a_signature_demand() {
     let url = "https://login.example/a";
     for authorized in [false, true] {
         for with_url in ["", url] {
             for signature in [None, Some("c2lnbmF0dXJl")] {
                 let answer = reply(authorized, with_url, signature.is_none(), signature, "");
                 let (mut client, key) =
-                    unregistered(script(0, &[answer.clone(), answer], 2, &[SELF_AND_PEER]));
+                    unregistered(script(0, &vec![answer; 4], 4, &[SELF_AND_PEER]));
                 let case = format!("{authorized} {with_url:?} {signature:?}");
-                for _ in 0..2 {
-                    let kind = next_auth(&mut client).await;
-                    match signature {
-                        None => assert!(is_expired_failure(&kind), "{case}: {kind:?}"),
-                        Some(_) => {
-                            assert_eq!(kind, AuthKind::Rejected(SIGNATURE_DEMAND.into()), "{case}")
-                        }
+                assert_eq!(next_reg(&mut client).await, reg(&key, None), "{case}");
+                // The fifth request is held, so nothing follows it.
+                if signature.is_none() {
+                    let second = next_reg(&mut client).await;
+                    assert_ne!(second.key, key, "{case}");
+                    assert_eq!(second, reg(&second.key, Some(&key)), "{case}");
+                    assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "{case}");
+                    for _ in 0..3 {
+                        let kind = next_auth(&mut client).await;
+                        assert!(is_expired_failure(&kind), "{case}: {kind:?}");
+                        assert_eq!(next_reg(&mut client).await, second, "{case}");
                     }
-                }
-                // The third request is held, so nothing follows it.
-                for _ in 0..3 {
-                    assert_eq!(next_reg(&mut client).await, reg(&key, None), "{case}");
+                } else {
+                    for _ in 0..4 {
+                        let kind = next_auth(&mut client).await;
+                        let refused = AuthKind::Rejected(TAILNET_LOCK_REFUSAL.into());
+                        assert_eq!(kind, refused, "{case}");
+                        assert_eq!(next_reg(&mut client).await, reg(&key, None), "{case}");
+                    }
                 }
                 let rest = settled(&mut client).await;
                 assert!(rest.is_empty(), "{case}: {rest:?}");
@@ -4725,32 +4742,143 @@ async fn the_first_registration_refuses_an_expired_key_and_a_signature_demand() 
     }
 }
 
-/// A login URL is of no use once control has refused the only key a first registration sends. The
-/// refusal is reported, and the next requests ask anew instead of following up the old URL.
+/// Go `doLoginOrRegen` (`direct.go:539-550`) at a start: control says that the key expired, and takes
+/// the new one, at once or after a visit to its URL. The result of the login already carries the new
+/// key, so a crash before the first map does not lose it. A login that is not finished carries none.
+#[tokio::test(start_paused = true)]
+async fn an_expired_key_is_replaced_at_the_first_registration() {
+    for answers in [vec![expired(), ok()], vec![expired(), at_url(false), ok()]] {
+        let visits = answers.len() == 3;
+        let (mut client, key) = unregistered(script(0, &answers, 99, &[SELF_AND_PEER]));
+        assert_eq!(next_reg(&mut client).await, reg(&key, None));
+        let second = next_reg(&mut client).await;
+        assert_eq!(second, reg(&second.key, Some(&key)));
+        let mut urls = 0;
+        let accepted = loop {
+            let st = client.next_status().await;
+            match st.auth.as_ref().map(|auth| &auth.kind) {
+                Some(AuthKind::Succeeded) => break st,
+                Some(AuthKind::Url(_)) => urls += 1,
+                other => assert!(other.is_none(), "{other:?}"),
+            }
+            assert!(st.persist.is_none(), "control has not taken the key yet");
+        };
+        assert_eq!(urls, usize::from(visits));
+        let shown = format!("{accepted:?}");
+        let persist = accepted.persist.expect("the key that control took");
+        // The message is fixed: a failure must not print the key either.
+        let secret = persist.private().private.to_string();
+        let digits = secret.rsplit(':').next().unwrap();
+        assert!(!shown.contains(digits), "the status prints the private key");
+        assert_eq!(persist.node_key().to_string(), second.key);
+        assert_eq!(persist.old_node_key, None);
+        let (poll, _) = client.next_request("/machine/map", |_| true).await;
+        assert_eq!(poll["NodeKey"], second.key.as_str());
+    }
+}
+
+/// While Tailnet Lock is on, the new key stays here and the login says why. Once the lock is off, the
+/// login goes on by itself with the key it made.
+#[tokio::test(start_paused = true)]
+async fn tailnet_lock_holds_a_new_key_back_at_the_first_registration() {
+    let locked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let keys = ts_keys::NodeState::generate();
+    let key = keys.node_keys.public.to_string();
+    let mut client = start_with(
+        Setup {
+            keys,
+            unregistered: true,
+            locked: Some(locked.clone()),
+            ..Default::default()
+        },
+        script(0, &[expired(), ok()], 99, &[]),
+    );
+    assert_eq!(next_reg(&mut client).await, reg(&key, None));
+    for _ in 0..3 {
+        let kind = next_auth(&mut client).await;
+        assert_eq!(kind, AuthKind::Rejected(TAILNET_LOCK_REFUSAL.into()));
+    }
+    let sent = drain_requests(&mut client);
+    assert!(sent.is_empty(), "{sent:?}");
+    locked.store(false, Ordering::SeqCst);
+    let second = next_reg(&mut client).await;
+    assert_ne!(second.key, key);
+    assert_eq!(second, reg(&second.key, Some(&key)));
+    while next_auth(&mut client).await != AuthKind::Succeeded {}
+}
+
+/// An auth key that is signed for Tailnet Lock signs the new node key (`direct.go:752-759`). So the
+/// lock holds nothing back, and a signature demand is answered with a new key too.
+#[tokio::test(start_paused = true)]
+async fn a_signed_auth_key_replaces_a_key_under_tailnet_lock() {
+    let auth_key = crate::tokio::register::GO_WRAPPED_AUTH_KEY;
+    assert!(signs_new_node_key(Some(auth_key)));
+    for plain in [
+        None,
+        Some("tskey-auth-k"),
+        Some("tskey-auth-k--TLnot-a-credential"),
+    ] {
+        assert!(!signs_new_node_key(plain), "{plain:?}");
+    }
+    for answer in [expired(), demand()] {
+        let keys = ts_keys::NodeState::generate();
+        let key = keys.node_keys.public.to_string();
+        let mut client = start_with(
+            Setup {
+                keys,
+                unregistered: true,
+                auth_key: Some(auth_key),
+                locked: Some(Arc::new(true.into())),
+                ..Default::default()
+            },
+            script(0, &[answer, ok()], 99, &[]),
+        );
+        assert_eq!(next_reg(&mut client).await, reg(&key, None));
+        let (second, _) = client.next_request("/machine/register", |_| true).await;
+        assert_eq!(second["OldNodeKey"], key.as_str());
+        assert_ne!(second["NodeKey"], key.as_str());
+        assert!(second["NodeKeySignature"].is_string(), "{second}");
+        assert_eq!(next_auth(&mut client).await, AuthKind::Succeeded);
+    }
+}
+
+/// A login URL is of no use once control has refused the key it was for. After an expired key the next
+/// request asks anew with a new key C, and after a signature demand with the same key.
 #[tokio::test(start_paused = true)]
 async fn a_key_refused_during_a_followup_drops_the_login_url() {
     const URL: &str = "https://login.example/a";
-    for refusal in [expired(), demand()] {
+    for (refusal, new_key) in [(expired(), true), (demand(), false)] {
         let answers = [at_url(false), refusal.clone(), refusal];
         let (mut client, key) = unregistered(script(0, &answers, 3, &[]));
         assert_eq!(
             next_auth(&mut client).await,
             AuthKind::Url(URL.parse().unwrap())
         );
-        for _ in 0..2 {
-            let kind = next_auth(&mut client).await;
-            assert!(
-                is_expired_failure(&kind) || kind == AuthKind::Rejected(SIGNATURE_DEMAND.into()),
-                "{kind:?}"
-            );
+        let kind = next_auth(&mut client).await;
+        if new_key {
+            assert!(is_expired_failure(&kind), "{kind:?}");
+        } else {
+            assert_eq!(kind, AuthKind::Rejected(TAILNET_LOCK_REFUSAL.into()));
         }
-        let mut followups = Vec::new();
+        let mut seen = Vec::new();
         for _ in 0..4 {
             let (json, _) = client.next_request("/machine/register", |_| true).await;
-            assert_eq!(as_reg(&json), reg(&key, None));
-            followups.push(json["Followup"].as_str().unwrap_or_default().to_owned());
+            let followup = json["Followup"].as_str().unwrap_or_default().to_owned();
+            seen.push((as_reg(&json), followup));
         }
-        assert_eq!(followups, ["", URL, "", ""]);
+        let old = || reg(&key, None);
+        assert_eq!(seen[0], (old(), String::new()));
+        assert_eq!(seen[1], (old(), URL.to_owned()));
+        let next = if new_key {
+            assert_ne!(seen[2].0.key, key);
+            reg(&seen[2].0.key, Some(&key))
+        } else {
+            old()
+        };
+        for later in &seen[2..] {
+            assert_eq!(later.0, next);
+            assert_eq!(later.1, "");
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 pub use audit_log::{AUDIT_LOG_TIMEOUT, AuditLogError, AuditLogInternalErrorKind, send_audit_log};
-pub use client::{AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError};
+pub use client::{
+    AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError, signs_new_node_key,
+};
 use connect::connect;
 pub(crate) use connect::{CONNECT_TIMEOUT, KEY_FETCH_TIMEOUT};
 pub use connect::{
@@ -35,6 +37,7 @@ pub use status::{
 // `set_dns` is a generic control RPC. It is exposed unconditionally because the `tailscale` facade
 // surfaces it as `Device::set_dns` (Go `LocalClient.SetDNS`), independent of the `acme` feature;
 // the (feature-gated) ACME DNS-01 engine is a second caller, not the only one.
+pub use register::TAILNET_LOCK_REFUSAL;
 pub use set_dns::{SetDnsError, SetDnsInternalErrorKind, set_dns};
 pub use ssh_action::{SshActionClient, fetch_ssh_action};
 pub use tka_mutation::{
