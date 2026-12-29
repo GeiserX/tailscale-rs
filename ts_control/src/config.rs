@@ -717,8 +717,8 @@ pub struct Config {
     /// Defaults to `false`, as in Go, also for a stored config without this field: an expired node
     /// is offline until the program logs in. With `true`, the node also comes back after an admin
     /// expired its key, because it cannot tell the two apart. The login needs an auth key that
-    /// control still accepts. It does not happen while Tailnet Lock is enforced, because the new key
-    /// would be unsigned, and there is one login for each expiry.
+    /// control still accepts. While Tailnet Lock is enforced, it needs an auth key that is signed for
+    /// the lock, because the new key would be unsigned. There is one login for each expiry.
     ///
     /// Like the client-preference fields, this is **not read inside `ts_control`**: it is carried for
     /// transport only and consulted by the runtime's self-node expiry handler.
