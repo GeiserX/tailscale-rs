@@ -1204,7 +1204,8 @@ async fn explicit_login_owns_its_results_even_if_the_committed_key_expires() {
     let next = rig.runner.ask(CurrentLogin).await.unwrap().0;
     assert_ne!(goal, next);
     tokio::time::advance(Duration::from_secs(71)).await;
-    rig.state(DeviceState::Expired).await;
+    // The login goes on, so the expiry is no settled state yet.
+    rig.state(DeviceState::Reauthenticating).await;
     assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, next);
     rig.auth(next, AuthKind::NeedsMachineApproval).await;
     assert_eq!(
@@ -1214,6 +1215,7 @@ async fn explicit_login_owns_its_results_even_if_the_committed_key_expires() {
     let rejection = AuthKind::Rejected("denied".into());
     rig.auth(next, rejection.clone()).await;
     assert_eq!(*second.borrow_and_update(), Some(rejection));
+    rig.state(DeviceState::Expired).await;
     assert!(second.changed().await.is_err());
     rig.map(E0, Some(at(60)), &[]).await;
     assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, next);
