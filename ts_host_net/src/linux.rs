@@ -2223,7 +2223,7 @@ mod imp {
         dst: &'a str,
         /// Each attribute with its value, in the order of the dump. A word that is not in
         /// [`Self::WITH_VALUE`] has none.
-        attrs: Vec<(&'a str, &'a str)>,
+        attrs: Vec<(&'a str, String)>,
         /// Whether the route has next hops on lines of their own.
         multipath: bool,
     }
@@ -2246,8 +2246,9 @@ mod imp {
             "error", "mtu",
         ];
 
-        fn value(&self, key: &str) -> Option<&'a str> {
-            self.attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        fn value(&self, key: &str) -> Option<&str> {
+            let attr = self.attrs.iter().find(|(k, _)| *k == key);
+            attr.map(|(_, value)| &**value)
         }
 
         /// The destination, without `default`, which this node never installs in one piece.
@@ -2277,7 +2278,8 @@ mod imp {
                 .chain(&["proto", "metric"])
             {
                 if let Some(value) = self.value(key) {
-                    argv.extend([*key, value]);
+                    argv.push(key);
+                    argv.extend(value.split(' '));
                 }
             }
             argv.extend(["table", TAILSCALE_ROUTE_TABLE]);
@@ -2308,7 +2310,14 @@ mod imp {
             let mut attrs = Vec::new();
             while let Some(key) = words.next() {
                 let with_value = ShownRoute::WITH_VALUE.contains(&key);
-                let value = words.next_if(|_| with_value).unwrap_or_default();
+                let mut value = words.next_if(|_| with_value).unwrap_or_default().to_owned();
+                // `via inet6 <address>`: an IPv4 route can have an IPv6 next hop.
+                if key == "via"
+                    && matches!(&*value, "inet" | "inet6")
+                    && let Some(address) = words.next()
+                {
+                    value = format!("{value} {address}");
+                }
                 attrs.push((key, value));
             }
             routes.push(ShownRoute {
@@ -2363,10 +2372,10 @@ mod imp {
         for (key, value) in &route.attrs {
             let ours = match *key {
                 "dev" | "proto" => true,
-                "scope" => *value == "link",
+                "scope" => value == "link",
                 // The kernel gives this metric to an IPv6 route that names none.
-                "metric" => family == Family::V6 && *value == "1024",
-                "pref" => *value == "medium",
+                "metric" => family == Family::V6 && value == "1024",
+                "pref" => value == "medium",
                 // The interface has no node at the moment.
                 "linkdown" | "dead" => true,
                 _ => false,
@@ -5021,6 +5030,11 @@ mod tests {
                 "throw 10.0.0.0/8",
                 "no protocol number",
                 "ip -4 route del throw 10.0.0.0/8 table 52",
+            ),
+            (
+                "10.0.0.0/8 via inet6 fe80::1 dev tun0 proto 82",
+                "never sets `via inet6 fe80::1`",
+                "ip -4 route del 10.0.0.0/8 via inet6 fe80::1 dev tun0 proto 82 table 52",
             ),
             (
                 "default dev tun0 proto 82 scope link",
