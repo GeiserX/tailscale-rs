@@ -711,22 +711,18 @@ pub struct Config {
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,
 
-    /// Whether to automatically re-authenticate (rotate the node key + re-register with the stored
-    /// auth key, Go `doLogin`) when control reports this node's node key has expired, instead of
-    /// going terminally offline.
+    /// Whether the node logs in again by itself, with a new node key and the stored auth key, when
+    /// its node key expires while it runs.
     ///
-    /// Defaults to `true`: an auth-key-registered node whose key expires recovers itself without
-    /// human intervention — the common reusable-auth-key case (a persistent exit node / subnet
-    /// router) self-heals. Set to `false` for the most conservative posture (the historical behavior:
-    /// an expired key surfaces the terminal "expired" state and the node stays offline until
-    /// re-paired). Auto-reauth is additionally gated at runtime on a usable auth key being retained
-    /// and Tailnet Lock NOT being enforced (a rotation on a locked tailnet would install an unsigned
-    /// key). Only one login is submitted per expiry. A one-shot auth key (already consumed by the first
-    /// registration) cannot re-register and degrades to the terminal state regardless of this flag.
+    /// Defaults to `false`, as in Go, also for a stored config without this field: an expired node
+    /// is offline until the program logs in. With `true`, the node also comes back after an admin
+    /// expired its key, because it cannot tell the two apart. The login needs an auth key that
+    /// control still accepts. It does not happen while Tailnet Lock is enforced, because the new key
+    /// would be unsigned, and there is one login for each expiry.
     ///
     /// Like the client-preference fields, this is **not read inside `ts_control`**: it is carried for
     /// transport only and consulted by the runtime's self-node expiry handler.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub reauth_on_expiry: bool,
 
     /// Allow fetching the control server's machine public key (`GET /key`) over plain **http** when
@@ -1174,7 +1170,7 @@ impl Default for Config {
             #[cfg(feature = "async_tokio")]
             cert_cache: None,
             c2n_state: None,
-            reauth_on_expiry: default_true(),
+            reauth_on_expiry: false,
             allow_http_key_fetch: false,
         }
     }
@@ -1502,6 +1498,14 @@ mod tests {
         // A config that predates the field still registers ephemeral.
         let cfg: Config = serde_json::from_str(r#"{"server_url":"https://example.com/"}"#).unwrap();
         assert!(cfg.ephemeral);
+    }
+
+    /// No login without a user, also with a config that was stored without the field.
+    #[test]
+    fn no_automatic_login_at_expiry_by_default() {
+        assert!(!Config::default().reauth_on_expiry);
+        let cfg: Config = serde_json::from_str(r#"{"server_url":"https://example.com/"}"#).unwrap();
+        assert!(!cfg.reauth_on_expiry);
     }
 
     #[test]

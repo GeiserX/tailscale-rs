@@ -88,7 +88,7 @@ The full program, the dependency lines and the plain `Device` API without the fa
 - Direct connections through NAT traversal (STUN, Disco, `CallMeMaybe`), falling back to DERP relays.
 - MagicDNS and split DNS, fail-closed by default.
 - Using subnet routers and exit nodes (opt-in), including recursive DNS through an exit node, with the exit node changeable at runtime.
-- Automatic node-key rotation and reauthentication on key expiry on unlocked tailnets when a usable auth key is retained.
+- Automatic login with a new node key when the key expires (opt-in), on unlocked tailnets with a usable auth key.
 - Tailscale Serve handlers, and Tailnet Lock peer signature enforcement (partial).
 - Peer relays, as a client and as a server (the server is off by default).
 - HTTPS certificates that renew while a TLS listener runs (feature `acme`).

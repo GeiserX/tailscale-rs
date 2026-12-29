@@ -5,6 +5,23 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## 0.72.0
 
+### A node whose key expires stays offline
+
+`Config::reauth_on_expiry` is now `false` by default, as in Go. It was `true`. A node with an auth key no
+longer logs in by itself when its node key expires, at its date or because an admin expired it. It shows
+`DeviceState::Expired` and has no connection to the tailnet until your program logs in.
+
+- For a node that runs unattended, set `reauth_on_expiry: true` to get the old behavior back. The node then
+  also comes back after an admin expired its key. Or turn off key expiry for the node in the admin console.
+- To log in from a running program, call `Device::login(LoginFlags::default())`. It uses the auth key of the
+  device. Without one it gives a login URL.
+- A program that starts with an expired key gets `RegistrationError::KeyExpired`, with either value and as
+  before. `Device::login` does not work on that device. Shut it down, call `Config::rotate_node_key()`, and
+  make a new device from that config with an auth key. Save the new keys as you do for a new device.
+- A stored `ts_control::Config` without the field `reauth_on_expiry` changes too. Add the field to keep `true`.
+- The packages for C, Python and Elixir use the new default. They have no setting for it and no call to log
+  in. After an expiry, start with a new key file. The node then joins as a new machine.
+
 ### Files on Windows
 
 - Only the user of the program and Administrators can open the key file now, in any folder. Before, the

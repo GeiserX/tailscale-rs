@@ -67,17 +67,24 @@ pub struct Config {
     /// will GC it out of the tailnet while it is momentarily offline. Defaults to `true`.
     pub ephemeral: bool,
 
-    /// Whether to automatically re-authenticate when this node's node key expires (rotate the node
-    /// key + re-register with the stored auth key, Go `doLogin`) instead of going terminally offline.
+    /// Whether the node logs in again by itself, with a new node key and the stored auth key, when
+    /// its node key expires while it runs.
     ///
-    /// Defaults to `true`: an auth-key-registered node whose key expires recovers itself
-    /// automatically — the common reusable-auth-key deployment (a persistent exit node / subnet
-    /// router) self-heals rather than requiring manual re-pairing. Set to `false` for the historical,
-    /// most conservative behavior (an expired key surfaces
-    /// [`DeviceState::Expired`](ts_runtime::DeviceState::Expired) and the node stays offline until
-    /// re-paired). Even when `true`, auto-reauth is gated on a usable auth key being retained and
-    /// Tailnet Lock NOT being enforced; a one-shot auth key that was already consumed cannot
-    /// re-register and degrades to the terminal state.
+    /// Defaults to `false`, as in Go: an expired node is offline and shows
+    /// [`DeviceState::Expired`](crate::DeviceState::Expired) until the program logs in with
+    /// [`Device::login`](crate::Device::login) or
+    /// [`Device::start_login_interactive`](crate::Device::start_login_interactive). Both use the
+    /// auth key of the device, if it has one.
+    ///
+    /// Set `true` for a node that runs unattended and must stay online past the expiry date of its
+    /// key. The node then also comes back after an admin expired its key, because it cannot tell the
+    /// two apart. Remove the node, or revoke its auth key, to keep it out. The login needs an auth
+    /// key that control still accepts. It does not happen while Tailnet Lock is enforced, and there
+    /// is one login for each expiry.
+    ///
+    /// The option has no effect at a start. When control refuses the stored node key there, the
+    /// device reports [`RegistrationError::KeyExpired`](crate::RegistrationError::KeyExpired). See
+    /// there for how to log in again.
     pub reauth_on_expiry: bool,
 
     /// Whether to accept (and route traffic to) subnet routes advertised by peers.
@@ -865,7 +872,7 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: true,
-            reauth_on_expiry: true,
+            reauth_on_expiry: false,
             accept_routes: false,
             accept_dns: true,
             exit_node: None,

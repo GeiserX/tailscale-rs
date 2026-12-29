@@ -3359,9 +3359,12 @@ impl ControlRunner {
         }
     }
 
-    /// Go blocks on expiry (ipn/ipnlocal/local.go:7194-7199,7311-7314) and
-    /// logs in on restart (:3515-3523). For unattended nodes we submit that
-    /// login once, after publishing Expired and the tunnel block. Only a live
+    /// Log in again after an expiry, if `Config::reauth_on_expiry` asks for it. This login while the
+    /// node runs is our own addition and off by default. Go v1.106.8 only blocks the engine on an
+    /// expired key. It logs in at a start (`ipn/ipnlocal/local.go:3534`), when the user asks
+    /// (`:5129`), and when the node is switched on again (`:6035`).
+    ///
+    /// The login is submitted once, after publishing Expired and the tunnel block. Only a live
     /// map confirms the key (control/controlclient/direct.go:653,1260).
     fn maybe_auto_login(&mut self) {
         if !self.backend.can_auto_login()
