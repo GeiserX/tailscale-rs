@@ -25,7 +25,8 @@ longer logs in by itself when its node key expires, at its date or because an ad
 - For C, compile your code again with the new header. The size of `ts_config` stays the same, but the new
   field is in bytes that an older program does not set. Zero the struct, and set the field to `true` or `false`.
 - `tsnet::Server` has the new default too, as in Go. In Rust, set the option with `Server::configure`. The
-  `Server` of the packages has no option for it.
+  `Server` type of the C, Python and Elixir packages has no such option. A program that needs it there uses the
+  device type instead: `ts_init` with `ts_config` in C, and `connect` in Python and Elixir.
 
 ### Files on Windows
 
