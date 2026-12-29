@@ -5,8 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use serde_json::json;
 use tailscale::{
-    Config, Device, Error, LoginEvent, LoginFlags, RegistrationError, WebClientError,
-    netstack::TcpStream,
+    Config, Device, DeviceState, Error, LoginError, LoginEvent, LoginFlags, RegistrationError,
+    WebClientError, netstack::TcpStream,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -195,6 +195,72 @@ async fn a_rotated_node_key_reaches_the_peer() {
     assert_ne!(second.key, first.key);
 
     round_trip(&mut client, &mut server, b"with the second key").await;
+}
+
+/// A node whose key expired stays offline by default, though it has an auth key. The program logs in
+/// again. After a restart with an expired key it needs a new device with a new node key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_node_waits_for_its_program() {
+    let net = Net::start().await;
+    let auth_key = || Some("tskey-auth-test".to_owned());
+    let mut config = net.config("a");
+    let device = Device::new(&config, auth_key()).await.unwrap();
+    within("the login", device.wait_until_running(None))
+        .await
+        .unwrap();
+    let mut state = device.watch_state();
+    let first = net.control.node("a");
+
+    net.control.expire("a");
+    within(
+        "the expiry",
+        state.wait_for(|s| matches!(s, DeviceState::Expired)),
+    )
+    .await
+    .unwrap();
+    // Two more maps with the expired key bring no login either.
+    for ip in [None, Some("fd7a:115c:a1e0::9".parse().unwrap())] {
+        net.control.set_ipv6("a", ip);
+        within("the next map", device.watch_netmap()).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(*state.borrow(), DeviceState::Expired);
+    assert_eq!(net.control.node("a").logins, first.logins);
+
+    // The program logs in, and the auth key is enough.
+    let mut login = device.login(LoginFlags::default()).await.unwrap();
+    within(
+        "the new login",
+        login.wait_for(|e| matches!(e, Some(LoginEvent::Succeeded))),
+    )
+    .await
+    .unwrap();
+    within("the node", device.wait_until_running(None))
+        .await
+        .unwrap();
+    let second = net.control.node("a");
+    assert_eq!(second.id, first.id);
+    assert_ne!(second.key, first.key);
+
+    // The next key expires while the program does not run.
+    config.key_state = device.watch_key_state().borrow().clone();
+    device.shutdown(None).await;
+    net.control.expire("a");
+    let device = Device::new(&config, auth_key()).await.unwrap();
+    let refused = within("the refusal", device.wait_until_running(None)).await;
+    assert_eq!(refused, Err(RegistrationError::KeyExpired));
+    let login = device.login(LoginFlags::default()).await;
+    assert_eq!(login.err(), Some(LoginError::Starting));
+    device.shutdown(None).await;
+
+    config.rotate_node_key();
+    let device = Device::new(&config, auth_key()).await.unwrap();
+    within("the new device", device.wait_until_running(None))
+        .await
+        .unwrap();
+    let third = net.control.node("a");
+    assert_eq!(third.id, first.id);
+    assert_ne!(third.key, second.key);
 }
 
 /// When control goes away, the nodes keep talking. Then they come back to control by themselves

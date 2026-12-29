@@ -1816,7 +1816,8 @@ impl Device {
     /// Read the current [`LoginProgress`] value first, then await changes.
     /// A resumed [`LoginEvent::Url`] may already be available. See [`Self::login`]
     /// for completion and cancellation. During initial registration the
-    /// existing prompt is in [`Self::watch_state`] and this returns [`LoginError::Starting`].
+    /// existing prompt is in [`Self::watch_state`] and this returns [`LoginError::Starting`],
+    /// also when control refused the start-up key as [expired](RegistrationError::KeyExpired).
     pub async fn start_login_interactive(&self) -> Result<LoginProgress, LoginError> {
         self.runtime.login(LoginFlags::INTERACTIVE, true).await
     }
@@ -2429,7 +2430,7 @@ impl Device {
     /// - [`Control`](RegistrationError::Control): control answered with an error, for example an
     ///   HTTP 500. **Transient** like the one above.
     /// - [`KeyExpired`](RegistrationError::KeyExpired): control says that the start-up key is no
-    ///   good; **permanent**.
+    ///   good; **permanent**. The error's own documentation says how to log in again.
     /// - [`LoggedOut`](RegistrationError::LoggedOut): [`logout`](Self::logout) was called before
     ///   control had authorized the node; **permanent**. Only a new device logs in again.
     /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits

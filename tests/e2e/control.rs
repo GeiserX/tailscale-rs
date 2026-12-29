@@ -62,6 +62,12 @@ pub struct Node {
     /// What control lets it do, besides the defaults.
     caps: Value,
     peerapi_only: bool,
+    /// When its key expires, as control writes it, or null for never.
+    expiry: Value,
+    /// The keys that expired. Control never takes one of them again.
+    expired: Vec<String>,
+    /// How many logins control has answered after the first.
+    pub logins: usize,
 }
 
 impl Node {
@@ -108,6 +114,7 @@ impl Node {
             "Hostinfo": { "Services": self.services },
             "HomeDERP": self.home_derp,
             "Created": "2026-01-01T00:00:00Z",
+            "KeyExpiry": self.expiry,
             "MachineAuthorized": true,
             "Online": true,
             "IsJailed": self.jailed,
@@ -343,6 +350,14 @@ impl Control {
         self.inner.change_node(name, mark);
     }
 
+    /// Expire the current key of the node `name`, as an admin does.
+    pub fn expire(&self, name: &str) {
+        self.inner.change_node(name, |n| {
+            n.expiry = "2026-01-02T00:00:00Z".into();
+            n.expired.push(n.key.clone());
+        });
+    }
+
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
@@ -378,7 +393,12 @@ impl State {
         let id = self.nodes.len() as u64 + 1;
         self.nodes
             .entry(machine.clone())
-            .and_modify(|n| n.key.clone_from(&key))
+            .and_modify(|n| {
+                if n.key != key {
+                    n.expiry = Value::Null;
+                }
+                n.key.clone_from(&key);
+            })
             .or_insert_with(|| Node {
                 id,
                 key,
@@ -396,6 +416,9 @@ impl State {
                 jailed: false,
                 caps: self.new_caps.clone(),
                 peerapi_only: false,
+                expiry: Value::Null,
+                expired: Vec::new(),
+                logins: 0,
             });
     }
 }
@@ -526,14 +549,21 @@ impl Inner {
                 let key = body["NodeKey"].as_str().unwrap().to_owned();
                 let name = body["Hostinfo"]["Hostname"].as_str().unwrap();
                 let refusal = self.lock().refusal.clone();
-                if refusal.is_empty() {
-                    self.change(|s| s.register(machine, key, name));
-                }
+                let mut expired = false;
+                self.change(|s| {
+                    if let Some(node) = s.nodes.get_mut(&machine) {
+                        node.logins += 1;
+                        expired = node.expired.contains(&key);
+                    }
+                    if refusal.is_empty() && !expired {
+                        s.register(machine, key, name);
+                    }
+                });
                 Response::new(full(
                     json!({
                         "User": { "ID": 1 },
                         "Login": { "ID": 2, "Provider": "", "LoginName": "" },
-                        "NodeKeyExpired": false,
+                        "NodeKeyExpired": expired,
                         "MachineAuthorized": refusal.is_empty(),
                         "AuthURL": "",
                         "Error": refusal,

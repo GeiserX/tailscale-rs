@@ -200,7 +200,8 @@ struct Setup {
     auth_key: bool,
     /// Keep the test control client's command channel open so login submissions succeed.
     open_commands: bool,
-    disable_reauth: bool,
+    /// `reauth_on_expiry`, where the test does not want the default.
+    reauth: Option<bool>,
     /// The node-key expiry of a logout may fetch control's key over HTTP, so it dials the hanging
     /// listener and waits.
     expiry_dials: bool,
@@ -279,7 +280,9 @@ impl Rig {
         let config = ts_control::Config {
             server_url: server.parse().unwrap(),
             netmap_cache_dir: cache_dir.clone(),
-            reauth_on_expiry: !setup.disable_reauth,
+            reauth_on_expiry: setup
+                .reauth
+                .unwrap_or(ts_control::Config::default().reauth_on_expiry),
             allow_http_key_fetch: setup.expiry_dials,
             ..ts_control::Config::default()
         };
@@ -1179,6 +1182,7 @@ async fn explicit_login_owns_its_results_even_if_the_committed_key_expires() {
     let _clock = test_clock::install(at(0));
     let rig = Rig::with(Setup {
         auth_key: true,
+        reauth: Some(true),
         open_commands: true,
         ..Setup::default()
     })
@@ -1578,6 +1582,7 @@ async fn the_self_timer_does_not_clear_a_removal() {
     let _clock = test_clock::install(at(0));
     let rig = Rig::with(Setup {
         auth_key: true,
+        reauth: Some(true),
         open_commands: true,
         ..Setup::default()
     })
@@ -1613,20 +1618,54 @@ async fn the_self_timer_does_not_clear_a_removal() {
     assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, rig.login);
 }
 
+/// By default an expired node stays expired, though it has an auth key, whether control moved the
+/// expiry to the past or its time came. No registration goes out.
+#[tokio::test(start_paused = true)]
+async fn an_expired_node_stays_expired_by_default() {
+    for moved in [true, false] {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            auth_key: true,
+            open_commands: true,
+            ..Setup::default()
+        })
+        .await;
+        rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
+        rig.state(DeviceState::Running).await;
+        if moved {
+            rig.map(E0, Some(at(-60)), &[row("a", 2, 2)]).await;
+        } else {
+            tokio::time::advance(Duration::from_secs(71)).await;
+        }
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1, "moved: {moved}");
+        for _ in 0..3 {
+            rig.map(E0, Some(at(-60)), &[row("a", 2, 2)]).await;
+            assert_eq!(*rig.state.borrow(), DeviceState::Expired, "moved: {moved}");
+            assert_eq!(
+                rig.runner.ask(CurrentLogin).await.unwrap().0,
+                rig.login,
+                "a login was submitted, moved: {moved}"
+            );
+        }
+        assert!(rig.last().withdrawn);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_login_per_expiry_after_withdrawal() {
     let _clock = test_clock::install(at(0));
-    for (auth_key, disable_reauth) in [(true, false), (true, true), (false, false)] {
+    for (auth_key, reauth) in [(true, true), (true, false), (false, true)] {
         let rig = Rig::with(Setup {
             auth_key,
-            disable_reauth,
+            reauth: Some(reauth),
             open_commands: true,
             ..Setup::default()
         })
         .await;
         rig.map(E0, Some(at(-60)), &[]).await;
         let goal = rig.runner.ask(CurrentLogin).await.unwrap().0;
-        if !auth_key || disable_reauth {
+        if !auth_key || !reauth {
             assert_eq!(goal, rig.login);
             rig.state(DeviceState::Expired).await;
             continue;
@@ -1860,6 +1899,7 @@ mod replay {
                 cache_with("expired-authkey", &self_json(&rfc3339(-60), key), PEER)
             })),
             auth_key: true,
+            reauth: Some(true),
             open_commands: true,
             ..Setup::default()
         })
@@ -1881,6 +1921,7 @@ mod replay {
                 cache_with("later-authkey", &self_json(&rfc3339(60), key), PEER)
             })),
             auth_key: true,
+            reauth: Some(true),
             open_commands: true,
             ..Setup::default()
         })
@@ -1901,6 +1942,7 @@ mod replay {
         let _clock = test_clock::install(at(0));
         let rig = Rig::with(Setup {
             auth_key: true,
+            reauth: Some(true),
             open_commands: true,
             ..Setup::default()
         })
@@ -1964,6 +2006,7 @@ mod replay {
         let _clock = test_clock::install(at(0));
         let rig = Rig::with(Setup {
             auth_key: true,
+            reauth: Some(true),
             open_commands: true,
             ..Setup::default()
         })
@@ -2018,6 +2061,7 @@ mod replay {
         let _clock = test_clock::install(at(0));
         let rig = Rig::with(Setup {
             auth_key: true,
+            reauth: Some(true),
             open_commands: true,
             ..Setup::default()
         })
@@ -2612,6 +2656,7 @@ async fn unlock_after_expiry(omitted_self: bool) {
     let _clock = test_clock::install(at(0));
     let rig = Rig::with(Setup {
         auth_key: true,
+        reauth: Some(true),
         open_commands: true,
         ..Setup::default()
     })

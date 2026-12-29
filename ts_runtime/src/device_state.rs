@@ -40,15 +40,18 @@ pub enum DeviceState {
     /// to [`Running`](Self::Running) with no re-registration (Go's `ipn.State::NeedsMachineAuth` →
     /// `Starting`). No `browse_to_url` is derived from it (there is no URL).
     NeedsMachineAuth,
-    /// The node key expired and an automatic, non-interactive re-authentication is in progress: the
-    /// runtime is rotating the node key and re-registering with the stored auth key (Go `doLogin`).
+    /// The node key expired, or control removed the node, and a login is in progress: one that the
+    /// program started with `Device::login`, until the first netmap after it, or the automatic one
+    /// with the stored auth key after an expiry.
     /// **Transient** — treated like [`Connecting`](Self::Connecting) by the waiters
     /// ([`wait_until_running`](crate::Runtime::wait_until_running) keeps waiting, never settling on
     /// it), and the next good self-node flips the state back to [`Running`](Self::Running). No
-    /// `browse_to_url` is derived from it (the recovery is non-interactive, unlike
-    /// [`NeedsLogin`](Self::NeedsLogin)). Entered only when an auth key is retained, auto-reauth is
-    /// enabled, and Tailnet Lock enforcement is NOT active; otherwise the runtime falls through to
-    /// [`Expired`](Self::Expired). One login is submitted per expiry, after withdrawal.
+    /// `browse_to_url` is derived from it: a login that needs a person shows as
+    /// [`NeedsLogin`](Self::NeedsLogin).
+    ///
+    /// The automatic login needs a retained auth key and `Config::reauth_on_expiry` (off by default),
+    /// and it does not happen while Tailnet Lock is enforced: the node shows
+    /// [`Expired`](Self::Expired) then. One login is submitted per expiry, after withdrawal.
     Reauthenticating,
     /// The node key has expired (control reported the self-node's key expiry is in the past). The
     /// node must re-authenticate to continue. Surfaced from the netmap self-node, not registration.
@@ -113,6 +116,11 @@ pub enum RegistrationError {
 
     /// The node key has expired. **Permanent** until re-authentication. The first registration
     /// reports it too, when control answers that the start-up key is no good.
+    ///
+    /// In a running device whose key expired, log in with `Device::login`. A device that got this at
+    /// its start cannot log in: `Device::login` returns `LoginError::Starting`. Shut it down, call
+    /// `Config::rotate_node_key` on its config, and make a new device from that. The new device keeps
+    /// its identity and logs in with its auth key, or shows a login URL without one.
     #[error("node key expired; re-authentication required")]
     KeyExpired,
 

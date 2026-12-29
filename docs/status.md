@@ -41,8 +41,8 @@ These are features that are currently implemented:
       `use_with_exit_node` stay local. When the exit node has no peerAPI DNS endpoint, recursive DNS
       uses the configured upstreams instead: plain DNS and DNS over HTTPS. `tls://` upstreams are not
       used, as in Go.
-    - Automatic node-key rotation and reauthentication on key expiry on unlocked tailnets when a
-      usable auth key is retained (`reauth_on_expiry`, on by default).
+    - Automatic login with a new node key when the key expires, on unlocked tailnets with a usable
+      auth key (`reauth_on_expiry`, off by default).
     - Recursive MagicDNS forwarding in TUN mode (the `100.100.100.100:53` resolver now forwards
       non-tailnet names recursively in TUN mode, matching the netstack-mode behavior; the same
       fail-closed default applies — without a default resolver, non-tailnet names get SERVFAIL).

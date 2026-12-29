@@ -391,8 +391,7 @@ impl CapabilityVersion {
     /// # Compatibility limits
     ///
     /// A pending login keeps the committed key until a replacement is ready (126).
-    /// The automatic reauthentication trigger is unchanged. Live re-signing after a
-    /// rotation on a locked tailnet remains separate.
+    /// Live re-signing after a rotation on a locked tailnet remains separate.
     ///
     /// The TUN serves IPv6 MagicDNS over UDP and TCP (133). On Linux and macOS the
     /// service route and the OS resolver registration use both families, unless the

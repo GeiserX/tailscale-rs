@@ -1932,7 +1932,9 @@ revision does not re-derive them.
   (`405 bad method`, the `/remoteapi` `403` and `400`) are Go `http.Error`s too, and carry the same
   framing. The declaration of 152 matches the `IPNVersion` for Go v1.106.0. During a key
   renewal (126) a pending login URL leaves the old key committed. Expiry or removal
-  still withdraws the tunnel. The automatic reauthentication trigger is unchanged.
+  still withdraws the tunnel. The automatic login after an expiry (`reauth_on_expiry`) is our own
+  addition and off by default: Go logs in at a start, when the user asks, and when the node is switched
+  on again (`ipn/ipnlocal/local.go:3534`, `:5129`, `:6035` in v1.106.8).
   Live re-signing after a key rotation on a locked tailnet remains open.
   This client has no hardware key and omits the optional
   hardware attestation fields (130). The c2n LocalAPI proxy (142) still depends on
