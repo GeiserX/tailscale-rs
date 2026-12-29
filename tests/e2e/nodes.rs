@@ -210,6 +210,7 @@ async fn an_expired_node_waits_for_its_program() {
         .unwrap();
     let mut state = device.watch_state();
     let first = net.control.node("a");
+    let address = device.ipv4_addr().await.unwrap();
 
     net.control.expire("a");
     within(
@@ -259,8 +260,11 @@ async fn an_expired_node_waits_for_its_program() {
         .await
         .unwrap();
     let third = net.control.node("a");
-    assert_eq!(third.id, first.id);
     assert_ne!(third.key, second.key);
+    // It is still the same machine, with the same address.
+    assert_eq!(third.id, first.id);
+    assert_eq!(third.machine, first.machine);
+    assert_eq!(device.ipv4_addr().await.unwrap(), address);
 }
 
 /// When control goes away, the nodes keep talking. Then they come back to control by themselves

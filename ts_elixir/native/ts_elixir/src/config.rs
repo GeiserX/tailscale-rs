@@ -24,6 +24,8 @@ mod atoms {
 
         auto_update_check,
         peerapi_port,
+
+        reauth_on_expiry,
     }
 }
 
@@ -137,6 +139,10 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
     if let Some(value) = erl_config.get(&atoms::peerapi_port()) {
         let Fits(port): Fits<u16> = value.decode()?;
         config.peerapi_port = (port != 0).then_some(port);
+    }
+
+    if let Some(value) = erl_config.get(&atoms::reauth_on_expiry()) {
+        config.reauth_on_expiry = value.decode()?;
     }
 
     Ok(ConnectConfig {

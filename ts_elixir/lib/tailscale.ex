@@ -78,6 +78,13 @@ defmodule Tailscale do
 
   - `peerapi_port`: the TCP port of the PeerAPI, for example `41641`. Public connections to
     `listen_funnel/3` need it. Off when omitted or `0`.
+
+  ## Key expiry
+
+  - `reauth_on_expiry`: whether to log in again with a new node key and the `auth_key` when the node
+    key expires while the node runs. Off when omitted: an expired node stays offline. With `true`,
+    the node also comes back after an admin expired its key, because it cannot tell the two apart.
+    The auth key must still be valid. The option has no effect at a start.
   """
   @type options :: [
           auth_key: String.t(),
@@ -95,7 +102,8 @@ defmodule Tailscale do
           forward_all_ports: boolean(),
           forward_exit_egress: boolean(),
           auto_update_check: boolean(),
-          peerapi_port: :inet.port_number()
+          peerapi_port: :inet.port_number(),
+          reauth_on_expiry: boolean()
         ]
 
   @spec connect(String.t(), options()) :: {:ok, t()} | {:error, any()}

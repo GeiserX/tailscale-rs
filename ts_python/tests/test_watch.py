@@ -98,6 +98,12 @@ class OfflineDeviceTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             await self.connect(auto_update_check='yes')
 
+    async def test_reauth_on_expiry_is_an_option(self):
+        for value in (True, False, None):
+            self.assertIsNotNone(await self.connect(reauth_on_expiry=value))
+        with self.assertRaises(TypeError):
+            await self.connect(reauth_on_expiry='yes')
+
 
 class ConstantsTest(unittest.TestCase):
     def test_notify_bits_have_the_values_of_go(self):

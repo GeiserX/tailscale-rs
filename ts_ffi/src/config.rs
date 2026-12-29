@@ -107,6 +107,14 @@ pub struct config<'a> {
     /// `0` (the default) turns the PeerAPI off. A Funnel listener then gets connections from the
     /// tailnet only, and one for public connections only fails.
     pub peerapi_port: u16,
+
+    /// Whether the node logs in again by itself, with a new node key and the stored auth token, when
+    /// its node key expires while it runs.
+    ///
+    /// Defaults to `false`: an expired node stays offline. With `true` the node also comes back after
+    /// an admin expired its key, because it cannot tell the two apart. The login needs an auth token
+    /// that control still accepts. The option has no effect at a start.
+    pub reauth_on_expiry: bool,
 }
 
 impl config<'_> {
@@ -195,6 +203,7 @@ impl config<'_> {
         cfg.forward_all_ports = self.forward_all_ports;
         cfg.forward_exit_egress = self.forward_exit_egress;
         cfg.auto_update_check = self.auto_update_check;
+        cfg.reauth_on_expiry = self.reauth_on_expiry;
         cfg.peerapi_port = (self.peerapi_port != 0).then_some(self.peerapi_port);
 
         // SAFETY: validity ensured by preconditions
@@ -384,6 +393,19 @@ mod test {
                 .expect("valid config")
                 .auto_update_check
         );
+    }
+
+    /// A zeroed struct leaves an expired node offline.
+    #[test]
+    fn reauth_on_expiry_is_passed_on() {
+        // SAFETY: every field may be zero.
+        let mut config: config = unsafe { core::mem::zeroed() };
+        for value in [false, true] {
+            config.reauth_on_expiry = value;
+            // SAFETY: every pointer is null.
+            let cfg = unsafe { config.to_ts_config() }.expect("valid config");
+            assert_eq!(cfg.reauth_on_expiry, value);
+        }
     }
 
     /// A zeroed struct has no PeerAPI.
