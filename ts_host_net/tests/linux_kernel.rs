@@ -666,9 +666,12 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
     host.teardown();
     assert_eq!(state(), without_address(&before));
 
-    // The next node takes them over, but gets no route of its own in. Its stop takes out all of them.
+    // The next node takes them over, but gets no route of its own in. The firewall stays with the routes.
+    // Its stop takes out all of them.
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
+    let firewall = firewall_rules();
+    assert!(firewall.contains("100.64.0.0/10"), "{firewall}");
     drop(host);
     let ip = sh("which ip");
     let ip = ip.trim();
@@ -683,6 +686,7 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
         .unwrap_err();
     assert!(!error.routes_in_place(), "{error}");
     assert_eq!(device("9.9.9.9", "0"), "ts0");
+    assert_eq!(firewall_rules(), firewall);
     host.teardown();
     sh("umount /usr/local/sbin");
     assert_eq!(state(), without_address(&before));
