@@ -1581,9 +1581,12 @@ impl Device {
     /// address.
     ///
     /// This works on a device that reports [`RegistrationError::TailnetLocked`], and the login of its
-    /// start then goes on by itself. If a [`login`](Device::login) was refused, call it again. A stored
-    /// chain that cannot be read is removed too. It has no StateID to record, so a later sync may take the
-    /// same lock again.
+    /// start then goes on by itself, also after the stored lock refused a [`login`](Device::login). Call
+    /// `login` again only if control refused it. A stored chain that cannot be read is removed too. It has
+    /// no StateID to record, so a later sync may take the same lock again.
+    ///
+    /// Save the state from [`watch_key_state`](Device::watch_key_state) after this call. Without the new
+    /// state, the node may take the same lock again after a restart.
     ///
     /// # Errors
     /// [`std::io::ErrorKind::NotFound`] when Tailnet Lock is not active on this node;
