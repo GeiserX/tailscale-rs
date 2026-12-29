@@ -266,13 +266,16 @@ error, so start it again later.
 
 One of these firewall rules lets in the UDP port of the node. While it stays, another program that
 listens on this port can get traffic that the firewall would drop without the rule. The next start takes
-the rule out, also if the node then uses another port, or `NetfilterMode::Off`. There are three
+the rule out, also if the node then uses another port, or `NetfilterMode::Off`. There are four
 exceptions:
 
 - The node ran with `NetfilterMode::NoDivert`, and the next one runs with `NetfilterMode::Off`. The old
   rules have no mark of the node then, so they stay.
 - The next start is refused, for example because of the routes below.
 - The next node does not run in TUN mode.
+- A firewall program hangs or fails while the next node starts. The node can start all the same, and then
+  the old rule can stay until a later try works. The node tries again by itself, and the log has a
+  warning.
 
 To take the rule out by hand, look for it with `iptables -S ts-input` and `ip6tables -S ts-input`. Delete
 it with `iptables` or `ip6tables` and the line that you see, with `-D` in place of `-A`. If the rules come
