@@ -418,6 +418,38 @@ fn root_the_ipv6_port_comes_in_without_ipv6_on_the_tun() {
     assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
 }
 
+/// What `work` returns, and what `ip monitor` prints about routes and policy rules while it runs.
+fn kernel_changes<T>(work: impl FnOnce() -> T) -> (T, String) {
+    let log = format!("/tmp/routes-{}", std::process::id());
+    let file = std::fs::File::create(&log).unwrap();
+    let mut monitor = std::process::Command::new("ip")
+        .args(["monitor", "route", "rule"])
+        .stdout(file)
+        .spawn()
+        .unwrap();
+    // The kernel reports each change. A route of the test marks the begin and the end.
+    let changes = |marker: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            sh(&format!("ip route replace {marker} dev lan0 table 99"));
+            std::thread::sleep(Duration::from_millis(50));
+            let seen = std::fs::read_to_string(&log).unwrap();
+            if seen.contains(marker) {
+                return seen;
+            }
+            assert!(Instant::now() < end, "no {marker} in:\n{seen}");
+        }
+    };
+    changes("203.0.113.1");
+    let result = work();
+    let seen = changes("203.0.113.2");
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    std::fs::remove_file(&log).unwrap();
+    sh("ip route flush table 99");
+    (result, seen)
+}
+
 /// A rollback puts the `throw` routes of the LAN back, and `ip` hangs after it did so. The next apply that
 /// wants the prefixes in the tunnel puts its routes over them. At no time is there none.
 #[test]
@@ -464,32 +496,7 @@ fn root_a_rollback_in_doubt_leaves_no_moment_without_a_route() {
         assert!(in_doubt.contains(&format!("throw {net} ")), "{in_doubt}");
     }
 
-    // The kernel reports each change. A route of the test marks the begin and the end.
-    let log = format!("/tmp/routes-{}", std::process::id());
-    let file = std::fs::File::create(&log).unwrap();
-    let mut monitor = std::process::Command::new("ip")
-        .args(["monitor", "route"])
-        .stdout(file)
-        .spawn()
-        .unwrap();
-    let changes = |marker: &str| {
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            sh(&format!("ip route replace {marker} dev lan0 table 99"));
-            std::thread::sleep(Duration::from_millis(50));
-            let seen = std::fs::read_to_string(&log).unwrap();
-            if seen.contains(marker) {
-                return seen;
-            }
-            assert!(Instant::now() < end, "no {marker} in:\n{seen}");
-        }
-    };
-    changes("203.0.113.1");
-    let result = host.apply_routes(&tun);
-    let seen = changes("203.0.113.2");
-    monitor.kill().unwrap();
-    monitor.wait().unwrap();
-    std::fs::remove_file(&log).unwrap();
+    let (result, seen) = kernel_changes(|| host.apply_routes(&tun));
     result.unwrap();
     let after = table();
     for net in nets {
@@ -579,6 +586,225 @@ fn root_a_start_cleans_up_after_a_stop_whose_programs_all_hang() {
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
     assert_eq!(state(), complete);
+    host.teardown();
+    assert_eq!(state(), without_address(&before));
+}
+
+/// [`links`], with a TUN interface that outlives the node.
+fn persistent_tun() {
+    links();
+    for command in [
+        "ip link del ts0",
+        "ip tuntap add dev ts0 mode tun",
+        "ip addr add 100.64.0.1/32 dev ts0",
+        "ip link set ts0 up",
+    ] {
+        sh(command);
+    }
+}
+
+/// A node with an exit node and `subnet`, for IPv4 and IPv6, next to an open LAN.
+fn exit_node_and(subnet: &str) -> HostRoutes {
+    let mut wanted = routes(&["100.64.0.0/10", "0.0.0.0/0", subnet]);
+    wanted.routed_v6 = ["fd7a:115c:a1e0::/48", "::/0"]
+        .map(|net| net.parse().unwrap())
+        .into();
+    wanted.local_routes = vec!["192.0.2.0/24".parse().unwrap()];
+    wanted
+}
+
+/// A node on a persistent TUN interface crashes. The next one starts without help, and the traffic of the
+/// exit node stays on the interface all the time. It must not leave the host directly for a moment.
+#[test]
+#[ignore = "needs root"]
+fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
+    if !in_new_netns("root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun") {
+        return;
+    }
+    persistent_tun();
+    let before = state();
+    let wanted = exit_node_and("198.51.100.0/24");
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    let complete = state();
+    // A crash: nothing takes the routes and the rules out.
+    host.apply_routes(&exit_node_and("203.0.113.0/24")).unwrap();
+    drop(host);
+    assert_eq!(device("9.9.9.9", "0"), "ts0");
+    // Rules of another program at a priority of ours stay.
+    let others = [
+        "pref 5210 fwmark 0x40000/0xff0000 table main",
+        "pref 5210 from 10.0.0.0/8 table main",
+    ];
+    for rule in others {
+        sh(&format!("ip -4 rule add {rule}"));
+    }
+
+    let mut host = host_net().unwrap();
+    let (result, seen) = kernel_changes(|| host.apply_routes(&wanted));
+    result.unwrap();
+    assert_ne!(state(), complete);
+    for rule in others {
+        sh(&format!("ip -4 rule del {rule}"));
+    }
+    assert_eq!(state(), complete);
+    let gone: Vec<_> = seen
+        .lines()
+        .filter(|line| line.starts_with("Deleted"))
+        .collect();
+    // The exception for the LAN goes for a moment. Then its traffic is in the tunnel, not around it.
+    for line in &gone {
+        assert!(
+            line.contains(" 203.0.113.0/24 ") || line.contains("throw 192.0.2.0/24 "),
+            "{seen}"
+        );
+    }
+    assert!(
+        gone.iter().any(|l| l.contains(" 203.0.113.0/24 ")),
+        "{seen}"
+    );
+    host.teardown();
+    assert_eq!(state(), without_address(&before));
+
+    // The next node takes them over, but gets no route of its own in. Its stop takes out all of them.
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    drop(host);
+    let ip = sh("which ip");
+    let ip = ip.trim();
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    put_program(
+        "ip",
+        &format!("#!/bin/sh\ncase \"$*\" in *203.0.113.0/24*) exit 2;; esac\nexec {ip} \"$@\"\n"),
+    );
+    let mut host = host_net().unwrap();
+    let error = host
+        .apply_routes(&exit_node_and("203.0.113.0/24"))
+        .unwrap_err();
+    assert!(!error.routes_in_place(), "{error}");
+    assert_eq!(device("9.9.9.9", "0"), "ts0");
+    host.teardown();
+    sh("umount /usr/local/sbin");
+    assert_eq!(state(), without_address(&before));
+}
+
+/// A rule of another program with a priority and a table (or type) of ours, but another mark, survives a
+/// start and a stop, although it comes before ours. Go deletes it.
+#[test]
+#[ignore = "needs root"]
+fn root_a_rule_with_another_mark_survives_a_start_and_a_stop() {
+    if !in_new_netns("root_a_rule_with_another_mark_survives_a_start_and_a_stop") {
+        return;
+    }
+    links();
+    let mark = " fwmark 0x40000/0xff0000";
+    let others = [
+        ("5210", "table main"),
+        ("5230", "table default"),
+        ("5250", "type unreachable"),
+    ];
+    for family in ["-4", "-6"] {
+        for (pref, rest) in others {
+            sh(&format!("ip {family} rule add pref {pref}{mark} {rest}"));
+        }
+    }
+    let foreign = || {
+        let rules = sh("ip -4 rule; ip -6 rule");
+        rules.matches("fwmark 0x40000/0xff0000").count()
+    };
+    let before = state();
+    assert_eq!(foreign(), 6);
+    let wanted = exit_node_and("198.51.100.0/24");
+    let ours = || {
+        sh("ip -4 rule; ip -6 rule")
+            .matches("fwmark 0x80000/0xff0000")
+            .count()
+    };
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    assert_eq!((foreign(), ours()), (6, 6));
+    // A crash: the rules stay, and the next start finds its own behind the others.
+    drop(host);
+    for command in [
+        "ip link del ts0",
+        "ip link add ts0 type dummy",
+        "ip addr add 100.64.0.1/32 dev ts0",
+        "ip link set ts0 up",
+    ] {
+        sh(command);
+    }
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    assert_eq!((foreign(), ours()), (6, 6));
+    host.teardown();
+    assert_eq!((foreign(), ours()), (6, 0));
+    assert_eq!(state(), without_address(&before));
+
+    // Without the mark, the same command takes the one of the other program.
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    for family in ["-4", "-6"] {
+        for (pref, rest) in others {
+            sh(&format!("ip {family} rule del pref {pref} {rest}"));
+        }
+    }
+    assert_eq!((foreign(), ours()), (0, 6));
+    host.teardown();
+    assert_eq!(ours(), 0);
+}
+
+/// A route in table 52 that is not from this node stops the start, and nothing on the host changes. The
+/// error gives a command that removes this route and no other.
+#[test]
+#[ignore = "needs root"]
+fn root_a_route_of_another_program_in_table_52_stays() {
+    if !in_new_netns("root_a_route_of_another_program_in_table_52_stays") {
+        return;
+    }
+    persistent_tun();
+    let before = state();
+    let wanted = exit_node_and("198.51.100.0/24");
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    drop(host);
+    let crashed = state();
+    let net = "10.9.0.0/16";
+    let net6 = "2001:db8:9::/48";
+    for route in [
+        format!("-4 route add {net} dev ts0 table 52"),
+        format!("-4 route add {net} dev lan0 proto 82 table 52"),
+        format!("-4 route add {net} dev ts0 proto static table 52"),
+        format!("-4 route add {net} dev ts0 proto 82 metric 7 table 52"),
+        format!("-4 route add {net} tos 0x10 dev ts0 proto 82 table 52"),
+        format!("-4 route add {net} via 192.0.2.1 dev lan0 proto 82 table 52"),
+        format!("-4 route add {net} proto 82 table 52 nexthop dev ts0 nexthop dev lan0"),
+        format!("-4 route add blackhole {net} proto 82 table 52"),
+        format!("-4 route add throw {net} table 52"),
+        "-4 route add default dev ts0 proto 82 table 52".to_owned(),
+        // Next to one of ours with the same prefix.
+        "-4 route add 198.51.100.0/24 dev ts0 proto 82 metric 7 table 52".to_owned(),
+        format!("-6 route add {net6} dev ts0 table 52"),
+        format!("-6 route add {net6} dev lan0 proto 82 table 52"),
+        format!("-6 route add {net6} dev ts0 proto 82 metric 7 table 52"),
+        format!("-6 route add {net6} proto 82 table 52 nexthop dev ts0 nexthop dev lan0"),
+        format!("-6 route add unreachable {net6} proto 82 table 52"),
+    ] {
+        sh(&format!("ip {route}"));
+        let occupied = state();
+        assert_ne!(occupied, crashed, "{route}");
+        let mut host = host_net().unwrap();
+        let error = host.apply_routes(&wanted).unwrap_err().to_string();
+        host.teardown();
+        assert_eq!(state(), without_address(&occupied), "{route}: {error}");
+        sh("ip addr add 100.64.0.1/32 dev ts0");
+        let remove = error.split_once("removes only that route: `");
+        let remove = remove.and_then(|(_, rest)| rest.split_once('`'));
+        let (remove, _) = remove.unwrap_or_else(|| panic!("no command for {route}: {error}"));
+        sh(remove);
+        assert_eq!(state(), crashed, "{route}: {remove}");
+    }
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
     host.teardown();
     assert_eq!(state(), without_address(&before));
 }

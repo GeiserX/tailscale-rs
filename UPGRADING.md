@@ -24,6 +24,13 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - A drive without access lists, for example with FAT, cannot protect these files. The node then starts
   without the cache. It still writes the key file, and the log has a warning.
 
+### Linux: a persistent TUN interface after a crash
+
+If version 0.71 or older crashed on a TUN interface that outlives the node, its routes in route table 52 have
+no mark. The new version refuses to start until they are gone, as the old one did. The error names the route
+and gives the command that removes it. This is needed only once. After a crash of 0.72.0 or later, the next
+start takes over the routes by itself.
+
 ## 0.71.0
 
 ### Types of the control protocol

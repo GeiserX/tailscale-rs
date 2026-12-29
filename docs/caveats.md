@@ -143,7 +143,9 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   the interface to use the exit node for IPv4 only.
 - **Policy rules of other programs.** The node uses the rules 5210 to 5270. It does not look at rules
   with a lower number. Such a rule can send traffic around the exit node, for example one that looks up
-  `main` when `main` has a default route.
+  `main` when `main` has a default route. A rule of another program at 5210, 5230 or 5250 stays, unless it
+  also has the firewall mark of the node. A rule of another program at 5270 that looks up table 52 can be
+  deleted at a start or stop of the node.
 - **An MTU of at least 1280.** Linux turns IPv6 off on an interface with a smaller MTU. The default
   is 1280.
 - **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
@@ -283,12 +285,14 @@ from `nft`, `nft -a list ruleset` shows the rule with its handle. Delete it with
 `nft delete rule ip filter ts-input handle <number>`, or with `ip6` in place of `ip`.
 
 On a persistent TUN interface, other routes of the node can stay too, because the interface does not go
-away with the node. The next start then refuses to use route table 52, since it cannot tell whose
-routes these are. This can also happen when the removal ended but a program hung. Look at the table with
-`ip route show table 52` and `ip -6 route show table 52`. Take out only the routes that name the TUN
-interface of the old node, with `ip route del` or `ip -6 route del`, the line that the table shows, and
-`table 52`. Its `throw` routes can stay. If another program has routes in this table, the node cannot
-start until that program uses another table.
+away with the node. The routes in table 52 have the protocol number 82. The next start on the same interface
+takes them over, and then removes those that it does not need.
+
+If table 52 holds any other route, the node refuses to start and changes nothing. That can be a route of
+another VPN program, or one that a crash of version 0.71 or older left, because those versions did not set the
+number. The error names the route, says why it does not count as one of the node, and gives the command that
+removes only that route. If another program uses the table, stop that program instead. Without policy routing,
+the routes are in the table `main`, and a start does not look for old ones there. Remove those by hand.
 
 ### macOS: one node in TUN mode
 
