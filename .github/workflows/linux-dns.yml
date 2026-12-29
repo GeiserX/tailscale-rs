@@ -1,0 +1,91 @@
+name: linux-dns
+
+on:
+  push:
+    branches:
+      - main
+    paths: &paths
+      - 'ts_host_net/**'
+      - 'ts_runtime/src/lib.rs'
+      - 'ts_runtime/src/netmon.rs'
+      - 'ts_runtime/src/tun_actor.rs'
+      - 'ts_test_util/**'
+      - 'tests/e2e/**'
+      - '.github/workflows/linux-dns.yml'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+  TS_RS_EXPERIMENT: this_is_unstable_software
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  # A real node on a host where the real `resolvconf` of Debian or openresolv manages
+  # `/etc/resolv.conf`: a start, a new lease, a stop, a killed process and the repair after it. The two
+  # packages exclude each other, and neither is on the runner, so each gets a container. This is not
+  # part of the `rust` workflow because it needs the package server of Debian.
+  resolvconf:
+    name: DNS through the real resolvconf and openresolv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: '1.95.0'
+          builder-triple: x86_64-unknown-linux-gnu
+          components: ''
+          cache-key: linux-dns
+
+      - name: Build the end-to-end tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$(cargo test -p geiserx_tailscale --test e2e --features tun --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "e2e") | .executable')"
+          cp "${bin}" "${RUNNER_TEMP}/e2e"
+
+      - name: Test with each package
+        shell: bash
+        env:
+          TEST: tun_resolvconf::the_real_resolvconf_gets_our_dns_and_loses_it
+        run: |
+          set -euo pipefail
+          failed=0
+          for package in resolvconf openresolv; do
+            echo "::group::${package}"
+            # The container has a mount at /etc/resolv.conf, so the package cannot make its link there.
+            # The test makes it, in its own copy of /etc.
+            docker run --rm --privileged -e TS_RS_EXPERIMENT -e RUST_BACKTRACE -e PACKAGE="${package}" \
+              -e TEST -e RUST_LOG=warn,ts_host_net=info -v "${RUNNER_TEMP}/e2e:/e2e:ro" \
+              debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 \
+              sh -ec '
+                export DEBIAN_FRONTEND=noninteractive
+                echo "resolvconf resolvconf/linkify-resolvconf boolean false" | debconf-set-selections
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends \
+                  "$PACKAGE" iproute2 iptables nftables procps > /dev/null
+                dpkg-query -W -f "tested with \${Package} \${Version}\n" "$PACKAGE"
+                /e2e --ignored --exact "$TEST"
+              ' 2>&1 | tee "${RUNNER_TEMP}/${package}.log" || failed=1
+            echo "::endgroup::"
+            # A name that matches no test passes too.
+            grep -Fxq "test ${TEST} ... ok" "${RUNNER_TEMP}/${package}.log" || failed=1
+          done
+          exit "${failed}"
