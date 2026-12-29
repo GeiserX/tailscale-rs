@@ -6015,8 +6015,8 @@ mod cached_replay_tests {
 
     /// A netmap cached on disk (raw `MapResponse` JSON, exactly what `NetmapCache` persists), in a
     /// directory private to this user so the cache's own vetting accepts it.
-    #[cfg(unix)]
     fn cache_dir_with(label: &str, tka_info: &str, peers: &str) -> std::path::PathBuf {
+        #[cfg(unix)]
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
         let dir = std::env::temp_dir().join(format!(
@@ -6025,6 +6025,7 @@ mod cached_replay_tests {
         ));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("scratch dir");
+        #[cfg(unix)]
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
 
         let body = format!(
@@ -6044,10 +6045,11 @@ mod cached_replay_tests {
                 }} }} }}
             }}"#
         );
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
             .open(dir.join(ts_control::NETMAP_CACHE_FILE))
             .expect("cache file");
         std::io::Write::write_all(&mut file, body.as_bytes()).expect("write cached netmap");
@@ -6109,6 +6111,76 @@ mod cached_replay_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Up to 0.71.0 the folder of the cache on Windows took its rights from its parent, so others could
+    /// change the chain and the netmap. A start in such a folder trusts neither: no cached peer is dialed
+    /// before the next sync, also if a netmap is there again. The same files in a folder that others can
+    /// only read bring the peer back.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_peer_is_trusted_from_a_folder_that_others_could_write() {
+        use base64::Engine as _;
+
+        use crate::tka_chain::{ChainState, TkaChainStore};
+
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (store, oldest, authority) = locked_tailnet(&signer);
+        let signature = NodeKeySignature::sign_direct(&SIGNED_PEER_KEY, &signer).serialize();
+        let peer = format!(
+            r#"{{"ID": 2, "StableID": "peer-2", "Name": "peer.example.ts.net.",
+                "Key": "nodekey:{}", "Addresses": ["100.64.0.2/32"], "KeySignature": "{}"}}"#,
+            "09".repeat(32),
+            base64::engine::general_purpose::STANDARD.encode(signature)
+        );
+        let tka_info = format!(
+            r#""TKAInfo": {{ "Head": "{}", "Disabled": false }},"#,
+            authority.head().to_base32()
+        );
+        let boot = ts_keys::NodePublicKey::from([1u8; 32]);
+        let peers = |update: &ts_control::StateUpdate| match &update.peer_update {
+            Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
+            None => 0,
+            other => panic!("{other:?}"),
+        };
+
+        for (label, rights, trusted) in [
+            ("others-read", "*S-1-1-0:(OI)(CI)R", true),
+            ("others-write", "*S-1-1-0:(OI)(CI)F", false),
+        ] {
+            let dir = cache_dir_with(label, &tka_info, &peer);
+            let cache = ts_control::NetmapCache::new(&dir);
+            crate::tka_chain::store_chain_fixture(
+                &cache,
+                &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+            );
+            let map = std::fs::read(cache.path()).unwrap();
+            let granted = std::process::Command::new("icacls")
+                .arg(&dir)
+                .args(["/grant", rights])
+                .output()
+                .unwrap();
+            assert!(granted.status.success(), "{granted:?}");
+
+            let opened = TkaChainStore::open(Some(&dir)).await.expect("the lease");
+            let chain = opened.load().await;
+            let replayed = super::load_cached_netmap(&cache, &chain, boot).await;
+            if trusted {
+                assert!(matches!(chain, ChainState::Verified(_)), "{label}");
+                let (update, _) = replayed.expect("the netmap is still there");
+                assert_eq!(peers(&update), 1, "{label}");
+            } else {
+                assert!(matches!(chain, ChainState::Unverifiable), "{label}");
+                assert!(replayed.is_none(), "the netmap is gone");
+                std::fs::write(cache.path(), &map).unwrap();
+                let (update, _) = super::load_cached_netmap(&cache, &chain, boot)
+                    .await
+                    .expect("the netmap loads");
+                assert_eq!(peers(&update), 0, "the old chain vouches for nobody");
+            }
+            drop(opened);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// A cached netmap with peers and no self node cannot be installed (the tracker's backend needs

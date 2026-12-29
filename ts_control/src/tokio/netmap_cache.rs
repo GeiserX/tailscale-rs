@@ -30,8 +30,8 @@
 //! **The persisted material is sensitive.** A `MapResponse` carries the tailnet's peer list with
 //! their node/disco public keys and endpoints, the DNS configuration, and the compiled packet
 //! filter. The cache directory is created `0700` and the file is written `0600` (Go writes its
-//! cache entries `0600` in `netmapcache.FileStore.Store`); on a platform without Unix modes the
-//! file inherits the directory's ACL. Nothing is written at all unless the embedder configured
+//! cache entries `0600` in `netmapcache.FileStore.Store`); on Windows both get an access list for
+//! this user and Administrators only. Nothing is written at all unless the embedder configured
 //! [`Config::netmap_cache_dir`](crate::Config::netmap_cache_dir) *and* control granted the
 //! attribute.
 //!
@@ -102,6 +102,11 @@ const NETMAP_CACHE_TMP_FILE: &str = "netmap.json.tmp";
 /// (`tka-profiles/<id>`, `tailnet-lock.go:532`), the chain is written whatever the netmap grant
 /// says, and [`NetmapCache::discard`] leaves it.
 pub const TKA_CHAIN_CACHE_FILE: &str = "tka-chain";
+
+/// The lock entry of a configured chain store: `<dir>/tka-chain.lock`, an empty private file that
+/// the runtime (`ts_runtime`) creates once and never removes or replaces, so every start contends on
+/// the same file.
+pub const TKA_CHAIN_LOCK_FILE: &str = "tka-chain.lock";
 
 /// Temporary file for the test fixture that stores a chain, renamed into place like the netmap's.
 #[cfg(test)]
@@ -623,8 +628,8 @@ async fn remove_entry(path: &Path) -> bool {
     }
 }
 
-/// Create `dir` (and its parents) private to this user — `0700` on Unix, the platform default
-/// elsewhere — and **require** that a directory that already exists is private too.
+/// Create `dir` (and its parents) private to this user — `0700` on Unix, a private access list on
+/// Windows — and **require** that a directory that already exists is private too.
 ///
 /// `DirBuilder::recursive` succeeds on an existing directory and leaves its mode and owner exactly
 /// as they are, so "created `0700`" says nothing about the directory the cache actually writes
@@ -643,13 +648,18 @@ async fn create_dir_private(dir: &Path) -> std::io::Result<()> {
         Err(e) => return Err(e),
     }
 
-    let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
+    crate::windows_acl::create_dir_all(dir)?;
+    #[cfg(not(windows))]
     {
-        builder.mode(0o700);
+        let mut builder = tokio::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            builder.mode(0o700);
+        }
+        builder.create(dir).await?;
     }
-    builder.create(dir).await?;
 
     let meta = tokio::fs::symlink_metadata(dir).await?;
     ensure_private(dir, &meta, Entry::Dir)
@@ -672,14 +682,18 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
 
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-    }
-
-    let mut file = opts.open(path).await?;
+    #[cfg(windows)]
+    let mut file = tokio::fs::File::from_std(crate::windows_acl::create_new_file(path)?);
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        opts.open(path).await?
+    };
     file.write_all(bytes).await?;
     file.flush().await
 }
@@ -701,9 +715,15 @@ async fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
     {
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
     let mut file = opts.open(path).await?;
     ensure_private(path, &file.metadata().await?, Entry::File)?;
+    #[cfg(windows)]
+    crate::windows_acl::ensure_private(&file).map_err(|e| refused(path, &alloc::format!("{e}")))?;
 
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).await?;
@@ -724,8 +744,9 @@ enum Entry {
 ///
 /// `meta` must come from a `symlink_metadata` or from an already-open handle, never from a
 /// path-following `metadata` — `is_dir`/`is_file` are then false for a symlink, so a symlink can
-/// never pass. On a platform without Unix modes only the type is checked and the entry inherits the
-/// directory's ACL, as the module doc says.
+/// never pass. On Windows a directory is private if its owner and its access list let in nobody but this
+/// user, SYSTEM and Administrators. The runtime makes one private at the start
+/// (`windows_cache_dir`), and here it is only checked.
 fn ensure_private(path: &Path, meta: &std::fs::Metadata, kind: Entry) -> std::io::Result<()> {
     let (ok, want) = match kind {
         Entry::Dir => (meta.is_dir(), "a directory"),
@@ -747,6 +768,11 @@ fn ensure_private(path: &Path, meta: &std::fs::Metadata, kind: Entry) -> std::io
         if meta.mode() & 0o077 != 0 {
             return Err(refused(path, "readable or writable by other users"));
         }
+    }
+    // A file is checked on its open handle instead, by `read_private`.
+    #[cfg(windows)]
+    if matches!(kind, Entry::Dir) {
+        crate::windows_cache_dir::ensure_private(path)?;
     }
 
     Ok(())
