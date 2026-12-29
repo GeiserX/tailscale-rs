@@ -205,6 +205,8 @@ struct Setup {
     /// The node-key expiry of a logout may fetch control's key over HTTP, so it dials the hanging
     /// listener and waits.
     expiry_dials: bool,
+    /// The flags of the first login.
+    login: ts_control::LoginFlags,
     /// Hold the registration until the test sends: `true` lets it finish, `false` stops the
     /// runner.
     hold: Option<(
@@ -310,7 +312,7 @@ impl Rig {
             Params {
                 config,
                 auth_key: setup.auth_key.then(|| "tskey-auth-test".to_owned()),
-                login: Default::default(),
+                login: setup.login,
                 env: env.clone(),
                 state_tx,
                 tka_authority,
@@ -678,6 +680,37 @@ async fn a_certificate_name_outlives_a_lost_control_connection_but_not_its_withd
 
     rig.names(E0, &[NAME]).await;
     assert!(listener.owns(NAME), "given back");
+}
+
+/// The first registration of a start with a new node key may have changed the key at control. So a
+/// logout after the client ended reports an error at once, and does not expire the start-up key.
+#[tokio::test]
+async fn a_logout_after_a_start_with_a_new_key_does_not_expire_the_old_one() {
+    for (login, expires) in [
+        (ts_control::LoginFlags::default(), true),
+        (ts_control::LoginFlags::INTERACTIVE, false),
+    ] {
+        // The client has ended. Control takes a connection and never answers, so an expiry waits.
+        let rig = Rig::with(Setup {
+            hanging_lock: true,
+            expiry_dials: true,
+            login,
+            ..Setup::default()
+        })
+        .await;
+        let mut logout = std::pin::pin!(async { rig.runner.ask(Logout).await });
+        let control = rig._tka_server.as_ref().unwrap();
+        tokio::select! {
+            _ = control.accept() => assert!(expires, "expired the start-up key"),
+            result = &mut logout => {
+                assert!(!expires, "{:?}", result.is_ok());
+                assert!(matches!(
+                    result,
+                    Err(kameo::error::SendError::HandlerError(ts_control::LogoutError::NetworkError))
+                ));
+            }
+        }
+    }
 }
 
 /// A logout ends the permission for every name, as in Go, which drops the network map
