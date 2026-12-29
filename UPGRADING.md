@@ -46,8 +46,9 @@ makes a new node key and logs in, as Go does. With an auth key it does that at o
   The device then reports the new `RegistrationError::TailnetLocked` and sends no new key. It does the same if
   it cannot read its stored lock. Use an auth key that is signed for Tailnet Lock.
 - If the tailnet no longer uses the lock, call `Device::tka_force_local_disable()` on that device. It removes
-  the stored lock from this node, and the login goes on by itself. The node keeps its identity, but it never
-  accepts that same lock again. The call now also removes a stored lock that cannot be read.
+  the stored lock from this node, and the login of the start goes on by itself. If a `Device::login` was
+  refused, call it again. The node keeps its identity, but it never accepts that same lock again. The call now
+  also removes a stored lock that cannot be read. The node can then accept the same lock again.
 
 ### Files on Windows
 
