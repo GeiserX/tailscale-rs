@@ -221,9 +221,15 @@ async fn an_expired_node_waits_for_its_program() {
     .await
     .unwrap();
     // Two more maps with the expired key bring no login either.
-    for ip in [None, Some("fd7a:115c:a1e0::9".parse().unwrap())] {
-        net.control.set_ipv6("a", ip);
-        within("the next map", device.watch_netmap()).await.unwrap();
+    for ip in ["fd7a:115c:a1e0::8", "fd7a:115c:a1e0::9"] {
+        let ip: std::net::Ipv6Addr = ip.parse().unwrap();
+        net.control.set_ipv6("a", Some(ip));
+        within("the next map", async {
+            while device.ipv6_addr().await.unwrap() != ip {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(*state.borrow(), DeviceState::Expired);
