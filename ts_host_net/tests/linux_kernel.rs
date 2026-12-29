@@ -720,16 +720,12 @@ fn root_a_rule_with_another_mark_survives_a_start_and_a_stop() {
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
     assert_eq!((foreign(), ours()), (6, 6));
-    // A crash: the rules stay, and the next start finds its own behind the others.
+    // A crash: the routes go with the interface. The rules stay, and the next start finds its own behind
+    // the others. The interface is only down for a moment, since a new one would have another address for
+    // IPv6.
     drop(host);
-    for command in [
-        "ip link del ts0",
-        "ip link add ts0 type dummy",
-        "ip addr add 100.64.0.1/32 dev ts0",
-        "ip link set ts0 up",
-    ] {
-        sh(command);
-    }
+    sh("ip link set ts0 down");
+    sh("ip link set ts0 up");
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
     assert_eq!((foreign(), ours()), (6, 6));
@@ -750,7 +746,7 @@ fn root_a_rule_with_another_mark_survives_a_start_and_a_stop() {
     assert_eq!(ours(), 0);
 }
 
-/// A route in table 52 that is not from this node stops the start, and nothing on the host changes. The
+/// A route in table 52 that is not from this node stops the start, and all routes and rules stay. The
 /// error gives a command that removes this route and no other.
 #[test]
 #[ignore = "needs root"]
@@ -759,6 +755,9 @@ fn root_a_route_of_another_program_in_table_52_stays() {
         return;
     }
     persistent_tun();
+    // A stop takes the address of the node off. Without another one, the kernel would then delete all IPv4
+    // routes of the interface.
+    sh("ip addr add 192.0.2.3/32 dev ts0");
     let before = state();
     let wanted = exit_node_and("198.51.100.0/24");
     let mut host = host_net().unwrap();
@@ -783,7 +782,9 @@ fn root_a_route_of_another_program_in_table_52_stays() {
         format!("-6 route add {net6} dev ts0 table 52"),
         format!("-6 route add {net6} dev lan0 proto 82 table 52"),
         format!("-6 route add {net6} dev ts0 proto 82 metric 7 table 52"),
-        format!("-6 route add {net6} proto 82 table 52 nexthop dev ts0 nexthop dev lan0"),
+        format!(
+            "-6 route add {net6} proto 82 table 52 nexthop via fe80::1 dev ts0 nexthop via fe80::2 dev lan0"
+        ),
         format!("-6 route add unreachable {net6} proto 82 table 52"),
     ] {
         sh(&format!("ip {route}"));
