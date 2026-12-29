@@ -672,6 +672,25 @@ trait Kernel {
     fn run(&self, family: Family, script: &str) -> Result<(), HostNetError>;
 }
 
+/// Whether a listing failed because there is nothing to list: the program is not installed, or the
+/// host has no such table. Only the text of the program tells this from any other failure.
+fn nothing_to_list(error: &HostNetError) -> bool {
+    let why = error.to_string();
+    [
+        // The program is not installed.
+        crate::process::MISSING,
+        "No such file or directory",
+        // iptables: the kernel has no such table, or no iptables at all.
+        "Table does not exist",
+        "do you need to insmod?",
+        // The kernel has no nf_tables, or no IPv6.
+        "Protocol not supported",
+        "Address family not supported",
+    ]
+    .iter()
+    .any(|text| why.contains(text))
+}
+
 /// Bring one table to `new`. `tracked` says that this process has rules in it, so failing to
 /// read it is an error; otherwise a table that cannot be read holds nothing of ours to remove.
 /// `managed` says that firewall management is on, and then the chain names are ours. Without it, only
@@ -687,7 +706,11 @@ fn commit(
 ) -> Result<(), HostNetError> {
     let mut live = match kernel.live(family, table) {
         Err(error) if new.is_none() && !tracked => {
-            tracing::debug!(%error, ?family, table, "no netfilter table to clean up");
+            if nothing_to_list(&error) {
+                tracing::debug!(%error, ?family, table, "no netfilter table to clean up");
+            } else {
+                tracing::warn!(%error, ?family, table, ?backend, "cannot read a netfilter table, so rules of an earlier process can still be there");
+            }
             return Ok(());
         }
         live => live?,
@@ -1932,6 +1955,52 @@ mod tests {
         assert!(go(false, None).is_ok());
         assert!(go(true, None).is_err());
         assert!(go(false, Some(table)).is_err());
+    }
+
+    /// Old rules can let traffic in, so a clean-up that could not look for them must say so. A host
+    /// without the table, or without the program, has none.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_clean_up_that_cannot_read_a_table_gives_a_warning() {
+        struct Fails<'a>(&'a str);
+        impl Kernel for Fails<'_> {
+            fn live(&self, _: Family, _: &str) -> Result<Live, HostNetError> {
+                Err(HostNetError::Route(self.0.into()))
+            }
+            fn run(&self, _: Family, _: &str) -> Result<(), HostNetError> {
+                panic!("wrote without reading")
+            }
+        }
+        let clean_up = |why: &str| {
+            commit(
+                &Fails(why),
+                IPT.backend,
+                Family::V4,
+                "filter",
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        };
+        let warned = || logs_contain("WARN") && logs_contain("cannot read a netfilter table");
+        let mut missing = std::process::Command::new("ts-no-such-program");
+        let missing = crate::process::output(&mut missing, "", crate::process::LIMIT).unwrap_err();
+        for nothing in [
+            &*format!("nft list ruleset: {missing}"),
+            "nft list ruleset: No such file or directory (os error 2)",
+            "iptables -t nat -S: iptables v1.8.10 (legacy): can't initialize iptables table `nat': \
+             Table does not exist (do you need to insmod?)",
+            "iptables -t nat -S: iptables v1.8.10 (legacy): can't initialize iptables table `nat': \
+             iptables who? (do you need to insmod?)",
+            "ip6tables -t filter -S: ip6tables v1.8.10 (legacy): can't initialize ip6tables table \
+             `filter': Address family not supported by protocol",
+        ] {
+            clean_up(nothing);
+            assert!(!warned(), "{nothing}");
+        }
+        clean_up("iptables -t filter -S: Another app is currently holding the xtables lock");
+        assert!(warned());
     }
 
     #[test]

@@ -307,10 +307,10 @@ The `Device` API is unchanged. For direct users of the async packet engine:
   `NetfilterMode::NoDivert`. The node then fills its chains but adds no jumps and no connection mark
   rules. Add the jumps to `ts-input`, `ts-forward` and `ts-postrouting` that you need, in the order that
   you want.
-- If a program that the node runs for the first routes hangs, for example `ip`, the start of the node now
-  fails after a time limit of about 10 seconds. Before, the start waited for it without end. A start also
-  fails if these routes cannot go in for another reason, which is not new. So let your service manager
-  start the node again after a failure. The log has the reason.
+- If a program that the node runs hangs, for example `ip`, and the first routes are not in place because
+  of that, the start of the node now fails after a time limit of about 10 seconds. Before, the start waited
+  for the program without end. A start also fails if these routes cannot go in for another reason, which is
+  not new. So let your service manager start the node again after a failure. The log has the reason.
 - The node takes the programs it runs, such as `ip` and `iptables`, only from absolute directories in
   `PATH`. Check the `PATH` of the service that starts the node. Replace a relative directory, `.` or an
   empty entry with the full path of the directory that has these programs.

@@ -14,6 +14,9 @@ use std::{
 /// For one program. `iptables` waits up to 5 s for its lock by itself.
 pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 
+/// The text, after the name of the program, of the error for a program that is not installed.
+pub(crate) const MISSING: &str = "is in no absolute directory of PATH";
+
 /// For all programs of one change of the DNS settings together. Go allows 1 s (v1.106.8
 /// `net/dns/manager_linux.go:39-44`), but it only sends messages, and here a program starts for each.
 pub(crate) const DNS_LIMIT: Duration = Duration::from_secs(5);
@@ -152,7 +155,7 @@ fn absolute(command: &Command) -> io::Result<Command> {
     };
     let found: PathBuf = found.ok_or_else(|| {
         let program = program.display();
-        let why = format!("{program} is in no absolute directory of PATH");
+        let why = format!("{program} {MISSING}");
         io::Error::new(ErrorKind::NotFound, why)
     })?;
     let mut all = Command::new(found);
