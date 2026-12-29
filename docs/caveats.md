@@ -292,9 +292,10 @@ If table 52 holds any other route, the node refuses to start and removes no rout
 route of another VPN program, or one that a crash of version 0.71 or older left, because those versions did
 not set the number. The error names the route, says why it does not count as one of the node, and gives the
 command that removes only that route. If another route in the table has the same destination and metric, there
-is no such command. Look at the routes then, and remove the foreign one by hand. If another program uses the
-table, stop that program instead. Without policy routing, the routes are in the table `main`, and a start does
-not look for old ones there. Remove those by hand.
+is no such command. Look at the routes then, and remove the foreign one by hand. Then look at the routes
+again, because Linux can remove the route of the node instead. If another program uses the table, stop that
+program instead. Without policy routing, the routes are in the table `main`, and a start does not look for old
+ones there. Remove those by hand.
 
 After such a refusal, the node still takes its own address off the interface. If that was the only IPv4
 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit node.
