@@ -106,6 +106,41 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** keep waiting for a login that the program started on an expired node ([334d746](https://github.com/GeiserX/tailscale-rs/commit/334d74608616d861882cf049f302306b5959ad4c))
 * **windows:** keep the key file and the netmap cache from other users ([99ca448](https://github.com/GeiserX/tailscale-rs/commit/99ca448db60a9ee16d44e2ffaf89ab715682ba42))
 
+<!-- changelog.d -->
+### Change details
+
+* **control:** a node that starts with an expired node key now logs in with a new one, as in Go: with its auth
+  key, or at a login URL. It keeps its machine key and its address. Before, it stayed offline with
+  `RegistrationError::KeyExpired`. A restart with a valid auth key therefore brings an expired node back.
+  `Device::login` now works after a refused first registration. The new error
+  `RegistrationError::TailnetLocked` says that Tailnet Lock holds the new key back. See `UPGRADING.md`.
+* **config:** `Config::reauth_on_expiry` is now `false` by default, as in Go. A node with an auth key stays
+  offline when its node key expires, until the program logs in. Before, it logged in by itself, also after
+  an admin had expired the key. Set the option to `true` to keep that. C, Python and Elixir have the
+  option now too. See `UPGRADING.md`.
+* **linux:** A node on a TUN interface that outlives it starts again after a crash. Before, it found its own
+  old routes in route table 52, took them for those of another program and refused to start. Its routes in
+  that table now have the protocol number 82. A start takes over the routes that have it and go to the node's
+  own interface, and then removes those that it does not need.
+  * If table 52 holds any other route, the node still refuses to start. The error now names the route, says
+    why it does not count as one of the node, and gives a command that removes only that route. If another
+    route has the same destination and metric, no command is sure to do that, so there is none.
+  * A crash of 0.71 or older on such an interface leaves routes without the number. Remove them once by hand.
+    See [UPGRADING.md](UPGRADING.md).
+  * A policy rule of another program at a priority that the node uses now gives a warning.
+    A start or stop no longer deletes such a rule if it has another firewall mark than the node's own.
+* **device:** `Device::new_with_login` starts a device whose first login makes a new node key, as Go's
+  `tailscale up --force-reauth` does. It registers once, so an auth key that works only once is enough, and
+  the old key stays in use until control has accepted the new one.
+* **runtime:** `Device::wait_until_running` right after `Device::login` no longer returns the expiry or the
+  removal from before that login. The device shows `DeviceState::Reauthenticating` while the login is under
+  way and until the next network map.
+* **windows:** Only the user of the program and Administrators can open the key file and the netmap cache.
+  Before, both took their rights from their folder, so in a shared folder other accounts could read the
+  node's private keys, or change the cached netmap. Another account without administrator rights can no
+  longer use a shared key file. See `UPGRADING.md`.
+<!-- /changelog.d -->
+
 ## [0.71.1](https://github.com/GeiserX/tailscale-rs/compare/v0.71.0...v0.71.1) (2026-12-29)
 
 
