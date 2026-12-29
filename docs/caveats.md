@@ -162,6 +162,14 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   waits for its TCP retry. A moment also remains between the check and the sending, and a question can
   go out on another network in that moment. This is so for IPv4 too.
 
+### Answering DNS for nodes that use this one as an exit node
+
+An exit node with `forward_exit_egress` also answers the DNS questions of the nodes that use it. It sends
+every name that it does not know itself to the DNS server of its own host, as in Go. This includes the
+names for which the tailnet sets another DNS server (split DNS). So the host's DNS server sees these
+private names, and they resolve only if it knows them. The node uses the DNS servers of the tailnet only
+if the host has none.
+
 ### Carrying IPv6 for other nodes
 
 A subnet router can advertise IPv6 routes and 4via6 routes, and an exit node carries IPv6 traffic.

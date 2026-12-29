@@ -138,6 +138,9 @@ pub struct Config {
     /// peers' traffic egresses via our IP, it is strictly opt-in. On a host without IPv6, the
     /// forwarder rejects IPv6 traffic (TCP RST / ICMPv6 prohibited) so clients fall back to IPv4
     /// immediately.
+    ///
+    /// With [`forward_exit_egress`](Config::forward_exit_egress), DNS questions of those peers go to the
+    /// DNS server of this host, also for names that have a split-DNS server in the tailnet, as in Go.
     pub advertise_exit_node: bool,
 
     /// TCP ports the inbound forwarder accepts and splices to real OS sockets, for every advertised
