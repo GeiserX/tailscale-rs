@@ -299,7 +299,7 @@ pub struct Status {
     pub in_map_poll: bool,
     /// A map response, only while logged in and in the map poll.
     pub map: Option<MapUpdate>,
-    /// Only with `map`, as in Go.
+    /// With `map`, as in Go, and with the success of a login that gave the node a new key.
     pub persist: Option<Persist>,
 }
 

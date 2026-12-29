@@ -253,8 +253,14 @@ impl Backend {
 
     /// Whether the last answer control gave about this node's credentials refused them. A network or
     /// HTTP error, or a login URL that ran out, says nothing about them, so the refusal stands.
-    fn refused(&self) -> bool {
+    pub(crate) fn refused(&self) -> bool {
         matches!(&self.phase, Phase::Failed(reason) if reason.is_permanent())
+    }
+
+    /// Whether that refusal was about the node key itself, so that no login with it can succeed.
+    pub(crate) fn key_refused(&self) -> bool {
+        use RegistrationError::{KeyExpired, TailnetLocked};
+        matches!(&self.phase, Phase::Failed(KeyExpired | TailnetLocked))
     }
 
     /// The control client is started under `epoch` and registers for the goal `login_gen`.
@@ -267,6 +273,21 @@ impl Backend {
     /// Whether the client's first registration has not succeeded yet.
     pub(crate) fn registering(&self) -> bool {
         !matches!(self.phase, Phase::Registered)
+    }
+
+    /// Control took a new node key at the first registration: an expiry known so far is the old
+    /// key's. The report of that registration publishes the change.
+    pub(crate) fn on_first_new_key(&mut self) {
+        self.expiry = Expiry::Live;
+    }
+
+    /// The stored Tailnet Lock is gone. If it held the first registration back, that goes on with its
+    /// next try, so the refusal is over.
+    pub(crate) fn on_lock_removed(&mut self) {
+        if matches!(&self.phase, Phase::Failed(RegistrationError::TailnetLocked)) {
+            self.phase = Phase::Registering(None);
+            self.publish_if_modified();
+        }
     }
 
     /// The first registration succeeded: the node is up with the first map that names it
@@ -322,6 +343,10 @@ impl Backend {
         let (tx, rx) = watch::channel(None);
         self.login_events = Some(tx);
         self.accepted = false;
+        if self.refused() {
+            // The new login takes the place of the first registration that was refused.
+            self.phase = Phase::Registering(None);
+        }
         self.publish_if_modified();
         rx
     }
@@ -613,6 +638,37 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u), true));
         b.on_startup(StartupEvent::Approval);
         assert_eq!(take(&mut rx), (DeviceState::NeedsMachineAuth, true));
+    }
+
+    /// A new login, or the removal of the stored lock, ends the refusal of the first registration: a
+    /// wait after it does not end with the old answer.
+    #[test]
+    fn a_new_try_ends_the_refusal_of_the_first_registration() {
+        for reason in [
+            RegistrationError::AuthRejected("spent key".into()),
+            RegistrationError::KeyExpired,
+            RegistrationError::TailnetLocked,
+        ] {
+            let locked = reason == RegistrationError::TailnetLocked;
+            let refused = DeviceState::Failed(reason.clone());
+            let (mut b, mut rx, _) = backend();
+            b.on_started(Epoch::initial(), LoginGen::next());
+            b.on_startup(StartupEvent::Failed(reason.clone()));
+            assert_eq!(take(&mut rx), (refused.clone(), true));
+            b.on_lock_removed();
+            let after = if locked {
+                DeviceState::Connecting
+            } else {
+                refused.clone()
+            };
+            assert_eq!(take(&mut rx), (after, locked));
+
+            b.on_startup(StartupEvent::Failed(reason));
+            assert_eq!(take(&mut rx).0, refused);
+            drop(b.watch_login());
+            assert_eq!(take(&mut rx), (DeviceState::Connecting, true));
+            assert!(b.registering() && !b.refused());
+        }
     }
 
     /// A start-up failure publishes `Failed` with its reason, from any start-up state.

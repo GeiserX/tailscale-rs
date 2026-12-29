@@ -1135,11 +1135,16 @@ revision does not re-derive them.
   refusal to port rather than to infer.
 
 - **The register response's two instructions — re-sign this node key, and regenerate the expired one
-  — are both ignored** (`control/controlclient/direct.go`: `doLoginOrRegen`, the
+  — are half followed** (`control/controlclient/direct.go`: `doLoginOrRegen`, the
   `if len(resp.NodeKeySignature) > 0` and `if resp.NodeKeyExpired` arms of `doLogin`, and the
   `tka.ResignNKS(persist.NetworkLockKey, tryingNewKey.Public(), opt.OldNodeKeySignature)` call) —
-  **needs port**, and it is the row most likely to present as a node that simply stops working one
-  day rather than as a node that never worked. The crypto it calls (`tka/sig.go`: `ResignNKS`,
+  **needs port** for the signature. The expired key is ported: a login makes one new key and registers
+  it on the same connection, once for each login, also at the first registration after a start
+  (`on_login` in [`ts_control/src/tokio/client.rs`](ts_control/src/tokio/client.rs)). While Tailnet Lock
+  is on, only an auth key that is signed for it (`--TL`) signs the new key; without one the login ends
+  with `TAILNET_LOCK_REFUSAL` and the new key is not sent. Go signs it
+  again with the old signature if control returned that one, and sends it unsigned if control only said
+  that the key expired. The crypto it calls (`tka/sig.go`: `ResignNKS`,
   `maybeTrimRotationSignatureChain`) is ported as `ts_tka::resign_nks`. The outbound wire half is
   ported too, with no caller yet: `register` ([`ts_control/src/tokio/register.rs`](ts_control/src/tokio/register.rs))
   can send a signature as `RegisterRequest.NodeKeySignature` in Go's `[]byte` form (padded standard
@@ -1166,12 +1171,8 @@ revision does not re-derive them.
   offered is expired; Go logs it without PII and returns `mustRegen` so the second pass generates a
   fresh node key (moving the current one to `OldPrivateNodeKey`), and it treats `regen=true` *with*
   `NodeKeyExpired` as a contradiction and errors — `weird: regen=true but server says NodeKeyExpired`.
-  Here, `classify_register_response` ([`ts_control/src/tokio/register.rs`](ts_control/src/tokio/register.rs))
-  reads exactly three things: `machine_authorized`, `auth_url` and `error`. `node_key_signature` and
-  `node_key_expired` are both modelled on `RegisterResponse` and are read by nothing in the tree, so
-  a response carrying either instruction is classified by authorization, auth URL and error alone:
-  authorized, it is a success; otherwise, with no URL and no error, it is `MachineNotAuthorized(None)`
-  and the caller retries the same key with the same missing signature.
+  Here, `LoginAnswer` ([`ts_control/src/tokio/register.rs`](ts_control/src/tokio/register.rs)) tells the
+  two instructions apart from a success before it reads the URL or the authorization.
   The node-key rotation machinery it would need is already here: `ts_keys::NodeState` carries
   `old_node_key` and the register path already logs `re-registering with OldNodeKey set`, and
   `network_lock_keys` is persisted and its public half already goes out as `RegisterRequest.nl_key` —
@@ -1181,9 +1182,7 @@ revision does not re-derive them.
   credential, or a rotation with an empty pubkey) is not counted, so a chain of 15 keys that holds
   one is not trimmed and its re-signed form is too deep for either decoder. Go returns those bytes
   without an error, and its register path sends them unchanged.
-  The port is the loop, not the crypto: classify the two fields into the existing typed error set,
-  re-sign or regenerate, and retry **once**. Go's single retry is the behaviour to copy, not an
-  unbounded loop. The refusals to carry: the signature is used verbatim when it already covers the
+  What is left to port is the re-signing in that loop. The refusals to carry: the signature is used verbatim when it already covers the
   key being registered rather than being needlessly re-wrapped; a chain that already names more
   than 15 node keys is trimmed before it is wrapped; a re-sign failure is logged and registration
   proceeds *without* a signature (Go's `ResignNKS` error path does not abort the register); and

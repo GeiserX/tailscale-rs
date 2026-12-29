@@ -1786,7 +1786,8 @@ impl Runtime {
 
     /// Submit a login for a registered device. An interactive start may
     /// reuse a recent URL. A plain login always replaces the previous goal. During the first
-    /// registration this fails with [`Starting`](control_runner::LoginError::Starting).
+    /// registration this fails with [`Starting`](control_runner::LoginError::Starting), until control
+    /// or Tailnet Lock refused it.
     pub async fn login(
         &self,
         flags: ts_control::LoginFlags,
@@ -2977,8 +2978,10 @@ impl Runtime {
     ///   with backoff and reaches `Running` once control can be reached.
     /// - `Control`: control answered with an error, for example an HTTP 500. **Transient** like the
     ///   one above.
-    /// - `KeyExpired`: control says that the start-up key is no longer valid. **Permanent**. A key that
-    ///   expires later shows in [`watch_state`](Self::watch_state).
+    /// - `KeyExpired`: control refused the start-up key as expired, and the new one too.
+    ///   **Permanent**. A key that expires later shows in [`watch_state`](Self::watch_state).
+    /// - `TailnetLocked`: the login needs a new node key that Tailnet Lock would not accept.
+    ///   **Permanent**.
     /// - `LoggedOut`: a [`logout`](Self::logout) ended the registration. **Permanent** for this
     ///   runtime.
     /// - `Timeout`: no settled state within `timeout`.

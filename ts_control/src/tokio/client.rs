@@ -33,7 +33,7 @@ use crate::{
         netmap_cache_writer::NetmapCacheWriter,
         ping::{PingDedupe, handle_ping},
         register::{
-            LoginAnswer, RegistrationError, SIGNATURE_DEMAND, register_login, register_once,
+            LoginAnswer, RegistrationError, TAILNET_LOCK_REFUSAL, register_login, register_once,
         },
         status::{
             AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
@@ -364,6 +364,11 @@ impl AsyncControlClient {
     /// With `paused`, the client starts as [`ControlHandle::set_paused`] leaves it: nothing dials
     /// control until that is lifted (`auto.go:169-174`).
     ///
+    /// If control says that the node key expired, the loop makes one new key and registers that, with
+    /// the old one as its `OldNodeKey` (Go `doLoginOrRegen`, v1.106.8 `direct.go:539-550`). The
+    /// first status after control took it carries the new key. A caller that knows about Tailnet Lock
+    /// uses [`start_guarded`](Self::start_guarded).
+    ///
     /// Fails only for a configuration that no retry can fix.
     pub fn start(
         config: &crate::Config,
@@ -373,10 +378,39 @@ impl AsyncControlClient {
         login_gen: LoginGen,
         paused: bool,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
+        Self::start_with(config, node_keys, auth_key, epoch, login_gen, paused, None)
+    }
+
+    /// Like [`start`](Self::start), but ask `locked` before every registration that carries a new
+    /// node key. While it says yes, the new key stays here and the login fails with
+    /// [`TAILNET_LOCK_REFUSAL`], unless the auth key signs the new key. The callback must be
+    /// synchronous and nonblocking.
+    pub fn start_guarded(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        auth_key: Option<&str>,
+        epoch: Epoch,
+        login_gen: LoginGen,
+        paused: bool,
+        locked: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(Self, StatusReceiver, Sideband), Error> {
+        let guard = Some(RotationGuard(Arc::new(locked)));
+        Self::start_with(config, node_keys, auth_key, epoch, login_gen, paused, guard)
+    }
+
+    fn start_with(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        auth_key: Option<&str>,
+        epoch: Epoch,
+        login_gen: LoginGen,
+        paused: bool,
+        guard: Option<RotationGuard>,
+    ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         config.validate()?;
         let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
         let mut started = ClientLoop::new(params);
-        started.0.register_first();
+        started.0.register_first(guard);
         // The loop applies the pause before it first polls that registration.
         started.1.set_paused(paused);
         Ok(Self::spawn(started))
@@ -475,7 +509,7 @@ impl AsyncControlClient {
             })
         }));
         let mut started = ClientLoop::new(params);
-        started.0.register_first();
+        started.0.register_first(None);
         Self::spawn(started)
     }
 
@@ -1358,6 +1392,8 @@ impl LoopParams {
 struct Shared {
     config: crate::Config,
     auth_key: Option<String>,
+    /// The auth key signs a new node key for Tailnet Lock ([`signs_new_node_key`]).
+    signed_auth_key: bool,
     connector: Connector,
     netmap_cache: Option<NetmapCacheWriter>,
     map_url: Url,
@@ -1368,10 +1404,8 @@ struct Shared {
 #[derive(Debug, Default)]
 struct Goal {
     /// The client's first registration ([`AsyncControlClient::start`]). A rejection does not end
-    /// it. It sends the start-up key and never makes one, where Go's makes one on `NodeKeyExpired`
-    /// (`direct.go:536-547`). Before the first netmap the node does not know whether Tailnet Lock
-    /// is on, and it cannot re-sign a new key yet, so the lock could shut a new key out. An
-    /// expired key and a signature demand are reported as such, and no map poll starts.
+    /// it. It sends the start-up key, and makes one new key if control says that this one expired,
+    /// as Go does (`doLoginOrRegen`, v1.106.8 `direct.go:539-550`).
     first: bool,
     url: Option<Url>,
     /// Go `tryingNewKey`: sent to control, but never used by a poll until committed.
@@ -1386,6 +1420,12 @@ struct Goal {
 fn install_trial(keys: &mut ts_keys::NodeState, trial: ts_keys::NodeKeyPair) {
     keys.old_node_key = Some(keys.node_keys.public);
     keys.node_keys = trial;
+}
+
+/// Whether `auth_key` is signed for Tailnet Lock: it carries a credential that signs a new node key,
+/// as `register_login` does with it.
+pub fn signs_new_node_key(auth_key: Option<&str>) -> bool {
+    auth_key.is_some_and(|key| matches!(ts_tka::decode_wrapped_authkey(key), Ok(Some(_))))
 }
 
 type LoginResult = Result<(Http2<BytesBody>, LoginAnswer), RegistrationError>;
@@ -1725,6 +1765,7 @@ impl ClientLoop {
         let client_loop = Self {
             shared: Arc::new(Shared {
                 config: p.config,
+                signed_auth_key: signs_new_node_key(p.auth_key.as_deref()),
                 auth_key: p.auth_key,
                 connector: p.connector,
                 netmap_cache: p.netmap_cache,
@@ -1793,10 +1834,11 @@ impl ClientLoop {
     }
 
     /// Begin the first registration, before [`run`](Self::run).
-    fn register_first(&mut self) {
+    fn register_first(&mut self, guard: Option<RotationGuard>) {
         self.auth.logged_in = false;
         self.auth.goal = Some(Goal {
             first: true,
+            guard,
             ..Goal::default()
         });
         self.start_login(None, core::time::Duration::ZERO);
@@ -1887,6 +1929,14 @@ impl ClientLoop {
             map: None,
             persist: None,
         }
+    }
+
+    /// The committed node key, for whoever stores it.
+    fn persist(&mut self) -> Persist {
+        if self.node_pair.public != self.keys.node_keys.public {
+            self.node_pair = Arc::new(self.keys.node_keys.clone());
+        }
+        Persist::new(self.node_pair.clone(), self.keys.old_node_key)
     }
 
     fn update_pause(&mut self) {
@@ -2085,7 +2135,12 @@ impl ClientLoop {
         if let Some(trial) = &goal.trial {
             install_trial(&mut keys, trial.clone());
         }
-        let guard = goal.trial.as_ref().and(goal.guard.clone());
+        // A new key that the auth key signs needs no guard.
+        let guard = goal
+            .trial
+            .as_ref()
+            .filter(|_| !self.shared.signed_auth_key)
+            .and(goal.guard.clone());
         let followup = goal.url.clone();
         let shared = self.shared.clone();
         let carried = self.carried.clone();
@@ -2106,9 +2161,7 @@ impl ClientLoop {
                 // A lock may have appeared during backoff, dial, or the first POST.
                 // Go re-signs here (direct.go:741-751). Until then fail uncommitted.
                 if guard.is_some_and(|guard| (guard.0)()) {
-                    return Err(RegistrationError::Rejected(
-                        "Tailnet Lock prevents unsigned node key rotation".into(),
-                    ));
+                    return Err(RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into()));
                 }
                 let answer = register_login(
                     &shared.config,
@@ -2131,18 +2184,24 @@ impl ClientLoop {
     /// Apply a submitted registration before polling either machine again. Only the current
     /// goal's future is polled, so a superseded request cannot commit a key.
     fn on_login(&mut self, answer: LoginResult) {
+        let mut new_key = false;
         let Some(goal) = self.auth.goal.as_mut() else {
             return;
         };
-        // Control refuses the only key a first registration has, so the login at the old URL cannot
-        // end well either. The next request asks anew.
+        // Control refuses the key of a first registration, so the login at the old URL cannot end
+        // well either. The next request asks anew.
         if goal.first && matches!(answer, Ok((_, LoginAnswer::Expired | LoginAnswer::Demand))) {
             goal.url = None;
         }
+        // Control sends the old signature back when Tailnet Lock is on. Only an auth key that carries
+        // its own credential signs a new key then.
+        let may_rotate = match &answer {
+            Ok((_, LoginAnswer::Expired)) => true,
+            Ok((_, LoginAnswer::Demand)) => self.shared.signed_auth_key,
+            _ => false,
+        };
         let result = match answer {
-            Ok((conn, LoginAnswer::Expired))
-                if goal.url.is_none() && !goal.made_key && !goal.first =>
-            {
+            Ok((conn, _)) if may_rotate && goal.url.is_none() && !goal.made_key => {
                 // Go `doLoginOrRegen` (`direct.go:536-547`). Remember this key before the
                 // second call so a timeout or transport failure cannot regenerate again.
                 goal.trial = Some(ts_keys::NodeKeyPair::new());
@@ -2155,7 +2214,7 @@ impl ClientLoop {
             )),
             // Go re-signs and registers again (`direct.go:541-544`). Until then stop here.
             Ok((_, LoginAnswer::Demand)) => {
-                Err(RegistrationError::Rejected(SIGNATURE_DEMAND.into()))
+                Err(RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into()))
             }
             Ok((_, LoginAnswer::Url(url))) => {
                 Err(RegistrationError::MachineNotAuthorized(Some(url)))
@@ -2166,6 +2225,7 @@ impl ClientLoop {
                 // reports that the poll stopped.
                 goal.url = None;
                 let trial = goal.trial.take();
+                new_key = trial.is_some();
                 self.end_attempt();
                 self.m.map.wait = None;
                 if let Some(trial) = trial {
@@ -2202,9 +2262,13 @@ impl ClientLoop {
             Err(_) => self.m.login_backoff.next_login_delay(&mut rand::rng()),
             Ok(()) => core::time::Duration::ZERO,
         };
+        // Control knows this node by the new key from now on, so it goes out with the login's result.
+        // Go sends it with the next netmap (`auto.go:730-732`): a crash before that loses the key.
+        let persist = new_key.then(|| self.persist());
         if let Some(outcome) = self.auth.on_registered(result) {
             self.outbox.push(Status {
                 auth: Some(outcome),
+                persist,
                 ..self.status()
             });
         }
@@ -2560,10 +2624,7 @@ impl ClientLoop {
         if !self.auth.logged_in {
             return;
         }
-        if self.node_pair.public != self.keys.node_keys.public {
-            self.node_pair = Arc::new(self.keys.node_keys.clone());
-        }
-        let persist = Persist::new(self.node_pair.clone(), self.keys.old_node_key);
+        let persist = self.persist();
         let st = Status {
             map: Some(MapUpdate {
                 cursor,

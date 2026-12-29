@@ -86,7 +86,8 @@ pub mod _internal {
     /// `reauth_on_expiry` (bool, off by default): log in again with a new node key and the auth key when
     /// the node key expires while the node runs. Without it, an expired node stays offline. With it,
     /// the node also comes back after an admin expired its key, because it cannot tell the two apart.
-    /// The auth key must still be valid. The option has no effect at a start.
+    /// The auth key must still be valid. The option has no effect at a start: a node that starts with an
+    /// expired key always logs in again with a new one.
     #[pyfunction]
     #[pyo3(signature = (
         key_file_path=None, /, auth_key=None, *, control_server_url=None, hostname=None, tags=None, keys=None,

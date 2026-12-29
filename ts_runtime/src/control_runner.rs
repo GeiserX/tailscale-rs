@@ -380,6 +380,13 @@ impl kameo::Actor for ControlRunner {
         // paused then, so it does not dial first. Later reports arrive as messages.
         subscribe_inputs(&params.env, &slf).await?;
         let paused = !params.env.network_up().await;
+        // No map says yet whether Tailnet Lock is on, so the stored chain does. One that cannot be
+        // read counts as a lock.
+        let locked = {
+            let enforced = params.tka_authority.subscribe();
+            let unreadable = authority.unreadable();
+            move || enforced.borrow().is_some() || *unreadable.borrow()
+        };
         #[cfg(test)]
         let registered = params.registered.take();
         #[cfg(test)]
@@ -391,23 +398,25 @@ impl kameo::Actor for ControlRunner {
                 hold = Some(held);
                 Ok((client, statuses, sideband))
             }
-            None => AsyncControlClient::start(
+            None => AsyncControlClient::start_guarded(
                 &params.config,
                 &params.env.keys,
                 params.auth_key.as_deref(),
                 epoch,
                 login_gen,
                 paused,
+                locked,
             ),
         };
         #[cfg(not(test))]
-        let started = AsyncControlClient::start(
+        let started = AsyncControlClient::start_guarded(
             &params.config,
             &params.env.keys,
             params.auth_key.as_deref(),
             epoch,
             login_gen,
             paused,
+            locked,
         );
         let (mut client, statuses, sideband) = started.map_err(|e| {
             // This node's own configuration is wrong, so no retry can succeed. Go rejects it
@@ -1232,6 +1241,23 @@ mod msg_impl {
         pub async fn tka_force_local_disable(&mut self) -> Result<(), std::io::Error> {
             let not_active =
                 || std::io::Error::new(std::io::ErrorKind::NotFound, "tailnet lock is not active");
+            // A stored chain that this node cannot read has no StateID to refuse later. It is only
+            // removed, since it counts as a lock at a start.
+            if matches!(self.authority.chain(), ChainState::Unverifiable) {
+                self.finish_tka_task().await;
+            }
+            if matches!(self.authority.chain(), ChainState::Unverifiable) {
+                let change = self
+                    .authority
+                    .force_local_disable()
+                    .await
+                    .map_err(std::io::Error::other)?;
+                publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change)
+                    .await;
+                self.update_tka_health();
+                self.backend.on_lock_removed();
+                return Ok(());
+            }
             // Go checks `b.tka == nil` before touching anything (`tailnet-lock.go:815-817`). Check
             // first here too: stopping the task also drops the maps held for a first sync, which
             // must not happen on a call that then refuses.
@@ -1253,6 +1279,7 @@ mod msg_impl {
                 .map_err(std::io::Error::other)?;
             publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
             self.update_tka_health();
+            self.backend.on_lock_removed();
             Ok(())
         }
 
@@ -1765,16 +1792,19 @@ mod msg_impl {
             if self.backend.current_login().is_none() {
                 return Err(LoginError::Closed);
             }
-            // The first registration already waits for its person, admin or control.
-            if self.backend.registering() {
+            // The first registration already waits for its person, admin or control. Once control has
+            // refused it, a new login takes its place.
+            if self.backend.registering() && !self.backend.refused() {
                 return Err(LoginError::Starting);
             }
             if resume && let Some(progress) = self.backend.resume_login() {
                 return Ok(progress);
             }
             // Go control/controlclient/direct.go:653,667-678. Only a live
-            // self map supplies the expiry, even before the withdrawal wake.
+            // self map supplies the expiry, even before the withdrawal wake. After a refusal for
+            // another reason the key can still be good, so a plain login tries it first (`:725-727`).
             flags.new_node_key |= resume
+                || self.backend.key_refused()
                 || self
                     .self_node
                     .borrow()
@@ -1840,7 +1870,7 @@ mod msg_impl {
                         // The run loop has ended: expire the key directly, as before it existed.
                         self.enter_epoch().await;
                         let config = self.params.config.clone();
-                        let keys = self.params.env.keys.clone();
+                        let keys = self.handoff.keys().clone();
                         let (held, epoch) = (self.params.key_held.clone(), self.backend.epoch());
                         let cache = self.client.netmap_cache().cloned();
                         self.spawn_until_shutdown(async move {
@@ -3216,11 +3246,19 @@ impl ControlRunner {
     fn prepare_and_send_login(&mut self, flags: LoginFlags) -> Result<(), ts_control::SubmitError> {
         let authority = self.tka_authority.subscribe();
         let status = self.tka.subscribe();
+        // Before the first map, a stored chain that cannot be read counts as a lock.
+        let unreadable = self
+            .backend
+            .registering()
+            .then(|| self.authority.unreadable());
         let reserve = self.client.handle().try_reserve_login().map(|permit| {
             move |login_gen, flags| {
                 permit.send_guarded(login_gen, flags, move || {
                     authority.borrow().is_some()
                         || status.borrow().as_ref().is_some_and(TkaStatus::is_enabled)
+                        || unreadable
+                            .as_ref()
+                            .is_some_and(|unreadable| *unreadable.borrow())
                 })
             }
         });
@@ -3230,6 +3268,17 @@ impl ControlRunner {
     /// A result of the client's first registration, which the client repeats until control
     /// authorizes this node.
     async fn on_first_auth(&mut self, kind: AuthKind) {
+        self.apply_first_auth(kind.clone()).await;
+        // A program that replaced a refused first registration watches its own login. It hears of the
+        // result after the state shows it, and of no URL that this node may not open.
+        let refused_url = matches!(kind, AuthKind::Url(_))
+            && !matches!(self.backend.project(), crate::DeviceState::NeedsLogin(_));
+        if !refused_url {
+            self.backend.login_event(&kind);
+        }
+    }
+
+    async fn apply_first_auth(&mut self, kind: AuthKind) {
         match kind {
             AuthKind::Succeeded => self.on_first_registration().await,
             AuthKind::Url(url) => {
@@ -3261,9 +3310,10 @@ impl ControlRunner {
             // Control chooses the reason's text, so it goes to the caller and not to the log.
             AuthKind::Rejected(reason) => {
                 tracing::warn!("control rejected the registration; retrying with backoff");
-                self.backend.on_startup(StartupEvent::Failed(
-                    crate::RegistrationError::AuthRejected(reason),
-                ));
+                self.backend
+                    .on_startup(StartupEvent::Failed(crate::RegistrationError::rejected(
+                        reason,
+                    )));
             }
             AuthKind::Failed(failure) => match &*failure.error {
                 // Control asked for a pause, which is no failure (Go `waitRetryAfter`).
@@ -3383,14 +3433,19 @@ impl ControlRunner {
     }
 
     /// Until live re-signing (Go control/controlclient/direct.go:741-751),
-    /// never send an unsigned replacement, including during bootstrap.
+    /// never send an unsigned replacement, including during bootstrap. An auth key that is signed for
+    /// Tailnet Lock signs the replacement (`:752-759`).
     fn rotation_locked(&self) -> bool {
+        if ts_control::signs_new_node_key(self.params.auth_key.as_deref()) {
+            return false;
+        }
         self.tka_authority.borrow().is_some()
             || self
                 .tka
                 .borrow()
                 .as_ref()
                 .is_some_and(TkaStatus::is_enabled)
+            || (self.backend.registering() && *self.authority.unreadable().borrow())
     }
 
     /// Publish [`Block`] if the backend is blocked and `was_blocked` says it was not.
@@ -3545,8 +3600,15 @@ impl Message<Status> for ControlRunner {
         if st.persist.is_some() {
             NodeKeyHeld::stored(&self.params.key_held, self.backend.epoch());
         }
+        // First, so that the end of the first registration sees the key it ended with.
+        self.handoff.adopt(st.persist.as_ref());
         if let Some(auth) = &st.auth {
             if self.backend.registering() {
+                if st.persist.is_some() {
+                    // The cached self and its expiry are the old key's.
+                    self.self_expiry.cancel();
+                    self.backend.on_first_new_key();
+                }
                 self.on_first_auth(auth.kind.clone()).await;
             } else {
                 self.on_auth(auth.kind.clone());
@@ -10105,8 +10167,8 @@ pub(crate) mod status_handoff_tests {
 
     /// After start-up the runner reads node keys only from its handoff, so every control RPC
     /// and Tailnet-Lock sync uses the latest `Persist` key. The start-up keys are read only to
-    /// start the client, to seed the handoff, and for a logout whose run loop ended before it
-    /// rotated a key. The scan covers the file up to its first test module.
+    /// start the client and to seed the handoff. The scan covers the file up to its first test
+    /// module.
     #[test]
     fn after_start_up_the_runner_reads_node_keys_only_from_its_handoff() {
         let source = include_str!("control_runner.rs");
@@ -10122,7 +10184,6 @@ pub(crate) mod status_handoff_tests {
                 "&params.env.keys,",
                 "&params.env.keys,",
                 "params.env.keys.clone(),",
-                "let keys = self.params.env.keys.clone();",
                 "let Some((update, legacy)) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await",
             ],
             "a new read of the start-up keys: use `self.handoff.keys()`"

@@ -148,9 +148,12 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
     }
 }
 
-/// Why a signature demand is an error until live re-signing exists.
-pub(super) const SIGNATURE_DEMAND: &str =
-    "control asked for a re-signed node key, which this client cannot do";
+/// Why this node sends no new node key while Tailnet Lock is on, or may be: it cannot sign one with
+/// the signature of the old key yet, and its peers would refuse an unsigned one. Reported as the
+/// reason of an [`AuthKind::Rejected`](crate::AuthKind::Rejected).
+pub const TAILNET_LOCK_REFUSAL: &str = "this login needs a new node key, and Tailnet Lock is on or \
+     its stored state cannot be read: use an auth key that is signed for Tailnet Lock, or switch the \
+     lock off on this node if the tailnet no longer uses it";
 
 /// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
 ///
@@ -193,7 +196,7 @@ impl LoginAnswer {
     /// node key and re-signs none.
     fn into_result(self) -> Result<(), RegistrationError> {
         match self {
-            Self::Demand => Err(RegistrationError::Rejected(SIGNATURE_DEMAND.into())),
+            Self::Demand => Err(RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into())),
             Self::Expired => Err(RegistrationError::Internal(
                 InternalErrorKind::NodeKeyExpired,
             )),
@@ -616,6 +619,10 @@ pub(super) fn resign(keys: &ts_keys::NodeState, old_signature: &[u8]) -> Marshal
         MarshaledSignature::new()
     })
 }
+
+/// Literal wrapped auth key from Go `tka/sig_test.go:479`.
+#[cfg(test)]
+pub(super) const GO_WRAPPED_AUTH_KEY: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLpAEDA1ggnXuw4/fWnNWUwcoOjLemhOvml1juMl5lhLmY5sBUsj8EWEAfL2gdeD9g8VDw5tgcxCiHGlEb67BgU2DlFzZApi4LheLJraA+pYjTGChVhpZz1iyiBPD+U2qxDQAbM3+WFY0EBlggxmVqG53Hu0Rg+KmHJFMlUhfgzo+AQP6+Kk9GzvJJOs4-k36RdoSFqaoARfQo0UncHAV0t3YTqrkD5r/z2jTrE43GZWobnce7RGD4qYckUyVSF+DOj4BA/r4qT0bO8kk6zg";
 
 #[cfg(test)]
 mod tests {
@@ -1213,9 +1220,6 @@ mod tests {
         }
     }
 
-    /// Literal wrapped auth key from Go `tka/sig_test.go:479`.
-    const GO_WRAPPED_AUTH_KEY: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLpAEDA1ggnXuw4/fWnNWUwcoOjLemhOvml1juMl5lhLmY5sBUsj8EWEAfL2gdeD9g8VDw5tgcxCiHGlEb67BgU2DlFzZApi4LheLJraA+pYjTGChVhpZz1iyiBPD+U2qxDQAbM3+WFY0EBlggxmVqG53Hu0Rg+KmHJFMlUhfgzo+AQP6+Kk9GzvJJOs4-k36RdoSFqaoARfQo0UncHAV0t3YTqrkD5r/z2jTrE43GZWobnce7RGD4qYckUyVSF+DOj4BA/r4qT0bO8kk6zg";
-
     /// Go `tka/sig_test.go:479` wrapped pre-auth key vector: `register()` must strip the `--TL...`
     /// suffix from `Auth.AuthKey` before sending it to control and attach a `NodeKeySignature`
     /// signed by the embedded credential key that verifies under a Tailnet Lock authority trusting
@@ -1402,7 +1406,7 @@ mod tests {
         use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
 
         let expired = RegistrationError::Internal(InternalErrorKind::NodeKeyExpired);
-        let demand = RegistrationError::Rejected(SIGNATURE_DEMAND.into());
+        let demand = RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into());
         for (extra, want) in [
             (r#""NodeKeyExpired":true"#, Err(expired)),
             (

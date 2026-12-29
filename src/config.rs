@@ -77,14 +77,15 @@ pub struct Config {
     /// auth key of the device, if it has one.
     ///
     /// Set `true` for a node that runs unattended and must stay online past the expiry date of its
-    /// key. The node then also comes back after an admin expired its key, because it cannot tell the
-    /// two apart. Remove the node, or revoke its auth key, to keep it out. The login needs an auth
-    /// key that control still accepts. It does not happen while Tailnet Lock is enforced, and there
-    /// is one login for each expiry.
+    /// key. The node then also comes back after an admin expired its key, because it cannot tell
+    /// the two apart. To keep it out, revoke its auth key and delete the node: a deleted node joins
+    /// again with an auth key that is still valid. The login needs an auth key that control still
+    /// accepts. It does not happen while Tailnet Lock is enforced, and there is one login for each
+    /// expiry.
     ///
-    /// The option has no effect at a start. When control refuses the stored node key there, the
-    /// device reports [`RegistrationError::KeyExpired`](crate::RegistrationError::KeyExpired). See
-    /// there for how to log in again.
+    /// The option has no effect at a start: a device that starts with an expired key always logs in
+    /// with a new one, as Go does. With an auth key that is still valid, a restart brings the node
+    /// back, also after an admin expired its key. Without one the device shows a login URL.
     pub reauth_on_expiry: bool,
 
     /// Whether to accept (and route traffic to) subnet routes advertised by peers.
@@ -687,6 +688,8 @@ impl Config {
     /// `regen` flow: the current node key is recorded as the old key and a fresh node key is
     /// generated. Re-create the [`Device`](crate::Device) from this config to perform the rotation;
     /// the next registration sends the prior key as `OldNodeKey` for key continuity.
+    ///
+    /// A device that starts with an expired key does this by itself, so it does not need this call.
     ///
     /// Reactive and embedder-driven by design (you decide when to rotate, e.g. after observing
     /// [`Device::self_key_expired`](crate::Device::self_key_expired) flip, or on a policy of your

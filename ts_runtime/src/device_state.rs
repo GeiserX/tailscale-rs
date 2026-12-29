@@ -114,15 +114,24 @@ pub enum RegistrationError {
     #[error("authentication rejected by control: {0}")]
     AuthRejected(String),
 
-    /// The node key has expired. **Permanent** until re-authentication. The first registration
-    /// reports it too, when control answers that the start-up key is no good.
+    /// The node key has expired. **Permanent** until re-authentication: log in with `Device::login`.
     ///
-    /// In a running device whose key expired, log in with `Device::login`. A device that got this at
-    /// its start cannot log in: `Device::login` returns `LoginError::Starting`. Shut it down, call
-    /// `Config::rotate_node_key` on its config, and make a new device from that. The new device keeps
-    /// its identity and logs in with its auth key, or shows a login URL without one.
+    /// A device that starts with an expired key logs in by itself, with a new node key: with its auth
+    /// key, or at a login URL. It reports this error at its start only when control refuses the new
+    /// key as expired too.
     #[error("node key expired; re-authentication required")]
     KeyExpired,
+
+    /// The node needs a new node key to log in, and Tailnet Lock is on for this node, or its stored
+    /// lock state cannot be read. The new key would be unsigned, so it is not sent. **Permanent**
+    /// until one of these:
+    ///
+    /// - The device gets an auth key that is signed for Tailnet Lock.
+    /// - The tailnet no longer uses the lock, and the program calls
+    ///   `Device::tka_force_local_disable`. That removes the stored lock state of this node. The node
+    ///   keeps its machine key and its address, and the login goes on by itself.
+    #[error("{}", ts_control::TAILNET_LOCK_REFUSAL)]
+    TailnetLocked,
 
     /// Interactive authorization is required: control offered an auth URL (no usable auth key).
     /// **Actionable but not permanent** — direct the user to the URL; the runtime keeps retrying
@@ -159,16 +168,26 @@ pub enum RegistrationError {
 
 impl RegistrationError {
     /// Whether this outcome is **permanent** — re-pairing / new credentials are required and
-    /// retrying as-is will not succeed (`AuthRejected`, `KeyExpired`, `LoggedOut`). Everything else is not
-    /// permanent. A retry may succeed after `NetworkUnreachable` or `Timeout`. A new map can
+    /// retrying as-is will not succeed (`AuthRejected`, `KeyExpired`, `TailnetLocked`, `LoggedOut`).
+    /// Everything else is not permanent. A retry may succeed after `NetworkUnreachable` or `Timeout`. A new map can
     /// clear `NodeRemoved`, and authorizing the offered URL can resolve `NeedsLogin`.
     pub fn is_permanent(&self) -> bool {
         matches!(
             self,
             RegistrationError::AuthRejected(_)
                 | RegistrationError::KeyExpired
+                | RegistrationError::TailnetLocked
                 | RegistrationError::LoggedOut
         )
+    }
+
+    /// Why a login was rejected: by this node for Tailnet Lock, or by control.
+    pub(crate) fn rejected(reason: String) -> Self {
+        if reason == ts_control::TAILNET_LOCK_REFUSAL {
+            Self::TailnetLocked
+        } else {
+            Self::AuthRejected(reason)
+        }
     }
 }
 
@@ -178,9 +197,7 @@ impl From<&ts_control::Error> for RegistrationError {
     fn from(e: &ts_control::Error) -> Self {
         match e {
             ts_control::Error::MachineNotAuthorized(u) => RegistrationError::NeedsLogin(u.clone()),
-            ts_control::Error::Registration(reason) => {
-                RegistrationError::AuthRejected(reason.clone())
-            }
+            ts_control::Error::Registration(reason) => RegistrationError::rejected(reason.clone()),
             ts_control::Error::NetworkError(_) => RegistrationError::NetworkUnreachable,
             // Keep the public conversion consistent with the map poll and the waiter.
             ts_control::Error::Internal(

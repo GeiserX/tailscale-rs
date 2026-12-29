@@ -1842,6 +1842,7 @@ dependencies = [
  "chrono",
  "clap",
  "crypto_box",
+ "ed25519-dalek 2.2.0",
  "etherparse",
  "futures-util",
  "geiserx_ts_control",

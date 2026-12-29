@@ -68,6 +68,8 @@ pub struct Node {
     expired: Vec<String>,
     /// How many logins control has answered after the first.
     pub logins: usize,
+    /// The key that the current one replaced, as the node said.
+    pub replaced: Option<String>,
 }
 
 impl Node {
@@ -141,6 +143,12 @@ struct State {
     new_caps: Value,
     /// Why control refuses every login, if it does.
     refusal: String,
+    /// Whether a login without an auth key needs a person at a URL.
+    asks_for_visits: bool,
+    /// How many login URLs control has handed out.
+    urls: usize,
+    /// The login URLs that a person has visited.
+    visited: Vec<String>,
     /// Whether it closes every connection.
     away: bool,
     /// Tasks of the open connections.
@@ -261,6 +269,21 @@ impl Control {
     /// Refuse every login from now on, with this reason.
     pub fn refuse_logins(&self, reason: &str) {
         self.inner.lock().refusal = reason.to_owned();
+    }
+
+    /// Ask for a [`visit`](Self::visit) at every login with a new node key and no auth key.
+    pub fn ask_for_visits(&self) {
+        self.inner.lock().asks_for_visits = true;
+    }
+
+    /// Approve the login at `url`, as a person does in a browser.
+    pub fn visit(&self, url: &url::Url) {
+        self.inner.change(|s| s.visited.push(url.to_string()));
+    }
+
+    /// How many machines control knows.
+    pub fn machines(&self) -> usize {
+        self.inner.lock().nodes.len()
     }
 
     /// Whether peers learn each other's endpoints from the map.
@@ -419,6 +442,7 @@ impl State {
                 expiry: Value::Null,
                 expired: Vec::new(),
                 logins: 0,
+                replaced: None,
             });
     }
 }
@@ -548,15 +572,39 @@ impl Inner {
             "/machine/register" => {
                 let key = body["NodeKey"].as_str().unwrap().to_owned();
                 let name = body["Hostinfo"]["Hostname"].as_str().unwrap();
-                let refusal = self.lock().refusal.clone();
+                let has_auth_key = body["Auth"]["AuthKey"]
+                    .as_str()
+                    .is_some_and(|k| !k.is_empty());
+                let mut visited = false;
+                if let Some(url) = body["Followup"].as_str().filter(|url| !url.is_empty()) {
+                    // The answer comes once the person was there.
+                    let mut changed = self.changed.subscribe();
+                    while !self.lock().visited.iter().any(|v| v == url) {
+                        changed.changed().await.ok();
+                    }
+                    visited = true;
+                }
+                let mut refusal = self.lock().refusal.clone();
                 let mut expired = false;
+                let mut auth_url = String::new();
                 self.change(|s| {
+                    let mut known = false;
                     if let Some(node) = s.nodes.get_mut(&machine) {
                         node.logins += 1;
                         expired = node.expired.contains(&key);
+                        known = node.key == key;
                     }
-                    if refusal.is_empty() && !expired {
-                        s.register(machine, key, name);
+                    if expired {
+                        refusal.clear();
+                    } else if refusal.is_empty() {
+                        if s.asks_for_visits && !(has_auth_key || visited || known) {
+                            s.urls += 1;
+                            auth_url = format!("https://login.example/{}", s.urls);
+                            return;
+                        }
+                        s.register(machine.clone(), key, name);
+                        let node = s.nodes.get_mut(&machine).unwrap();
+                        node.replaced = body["OldNodeKey"].as_str().map(ToOwned::to_owned);
                     }
                 });
                 Response::new(full(
@@ -564,8 +612,8 @@ impl Inner {
                         "User": { "ID": 1 },
                         "Login": { "ID": 2, "Provider": "", "LoginName": "" },
                         "NodeKeyExpired": expired,
-                        "MachineAuthorized": refusal.is_empty(),
-                        "AuthURL": "",
+                        "MachineAuthorized": refusal.is_empty() && auth_url.is_empty(),
+                        "AuthURL": auth_url,
                         "Error": refusal,
                     })
                     .to_string(),

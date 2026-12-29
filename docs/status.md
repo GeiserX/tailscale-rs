@@ -43,6 +43,8 @@ These are features that are currently implemented:
       used, as in Go.
     - Automatic login with a new node key when the key expires, on unlocked tailnets with a usable
       auth key (`reauth_on_expiry`, off by default).
+    - Login with a new node key when a node starts with an expired one, with the auth key or at a login
+      URL. Under Tailnet Lock this needs an auth key that is signed for the lock.
     - Recursive MagicDNS forwarding in TUN mode (the `100.100.100.100:53` resolver now forwards
       non-tailnet names recursively in TUN mode, matching the netstack-mode behavior; the same
       fail-closed default applies — without a default resolver, non-tailnet names get SERVFAIL).
