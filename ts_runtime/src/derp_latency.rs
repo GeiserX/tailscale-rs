@@ -26,6 +26,8 @@ pub struct DerpLatencyMeasurement {
     pub measurement: Arc<Vec<RegionResult>>,
     /// What the report says about IPv6. `None` when there is no report.
     pub ipv6: Option<ts_control::Ipv6Facts>,
+    /// Whether the report has an answered ping. `None` when there is no report.
+    pub icmpv4: Option<bool>,
 }
 
 /// When each DERP region last sent a frame (Go `health.Tracker.GetDERPRegionReceivedTime`, which
@@ -234,7 +236,7 @@ async fn measure_and_publish_with(
     let mut config = ReportConfig::default();
     limit_report_config(env, sock, &mut config);
 
-    let (latencies, ipv6) = match client.get_report(derp_map, &config).await {
+    let (latencies, ipv6, icmpv4) = match client.get_report(derp_map, &config).await {
         Ok(report) => {
             if !env.network_up().await {
                 tracing::trace!("network went down during measurement; discarding report");
@@ -245,8 +247,9 @@ async fn measure_and_publish_with(
                 working: config.enable_ipv6.then_some(report.ipv6),
                 os_has: report.os_has_ipv6,
             };
+            let icmpv4 = report.icmpv4;
             env.set_last_netcheck_report(Arc::new(report));
-            (latencies, Some(ipv6))
+            (latencies, Some(ipv6), Some(icmpv4))
         }
         Err(e) => {
             if !env.network_up().await {
@@ -257,7 +260,7 @@ async fn measure_and_publish_with(
             let Some(latencies) = measure_by_https(env, derp_map).await else {
                 return;
             };
-            (latencies, None)
+            (latencies, None, None)
         }
     };
     drop(client);
@@ -268,6 +271,7 @@ async fn measure_and_publish_with(
         .publish(DerpLatencyMeasurement {
             measurement: Arc::new(latencies),
             ipv6,
+            icmpv4,
         })
         .await
     {
@@ -555,9 +559,11 @@ mod tests {
     }
 
     /// Keeps the IPv6 facts of each measurement.
-    struct Ipv6Tap(tokio::sync::mpsc::UnboundedSender<Option<ts_control::Ipv6Facts>>);
+    struct FactsTap(
+        tokio::sync::mpsc::UnboundedSender<(Option<ts_control::Ipv6Facts>, Option<bool>)>,
+    );
 
-    impl kameo::Actor for Ipv6Tap {
+    impl kameo::Actor for FactsTap {
         type Args = Self;
         type Error = Error;
         async fn on_start(tap: Self, _: ActorRef<Self>) -> Result<Self, Self::Error> {
@@ -565,17 +571,18 @@ mod tests {
         }
     }
 
-    impl Message<DerpLatencyMeasurement> for Ipv6Tap {
+    impl Message<DerpLatencyMeasurement> for FactsTap {
         type Reply = ();
         async fn handle(&mut self, msg: DerpLatencyMeasurement, _: &mut Context<Self, ()>) {
-            self.0.send(msg.ipv6).ok();
+            self.0.send((msg.ipv6, msg.icmpv4)).ok();
         }
     }
 
     /// A node that uses no IPv6 sends no IPv6 probe, so it does not say that IPv6 is broken. What
-    /// the host can do is known without a probe.
+    /// the host can do is known without a probe. Without an answered ping it says that ICMP does not
+    /// work, as Go does.
     #[tokio::test]
-    async fn a_measurement_says_what_the_report_found_about_ipv6() {
+    async fn a_measurement_says_what_the_report_found_about_ipv6_and_icmp() {
         for enable_ipv6 in [false, true] {
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let env = Env::new(
@@ -584,14 +591,16 @@ mod tests {
                 forwarder_cfg(enable_ipv6),
             );
             let (tx, mut facts) = tokio::sync::mpsc::unbounded_channel();
-            let tap = Ipv6Tap::spawn(Ipv6Tap(tx));
+            let tap = FactsTap::spawn(FactsTap(tx));
             env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
             let measurer = DerpLatencyMeasurer::spawn((env, None, watch::channel(None).1));
             // No region, so no answer.
             measurer.tell(derp_update()).await.unwrap();
             let facts = tokio::time::timeout(Duration::from_secs(5), facts.recv()).await;
+            let (ipv6, icmpv4) = facts.expect("a measurement").unwrap();
+            assert_eq!(icmpv4, Some(false));
             assert_eq!(
-                facts.expect("a measurement").unwrap(),
+                ipv6,
                 Some(ts_control::Ipv6Facts {
                     working: enable_ipv6.then_some(false),
                     os_has: ts_netcheck::check_os_has_ipv6(),

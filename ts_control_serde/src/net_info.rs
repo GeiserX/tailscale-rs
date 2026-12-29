@@ -70,8 +70,8 @@ pub struct NetInfo<'a> {
     /// `WorkingUDP`, not `WorkingUdp`.
     #[serde(rename = "WorkingUDP")]
     pub working_udp: Option<bool>,
-    /// Indicates whether the Tailscale node's host has working ICMPv4. `None` indicates this wasn't
-    /// checked, and is unknown. Wire key `WorkingICMPv4`, not `WorkingIcmpv4`.
+    /// Indicates whether the Tailscale node's host has working ICMPv4. `None` indicates that there is no
+    /// netcheck report yet. `Some(false)` can also mean that no ping was sent. Wire key `WorkingICMPv4`, not `WorkingIcmpv4`.
     #[serde(rename = "WorkingICMPv4")]
     pub working_icmpv4: Option<bool>,
     /// Indicates whether the Tailscale node has an existing open port mapping, regardless of the

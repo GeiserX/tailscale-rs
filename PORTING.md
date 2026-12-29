@@ -2109,24 +2109,23 @@ rows were ported in the interval.
   socket-binding caps, and the debug caps `debug-no-wg-trim` (no lazy WireGuard config here) and
   `debug-disable-subnets-if-pac` (no WPAD detection).
 
-- **`NetInfo` is reported with eleven of the twelve facets Go fills**
-  (`wgengine/magicsock/magicsock.go`: `updateNetInfo`) — **not applicable**, on grounds this fork has
-  already settled elsewhere. (The thirteenth field this tree models is `HairPinning`, and that one is
+- **`NetInfo` is reported with all twelve facets Go fills**
+  (`wgengine/magicsock/magicsock.go`: `updateNetInfo`) — **ported**. (The thirteenth field this tree models is `HairPinning`, and that one is
   a row of its own above.) Go builds a whole `tailcfg.NetInfo`
   out of each netcheck report: `MappingVariesByDestIP`, `UPnP`, `PMP`, `PCP`, `HavePortMap`, the
   `DERPLatency` map keyed `"<rid>-v4"`/`"-v6"`, `WorkingIPv6`, `OSHasIPv6`, `WorkingUDP`,
   `WorkingICMPv4`, `PreferredDERP` and `FirewallMode`, and hands it to a callback that ships it on the
   next map request — de-duplicated by `BasicallyEqual`, so an unchanged report is not re-uploaded.
-  `ts_control::tokio::client`'s `CarriedNodeState` models eleven of those — `preferred_derp`,
+  `ts_control::tokio::client`'s `CarriedNodeState` models all of those — `preferred_derp`,
   `derp_latency`, `working_udp`, `mapping_varies_by_dest_ip`, from the port mapper `UPnP`,
-  `PMP`, `PCP` and `HavePortMap`, and `WorkingIPv6`, `OSHasIPv6` and `FirewallMode` — and applies the whole of it to every map request, which is Go's
+  `PMP`, `PCP` and `HavePortMap`, and `WorkingIPv6`, `OSHasIPv6`, `WorkingICMPv4` and `FirewallMode` — and applies the whole of it to every map request, which is Go's
   `hi.NetInfo = c.netinfo.Clone()` invariant and is already tested here. `UPnP` is reported
   since the port mapper gained UPnP-IGD. `HavePortMap` here means an *advertised* mapping, so
   control never sees it without a port-mapped endpoint (see
   [`docs/PORTMAPPER.md`](docs/PORTMAPPER.md)). `WorkingIPv6` is left out
   while `enable_ipv6` is off, because the node then sends no IPv6 probe. `FirewallMode` is what
-  `ts_host_net` chose in TUN mode on Linux, with Go's names. The one it does not carry is
-  `WorkingICMPv4`, which needs an ICMP socket this node does not open. `LinkType` is the one to *not* go looking for: upstream declares it and fills it nowhere,
+  `ts_host_net` chose in TUN mode on Linux, with Go's names. As in Go, `WorkingICMPv4` is sent
+  after every report, and `false` can also mean that no ping was sent. `LinkType` is the one to *not* go looking for: upstream declares it and fills it nowhere,
   so leaving it absent is parity, not a gap. The thirteenth field this tree models, `HairPinning`, is
   a different case entirely and **is** a row — upstream deleted it, and the row is above.
 

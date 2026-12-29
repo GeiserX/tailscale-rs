@@ -4,6 +4,7 @@ pub mod bind;
 mod captive_portal;
 mod derp_latency;
 pub mod https;
+mod icmp;
 pub mod report;
 pub mod stun;
 

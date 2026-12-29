@@ -119,6 +119,13 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Set the [`NetInfo::working_icmpv4`] field (Go `NetInfo.WorkingICMPv4`): whether a ping over IPv4
+    /// got an answer.
+    pub fn working_icmpv4(mut self, value: bool) -> Self {
+        self.net_info_mut().working_icmpv4 = Some(value);
+        self
+    }
+
     /// Set the [`NetInfo::firewall_mode`] field (Go `NetInfo.FirewallMode`): which Linux firewall the
     /// node uses and why.
     pub fn firewall_mode(mut self, value: &'a str) -> Self {

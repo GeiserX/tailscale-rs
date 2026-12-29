@@ -8,6 +8,7 @@ on:
       - 'ts_netns/**'
       - 'ts_netmon/**'
       - 'ts_host_net/**'
+      - 'ts_netcheck/src/icmp.rs'
       - 'ts_runtime/src/overlay_dialer.rs'
       - 'ts_runtime/src/taildrop.rs'
       - 'ts_runtime/src/tun_actor.rs'
@@ -27,6 +28,7 @@ on:
       - 'ts_netns/**'
       - 'ts_netmon/**'
       - 'ts_host_net/**'
+      - 'ts_netcheck/src/icmp.rs'
       - 'ts_runtime/src/overlay_dialer.rs'
       - 'ts_runtime/src/taildrop.rs'
       - 'ts_runtime/src/tun_actor.rs'
@@ -80,6 +82,15 @@ jobs:
       - name: Run Windows net crate tests
         shell: bash
         run: cargo test -p geiserx_ts_netns -p geiserx_ts_netmon -p geiserx_ts_host_net
+
+      # The runner is an administrator, so it can open a raw socket.
+      - name: Ping this machine over ICMP
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          cargo test -p geiserx_ts_netcheck --lib -- --ignored windows_pings_itself | tee "$out"
+          grep -q "test icmp::tests::windows_pings_itself ... ok" "$out"
 
       - name: Run Windows Taildrop tests
         shell: bash

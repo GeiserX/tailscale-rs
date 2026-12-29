@@ -3899,6 +3899,9 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         if let Some(ipv6) = msg.ipv6 {
             self.client.handle().set_ipv6(ipv6);
         }
+        if let Some(working) = msg.icmpv4 {
+            self.client.handle().set_working_icmpv4(working);
+        }
 
         // Record this cycle into the rolling history and evict reports older than the smoothing
         // window, then compute each region's `bestRecent` (5-min min). `tokio::time::Instant::now()`
@@ -9451,6 +9454,7 @@ pub(crate) mod status_handoff_tests {
             .ask(crate::derp_latency::DerpLatencyMeasurement {
                 measurement: Arc::new(Vec::new()),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -9464,6 +9468,7 @@ pub(crate) mod status_handoff_tests {
             .ask(crate::derp_latency::DerpLatencyMeasurement {
                 measurement: Arc::new(Vec::new()),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -9490,6 +9495,7 @@ pub(crate) mod status_handoff_tests {
                     },
                 ]),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -9634,6 +9640,7 @@ pub(crate) mod status_handoff_tests {
                     connected_remote: "192.0.2.2:443".parse().unwrap(),
                 }]),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -9645,6 +9652,7 @@ pub(crate) mod status_handoff_tests {
             .ask(crate::derp_latency::DerpLatencyMeasurement {
                 measurement: Arc::new(Vec::new()),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -10084,6 +10092,7 @@ pub(crate) mod status_handoff_tests {
                     connected_remote: "192.0.2.1:443".parse().unwrap(),
                 }]),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -10102,6 +10111,7 @@ pub(crate) mod status_handoff_tests {
                     connected_remote: "192.0.2.2:443".parse().unwrap(),
                 }]),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();
@@ -10122,6 +10132,7 @@ pub(crate) mod status_handoff_tests {
                     connected_remote: "192.0.2.2:443".parse().unwrap(),
                 }]),
                 ipv6: None,
+                icmpv4: None,
             })
             .await
             .unwrap();

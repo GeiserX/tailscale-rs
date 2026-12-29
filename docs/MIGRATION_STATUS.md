@@ -90,7 +90,7 @@ socket; exit-node proxy egress; `new_with_secret`; `re_stun`; `suggest_exit_node
 | Serve stored-state runtime + accept-loop; `ServeConfig` wire-compat | PARTIAL (handlers ship; stored in Go's wire shape since `50611ab`, with deliberate refusals at `ts_control/src/serve/ipn.rs:386-394`) | `tsr-0xn` (closed) |
 | `Server.Loopback` HTTP-proxy half + SOCKS5 UDP ASSOCIATE + LocalAPI-over-HTTP | PARTIAL (the `tsnet::Server` facade serves a second credential and a status-only LocalAPI, `src/tsnet.rs:469`, `:1577-1590`; no HTTP-proxy half, no UDP ASSOCIATE or BIND) | `tsr-ask7` |
 | `Status`/`WhoIs` per-peer `online`/`last_seen` | PRESENT (kept and reported, `ts_runtime/src/status.rs:20-23`, `:93`, `:96`) | `tsr-x72n` (closed in the tree, bead still open) |
-| `LocalClient.Netcheck` full `netcheck.Report` | PRESENT (`Device::run_netcheck`, `Device::last_netcheck_report`); the ICMP probe is missing | `tsr-dsjq` |
+| `LocalClient.Netcheck` full `netcheck.Report` | PRESENT (`Device::run_netcheck`, `Device::last_netcheck_report`) | `tsr-dsjq` |
 | `Server.Logf`/`UserLogf`, `Port`-pin equivalence, `RunWebClient`, `Sys()` | MISSING / by-design substitute | `tsr-reh3` |
 | `ListenFunnel` public ingress relay leg | PARTIAL — externally blocked (Tailscale infra) | `tsr-am9.11` |
 | README ↔ SECURITY.md ↔ rustdoc reconciliation (README understates TKA/ACME/Taildrop as "Unsupported" when they ship) | doc debt | `tsr-j5z4` |

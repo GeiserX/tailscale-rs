@@ -26,7 +26,7 @@ use ts_derp::{IpUsage, RegionId, ServerConnInfo};
 use crate::{
     REPORT_TIMEOUT, RegionResult,
     bind::{ProbeBindConfig, ProbeReply, ProbeSocket, ProbeSockets, bind_probe_sockets},
-    captive_portal, stun,
+    captive_portal, icmp, stun,
 };
 
 /// Maximum time spent waiting for UDP STUN replies before falling back to HTTPS
@@ -258,7 +258,8 @@ pub struct ReportConfig {
     /// (`cmd/tailscale/cli/netcheck.go:57-58`).
     pub bind: ProbeBindConfig,
 
-    /// Measure latency over HTTPS on TCP port 443 only (`GetReportOpts.OnlyTCP443`).
+    /// Measure latency over HTTPS on TCP port 443 only (`GetReportOpts.OnlyTCP443`), without UDP and
+    /// ICMP.
     ///
     /// As in Go, a full report still checks for a captive portal over plain HTTP on port 80. Set
     /// [`captive_portal_check`](Self::captive_portal_check) to `false` to leave that out.
@@ -349,6 +350,22 @@ pub struct NetcheckClient {
     last_derp_activity: LastDerpActivity,
     home_derp: HomeDerp,
     socket: Option<Arc<dyn ProbeSocket>>,
+    open_echo: OpenEcho,
+}
+
+/// How a report opens the socket for its pings. Tests put their own here.
+struct OpenEcho(icmp::OpenEcho);
+
+impl Default for OpenEcho {
+    fn default() -> Self {
+        Self(icmp::open_raw)
+    }
+}
+
+impl core::fmt::Debug for OpenEcho {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OpenEcho").finish_non_exhaustive()
+    }
 }
 
 /// Go `GetReportOpts.GetLastDERPActivity` (`net/netcheck/netcheck.go:785-806`).
@@ -475,8 +492,15 @@ impl NetcheckClient {
                 .map(RegionId)
         });
 
-        let mut report =
-            probe_once(map, config, do_full, prev_preferred, self.socket.as_ref()).await?;
+        let mut report = probe_once(
+            map,
+            config,
+            do_full,
+            prev_preferred,
+            self.socket.as_ref(),
+            self.open_echo.0,
+        )
+        .await?;
         let finish_mono = Instant::now();
         let finish_utc = Utc::now();
         self.fold_report(
@@ -773,6 +797,7 @@ async fn probe_once(
     do_full: bool,
     prev_preferred: Option<RegionId>,
     shared: Option<&Arc<dyn ProbeSocket>>,
+    open_echo: icmp::OpenEcho,
 ) -> Result<Report, ReportError> {
     let report_deadline = tokio::time::Instant::now() + config.report_timeout;
     let mut base_report = Report {
@@ -900,7 +925,8 @@ async fn probe_once(
         handle.abort();
     }
 
-    // Phase 2: HTTPS fallback when UDP STUN got no responses and !only_stun (`netcheck.go:1003-1058`).
+    // Phase 2: HTTPS, and ICMP beside it, when UDP STUN got no responses and !only_stun
+    // (Go v1.106.8 `netcheck.go:1003-1058`).
     if !base_report.udp && !config.only_stun {
         let remaining = report_deadline.saturating_duration_since(tokio::time::Instant::now());
         if !remaining.is_zero() {
@@ -911,7 +937,29 @@ async fn probe_once(
                 https: config.https,
                 ..crate::Config::default()
             };
-            let results = crate::measure_derp_map(map, &https_cfg).await;
+            // As in Go: `need` (`netcheck.go:1005-1010`), and the lower of the two latencies counts.
+            let need: Vec<_> = map
+                .iter()
+                .filter(|(id, region)| {
+                    !config.only_tcp_443
+                        && !base_report.region_latency.contains_key(&id.0.get())
+                        && region_can_serve_derp(region)
+                        && !region.info.avoid
+                        && !region.info.no_measure_no_home
+                })
+                .map(|(id, region)| (*id, region))
+                .collect();
+            let icmp_deadline =
+                (tokio::time::Instant::now() + icmp::PROBE_TIMEOUT).min(report_deadline);
+            let (results, pings) = tokio::join!(
+                crate::measure_derp_map(map, &https_cfg),
+                icmp::measure(&need, open_echo, icmp_deadline),
+            );
+            for (id, latency) in pings {
+                update_latency(&mut base_report.region_latency, id.0.get(), latency);
+                base_report.ipv4 = true;
+                base_report.icmpv4 = true;
+            }
             for r in results {
                 let rid = r.id.0.get();
                 update_latency(&mut base_report.region_latency, rid, r.latency);
@@ -1129,6 +1177,7 @@ mod tests {
     use ts_derp::{RegionInfo, TlsValidationConfig};
 
     use super::*;
+    use crate::icmp::tests::{Answer, Script};
 
     fn rid(n: u32) -> RegionId {
         RegionId(NonZeroU32::new(n).unwrap())
@@ -1786,6 +1835,160 @@ mod tests {
             .map(|hit| hit.load(std::sync::atomic::Ordering::SeqCst))
             .collect();
         assert_eq!(hits, [false, true], "only region 2 is measured");
+    }
+
+    /// Servers `192.0.2.<id>` that answer neither UDP nor TCP. Regions 4 to 8 get no ping.
+    fn silent_map() -> DerpMap {
+        let v4 = |id: u32| IpUsage::FixedAddr(Ipv4Addr::new(192, 0, 2, id as u8));
+        let mut map: DerpMap = (1..=8)
+            .map(|id| {
+                let mut server = make_server(v4(id), IpUsage::Disable, Some(3478), false);
+                server.hostname = format!("derp{id}.test");
+                let mut second = server.clone();
+                second.ipv4 = v4(100 + id);
+                make_region(id, vec![server, second])
+            })
+            .collect();
+        let region = |map: &mut DerpMap, id| map.remove(&rid(id)).unwrap();
+        for (id, change) in [
+            (
+                4,
+                (|r| r.servers[0].stun_port = None) as fn(&mut DerpRegion),
+            ),
+            (5, |r| r.servers[0].ipv4 = IpUsage::Disable),
+            (6, |r| r.info.avoid = true),
+            (7, |r| r.info.no_measure_no_home = true),
+            (8, |r| r.servers.iter_mut().for_each(|s| s.stun_only = true)),
+        ] {
+            let mut changed = region(&mut map, id);
+            change(&mut changed);
+            map.insert(rid(id), changed);
+        }
+        map
+    }
+
+    /// A report on a network where every TCP connection fails at once and no UDP answer comes.
+    async fn report_with_pings(open: icmp::OpenEcho, config: ReportConfig) -> Report {
+        let _hook = ts_netns::test_hooks::install_bypass_hook(|addr| match addr.port() {
+            443 => Err(std::io::Error::other("blocked")),
+            _ => Ok(()),
+        })
+        .await;
+        let config = ReportConfig {
+            captive_portal_check: false,
+            stun_probe_timeout: Duration::from_millis(20),
+            ..config
+        };
+        let mut client = NetcheckClient {
+            open_echo: OpenEcho(open),
+            ..Default::default()
+        };
+        client.get_report(&silent_map(), &config).await.unwrap()
+    }
+
+    /// Without UDP, the first server of each region gets one ping, as in Go. A region that cannot be a
+    /// home, or that has no address or no STUN, gets none.
+    #[tokio::test]
+    async fn regions_are_pinged_if_udp_is_blocked() {
+        let script = Script::new(&[(1, Answer::After(60)), (2, Answer::After(5))]).await;
+        let start = Instant::now();
+        let report = report_with_pings(icmp::tests::fake, ReportConfig::default()).await;
+        // Region 3 never answers, and the others are not lost with it.
+        assert!(start.elapsed() >= icmp::PROBE_TIMEOUT);
+        assert!(start.elapsed() < icmp::PROBE_TIMEOUT * 3);
+        assert_eq!(
+            script.pinged(),
+            [1, 2, 3].map(|host| Ipv4Addr::new(192, 0, 2, host))
+        );
+        assert!(report.icmpv4 && report.ipv4 && !report.udp && !report.ipv6);
+        assert_eq!(report.region_latency.keys().collect::<Vec<_>>(), [&1, &2]);
+        assert!(report.region_latency[&1] >= Duration::from_millis(60));
+        assert_eq!(report.preferred_derp, Some(2));
+        assert!(
+            report.region_v4_latency.is_empty(),
+            "only STUN counts there"
+        );
+    }
+
+    /// `only_tcp_443` and `only_stun` leave no room for a ping, and neither does a UDP answer.
+    #[tokio::test]
+    async fn no_ping_where_it_is_not_wanted() {
+        let script = Script::new(&[(1, Answer::After(0))]).await;
+        for config in [
+            ReportConfig {
+                only_tcp_443: true,
+                ..Default::default()
+            },
+            ReportConfig {
+                only_stun: true,
+                ..Default::default()
+            },
+        ] {
+            let report = report_with_pings(icmp::tests::fake, config).await;
+            assert_eq!(script.pinged(), [Ipv4Addr::UNSPECIFIED; 0]);
+            assert!(!report.icmpv4);
+            assert!(report.region_latency.is_empty());
+        }
+
+        let socket = scripted(&[(0, "198.51.100.1:1"); 3]);
+        let mut client = NetcheckClient {
+            open_echo: OpenEcho(icmp::tests::fake),
+            ..Default::default()
+        }
+        .with_probe_socket(Arc::new(socket));
+        let config = ReportConfig {
+            captive_portal_check: false,
+            stun_probe_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let report = client.get_report(&v4_map(1), &config).await.unwrap();
+        assert!(report.udp && !report.icmpv4);
+        assert_eq!(script.pinged(), [Ipv4Addr::UNSPECIFIED; 0]);
+    }
+
+    /// Pings without an answer do not count as working ICMP.
+    #[tokio::test]
+    async fn pings_without_an_answer_say_that_icmp_does_not_work() {
+        let script = Script::new(&[]).await;
+        let report = report_with_pings(icmp::tests::fake, ReportConfig::default()).await;
+        assert!(!script.pinged().is_empty());
+        assert!(!report.icmpv4 && !report.ipv4);
+    }
+
+    /// A process that may not open the socket gets the report it got before.
+    #[tokio::test]
+    async fn no_permission_for_a_ping_is_no_error() {
+        let report = report_with_pings(icmp::tests::no_permission, ReportConfig::default()).await;
+        assert!(!report.icmpv4 && !report.ipv4);
+        assert!(report.region_latency.is_empty());
+    }
+
+    /// An answer that is not for this ping says nothing about the latency.
+    #[tokio::test]
+    async fn only_the_right_answer_to_a_ping_counts() {
+        for answer in [
+            Answer::Request,
+            Answer::OtherId,
+            Answer::OtherSeq,
+            Answer::OtherPayload,
+            Answer::BadChecksum,
+            Answer::SendFails,
+        ] {
+            let _script = Script::new(&[(1, answer), (2, Answer::After(0))]).await;
+            let report = report_with_pings(icmp::tests::fake, ReportConfig::default()).await;
+            assert_eq!(report.region_latency.keys().collect::<Vec<_>>(), [&2]);
+        }
+    }
+
+    /// The lower of the latencies over HTTPS and ICMP counts.
+    #[test]
+    fn the_lower_latency_counts() {
+        for (first, second) in [(5, 9), (9, 5)] {
+            let mut latency = BTreeMap::new();
+            update_latency(&mut latency, 1, Duration::from_millis(first));
+            update_latency(&mut latency, 1, Duration::from_millis(second));
+            assert_eq!(latency[&1], Duration::from_millis(5));
+        }
     }
 
     /// The start of an earlier report does not count for measurements the caller folds in itself.
