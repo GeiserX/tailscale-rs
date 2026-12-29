@@ -128,7 +128,7 @@ jobs:
               exit 1
             fi
           }
-          check 10 -p geiserx_ts_control --lib -- windows_cache_dir::tests
+          check 14 -p geiserx_ts_control --lib -- windows_cache_dir::tests
           check 10 -p geiserx_ts_control --lib -- netmap_cache::tests
           check 1 -p geiserx_ts_runtime --lib -- no_peer_is_trusted_from_a_folder_that_others_could_write
           check 10 -p geiserx_ts_runtime --lib -- tka_chain::tests
