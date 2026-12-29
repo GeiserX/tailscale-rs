@@ -418,15 +418,28 @@ fn root_the_ipv6_port_comes_in_without_ipv6_on_the_tun() {
     assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
 }
 
+/// `ip monitor` and the file it writes to. They go away also when the test fails: a monitor that stays
+/// would keep the output of the test open, and the process outside would wait for its end.
+struct Monitor(std::process::Child, String);
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+        drop(std::fs::remove_file(&self.1));
+    }
+}
+
 /// What `work` returns, and what `ip monitor` prints about routes and policy rules while it runs.
 fn kernel_changes<T>(work: impl FnOnce() -> T) -> (T, String) {
     let log = format!("/tmp/routes-{}", std::process::id());
     let file = std::fs::File::create(&log).unwrap();
-    let mut monitor = std::process::Command::new("ip")
+    let monitor = std::process::Command::new("ip")
         .args(["monitor", "route", "rule"])
         .stdout(file)
         .spawn()
         .unwrap();
+    let monitor = Monitor(monitor, log.clone());
     // The kernel reports each change. A route of the test marks the begin and the end.
     let changes = |marker: &str| {
         let end = Instant::now() + Duration::from_secs(10);
@@ -443,9 +456,7 @@ fn kernel_changes<T>(work: impl FnOnce() -> T) -> (T, String) {
     changes("203.0.113.1");
     let result = work();
     let seen = changes("203.0.113.2");
-    monitor.kill().unwrap();
-    monitor.wait().unwrap();
-    std::fs::remove_file(&log).unwrap();
+    drop(monitor);
     sh("ip route flush table 99");
     (result, seen)
 }
