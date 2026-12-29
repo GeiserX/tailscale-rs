@@ -434,6 +434,105 @@ async fn a_login_after_a_refusal_keeps_a_good_node_key() {
     tokio::join!(round("plain", None), round("locked", Some(stored_lock())));
 }
 
+/// A program can start a node with a new node key while the old one is still good (Go `tailscale up
+/// --force-reauth`). There is one registration, so an auth key that works once is enough. The node
+/// stays the same machine and its traffic flows. A crash before the program stored the new key is no
+/// loss: the next start has the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_a_new_login_replaces_a_good_node_key() {
+    let net = Net::start().await;
+    let peer = net.join("b").await;
+    let cache = std::env::temp_dir().join(format!("tsrs-new-login-{}", std::process::id()));
+    std::fs::remove_dir_all(&cache).ok();
+    let mut config = net.config("a");
+    config.netmap_cache_dir = Some(cache.clone());
+    let auth_key = || Some("tskey-auth-test".to_owned());
+    let device = start_again(&net, &config, auth_key().as_deref()).await;
+    let address = device.ipv4_addr().await.unwrap();
+    config.key_state = device.watch_key_state().borrow().clone();
+    device.shutdown(None).await;
+    let first = net.control.node("a");
+
+    let device = Device::new_with_login(&config, auth_key(), LoginFlags::INTERACTIVE);
+    let device = device.await.unwrap();
+    within("the node", device.wait_until_running(None))
+        .await
+        .unwrap();
+    let second = net.control.node("a");
+    assert_ne!(second.key, first.key);
+    assert_eq!(second.replaced.as_deref(), Some(first.key.as_str()));
+    assert_eq!(second.logins, first.logins + 1);
+    assert_eq!((second.id, &second.machine), (first.id, &first.machine));
+    assert_eq!(net.control.machines(), 2);
+    assert_eq!(device.ipv4_addr().await.unwrap(), address);
+    let stored = device.watch_key_state().borrow().node_key.public_key();
+    assert_eq!(stored.to_string(), second.key);
+    let (mut client, mut server) = connect(&device, &peer, 80).await;
+    round_trip(&mut client, &mut server, b"with the new key").await;
+    device.shutdown(None).await;
+
+    // As after a crash: the program has only the first key.
+    let device = start_again(&net, &config, auth_key().as_deref()).await;
+    let last = net.control.node("a");
+    assert_eq!(last.key, first.key);
+    assert_eq!((last.id, &last.machine), (first.id, &first.machine));
+    device.shutdown(None).await;
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+/// Control refuses the new login of a node whose old key is still good, or a stored Tailnet Lock holds
+/// it back. The program still has the old key, and a normal start with it works. With the lock, control
+/// hears nothing at all, so the auth key is not used up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_new_login_keeps_the_old_node_key() {
+    let round = async |name: &str, chain: Option<Vec<u8>>| {
+        let net = Net::start().await;
+        let cache = format!("tsrs-new-login-{}-{name}", std::process::id());
+        let cache = std::env::temp_dir().join(cache);
+        std::fs::remove_dir_all(&cache).ok();
+        let mut config = net.config("a");
+        config.netmap_cache_dir = Some(cache.clone());
+        let device = start_again(&net, &config, Some("tskey-auth-test")).await;
+        config.key_state = device.watch_key_state().borrow().clone();
+        device.shutdown(None).await;
+        let first = net.control.node("a");
+        let reason = match &chain {
+            Some(chain) => {
+                store_chain(&cache, chain);
+                RegistrationError::TailnetLocked
+            }
+            None => {
+                net.control.refuse_logins("invalid key");
+                RegistrationError::AuthRejected("invalid key".to_owned())
+            }
+        };
+
+        let auth_key = Some("tskey-auth-test".to_owned());
+        let device = Device::new_with_login(&config, auth_key, LoginFlags::INTERACTIVE);
+        let device = device.await.unwrap();
+        let refused = within("the refusal", device.wait_until_running(None)).await;
+        assert_eq!(refused, Err(reason), "{name}");
+        config.key_state = device.watch_key_state().borrow().clone();
+        let stored = config.key_state.node_key.public_key();
+        assert_eq!(stored.to_string(), first.key, "{name}");
+        device.shutdown(None).await;
+        if chain.is_some() {
+            assert_eq!(net.control.node("a").logins, first.logins, "{name}");
+        }
+
+        net.control.refuse_logins("");
+        let device = start_again(&net, &config, Some("tskey-auth-test")).await;
+        assert_eq!(net.control.node("a").key, first.key, "{name}");
+        device.shutdown(None).await;
+        std::fs::remove_dir_all(cache).unwrap();
+    };
+    tokio::join!(
+        round("refused", None),
+        round("whole-lock", Some(stored_lock())),
+        round("damaged-lock", Some(stored_lock()[..20].to_vec()))
+    );
+}
+
 /// Tailnet Lock went off while the node was away, and its key expired. The node knows only its stored
 /// lock, so it sends no unsigned key and says why. A lock that it cannot read counts as one. Removing
 /// the stored lock is the way out: the login then goes on by itself, as the same machine.

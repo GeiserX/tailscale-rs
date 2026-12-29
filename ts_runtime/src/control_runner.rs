@@ -194,6 +194,9 @@ pub struct Params {
     /// Auth key (if needed).
     pub(crate) auth_key: Option<String>,
 
+    /// How the first registration logs in.
+    pub(crate) login: LoginFlags,
+
     /// The [`crate::Env`] for this actor.
     pub(crate) env: crate::Env,
 
@@ -403,7 +406,7 @@ impl kameo::Actor for ControlRunner {
                 &params.env.keys,
                 params.auth_key.as_deref(),
                 epoch,
-                login_gen,
+                (login_gen, params.login),
                 paused,
                 locked,
             ),
@@ -414,7 +417,7 @@ impl kameo::Actor for ControlRunner {
             &params.env.keys,
             params.auth_key.as_deref(),
             epoch,
-            login_gen,
+            (login_gen, params.login),
             paused,
             locked,
         );
@@ -429,6 +432,9 @@ impl kameo::Actor for ControlRunner {
         // give a registration the time to finish.
         client.stop_on(params.env.shutdown.clone());
         backend.on_started(epoch, login_gen);
+        if params.login.new_node_key {
+            backend.on_new_key_sent();
+        }
 
         // The netmap cache writer records the home region a cold start restored, so the netmap it
         // writes next carries it (Go: seeding magicsock from the cached self node publishes
@@ -8812,6 +8818,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -8907,6 +8914,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx: watch::Sender::new(crate::DeviceState::Connecting),
                 key_tx: stack.key_tx.clone(),
@@ -8992,6 +9000,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9056,6 +9065,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9165,6 +9175,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9392,6 +9403,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9568,6 +9580,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9650,6 +9663,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9731,6 +9745,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9852,6 +9867,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
@@ -9989,6 +10005,7 @@ pub(crate) mod status_handoff_tests {
             Params {
                 config,
                 auth_key: None,
+                login: Default::default(),
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),

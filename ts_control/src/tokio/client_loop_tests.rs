@@ -35,6 +35,8 @@ pub(super) struct Setup {
     pub(super) cache: Option<NetmapCacheWriter>,
     /// The loop does the first registration ([`AsyncControlClient::start`]).
     pub(super) unregistered: bool,
+    /// How it logs in then.
+    pub(super) flags: LoginFlags,
     pub(super) auth_key: Option<&'static str>,
     /// Whether Tailnet Lock is on, for the guard of the first registration.
     pub(super) locked: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -48,6 +50,7 @@ impl Default for Setup {
             login_gen: LoginGen::next(),
             cache: None,
             unregistered: false,
+            flags: LoginFlags::default(),
             auth_key: None,
             locked: None,
         }
@@ -121,7 +124,7 @@ pub(super) fn start_waiting(
         let guard = setup
             .locked
             .map(|locked| RotationGuard(Arc::new(move || locked.load(Ordering::SeqCst))));
-        client_loop.register_first(guard);
+        client_loop.register_first(guard, setup.flags);
     }
     Loop {
         handle,
@@ -4804,6 +4807,72 @@ async fn tailnet_lock_holds_a_new_key_back_at_the_first_registration() {
     let second = next_reg(&mut client).await;
     assert_ne!(second.key, key);
     assert_eq!(second, reg(&second.key, Some(&key)));
+    while next_auth(&mut client).await != AuthKind::Succeeded {}
+}
+
+/// A start can ask for a new node key (Go `LoginInteractive`, `direct.go:678-681`). The start-up key
+/// then goes out only as the old one, so nothing spends the auth key on it. Every try sends the same
+/// new key, and the caller hears of that key only when control has taken it.
+#[tokio::test(start_paused = true)]
+async fn a_first_registration_with_a_new_key_never_sends_the_start_up_key() {
+    let answers = [
+        reply(false, "", false, None, "bad key"),
+        at_url(false),
+        ok(),
+    ];
+    let keys = ts_keys::NodeState::generate();
+    let key = keys.node_keys.public.to_string();
+    let mut client = start_with(
+        Setup {
+            keys,
+            unregistered: true,
+            flags: LoginFlags::INTERACTIVE,
+            ..Default::default()
+        },
+        script(0, &answers, 99, &[SELF_AND_PEER]),
+    );
+    let first = next_reg(&mut client).await;
+    assert_ne!(first.key, key);
+    assert_eq!(first, reg(&first.key, Some(&key)));
+    let accepted = loop {
+        let st = client.next_status().await;
+        if matches!(&st.auth, Some(auth) if auth.kind == AuthKind::Succeeded) {
+            break st;
+        }
+        assert!(st.persist.is_none(), "control has not taken the key yet");
+    };
+    let persist = accepted.persist.expect("the key that control took");
+    assert_eq!(persist.node_key().to_string(), first.key);
+    assert_eq!(persist.old_node_key, None);
+    for _ in 1..answers.len() {
+        let (next, _) = client.next_request("/machine/register", |_| true).await;
+        assert_eq!(as_reg(&next), first);
+    }
+    let (poll, _) = client.next_request("/machine/map", |_| true).await;
+    assert_eq!(poll["NodeKey"], first.key.as_str());
+}
+
+/// Tailnet Lock holds that new key back too. Nothing goes out, so the auth key is still good when the
+/// lock is off, and the login goes on with the key it made.
+#[tokio::test(start_paused = true)]
+async fn tailnet_lock_holds_back_a_start_with_a_new_key() {
+    let locked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            flags: LoginFlags::INTERACTIVE,
+            locked: Some(locked.clone()),
+            ..Default::default()
+        },
+        script(0, &[ok()], 99, &[]),
+    );
+    for _ in 0..3 {
+        let kind = next_auth(&mut client).await;
+        assert_eq!(kind, AuthKind::Rejected(TAILNET_LOCK_REFUSAL.into()));
+    }
+    let sent = drain_requests(&mut client);
+    assert!(sent.is_empty(), "{sent:?}");
+    locked.store(false, Ordering::SeqCst);
     while next_auth(&mut client).await != AuthKind::Succeeded {}
 }
 

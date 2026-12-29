@@ -270,6 +270,12 @@ impl Backend {
         self.epoch_cell.send_replace(epoch);
     }
 
+    /// The first registration carries a new node key, so control may hold another key than the one
+    /// this device started with ([`LogoutStep::Closed`]).
+    pub(crate) fn on_new_key_sent(&mut self) {
+        self.rotated = true;
+    }
+
     /// Whether the client's first registration has not succeeded yet.
     pub(crate) fn registering(&self) -> bool {
         !matches!(self.phase, Phase::Registered)
@@ -965,6 +971,18 @@ mod tests {
         assert!(b.accepts(&status(Epoch::initial(), Some(goal))));
         assert!(!b.accepts(&status(Epoch::initial(), Some(old))));
         // The rotation is remembered for a logout on a closed client.
+        assert!(matches!(
+            b.logout(|_| Err::<(), _>(SubmitError::Closed)),
+            LogoutStep::Closed { rotated: true }
+        ));
+    }
+
+    /// A start with a new node key can have changed the key at control before its result is here. So a
+    /// logout after the client ended does not claim to expire it.
+    #[test]
+    fn a_logout_after_a_start_with_a_new_key_knows_of_it() {
+        let (mut b, _rx, _, _) = registered();
+        b.on_new_key_sent();
         assert!(matches!(
             b.logout(|_| Err::<(), _>(SubmitError::Closed)),
             LogoutStep::Closed { rotated: true }

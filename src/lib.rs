@@ -482,6 +482,33 @@ impl Device {
     /// # Ok(()) }
     /// ```
     pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
+        Self::new_with_login(config, auth_key, LoginFlags::default()).await
+    }
+
+    /// Like [`new`](Self::new), with the flags of the first login.
+    ///
+    /// With [`LoginFlags::INTERACTIVE`] a node that logged in before logs in again with a new node key
+    /// at once, also if its old key is still good (Go `tailscale up --force-reauth`). It stays the same
+    /// machine. There is one registration for one login, so an auth key that works only once is enough.
+    /// Without an auth key the device shows a login URL.
+    ///
+    /// - [`watch_key_state`](Self::watch_key_state) holds the old node key until control has accepted
+    ///   the new one. After a refusal the old key still works: start again with [`new`](Self::new).
+    /// - Store the new key as soon as it is there. If the program ends before that, the next start has
+    ///   only the old key, which control no longer takes: the node needs one more login, and an auth key
+    ///   that works only once is spent by then. It stays the same machine.
+    /// - While Tailnet Lock is on, or its stored state cannot be read, the device sends nothing and
+    ///   reports [`RegistrationError::TailnetLocked`], unless the auth key is signed for the lock.
+    /// - Use it for one start that a person asked for. A program that starts every time like this gets a
+    ///   new node key every time.
+    /// - Use it only for a node that logged in before, and [`new`](Self::new) for a new one. The device
+    ///   cannot tell whether control knows its node key, and names it as the old key in any case.
+    ///   Headscale 0.28.0 adds a new node as usual then. Other control servers were not tried.
+    pub async fn new_with_login(
+        config: &Config,
+        auth_key: Option<String>,
+        login: LoginFlags,
+    ) -> Result<Self, Error> {
         check_magic_env()?;
         config.validate()?;
 
@@ -493,8 +520,9 @@ impl Device {
         let auth_key = effective_device_auth_key(config, auth_key);
         let auth_key = resolve_auth_key(config, auth_key).await?;
 
+        let keys = (&config.key_state).into();
         let rt =
-            ts_runtime::Runtime::spawn(config.into(), auth_key, (&config.key_state).into()).await?;
+            ts_runtime::Runtime::spawn_with_login(config.into(), auth_key, keys, login).await?;
         // If `channel()` fails, or if `Device::new` is cancelled while
         // awaiting `channel()`, shut the runtime down explicitly so any registration control
         // accepted in that window is not abandoned without a clean shutdown.

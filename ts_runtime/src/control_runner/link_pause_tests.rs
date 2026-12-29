@@ -23,6 +23,7 @@ async fn runner(stack: &Stack) -> (ActorRef<ControlRunner>, ts_control::ControlH
         Params {
             config,
             auth_key: None,
+            login: Default::default(),
             env: stack.env.clone(),
             state_tx,
             key_tx: stack.key_tx.clone(),

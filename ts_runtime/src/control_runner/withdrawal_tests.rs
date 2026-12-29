@@ -310,6 +310,7 @@ impl Rig {
             Params {
                 config,
                 auth_key: setup.auth_key.then(|| "tskey-auth-test".to_owned()),
+                login: Default::default(),
                 env: env.clone(),
                 state_tx,
                 tka_authority,

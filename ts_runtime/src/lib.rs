@@ -471,6 +471,18 @@ impl Runtime {
         auth_key: Option<String>,
         keys: ts_keys::NodeState,
     ) -> Result<Self, Error> {
+        Self::spawn_with_login(config, auth_key, keys, Default::default()).await
+    }
+
+    /// Like [`spawn`](Self::spawn), with the flags of the first login. With
+    /// [`new_node_key`](ts_control::LoginFlags::new_node_key) that login sends a new node key at once,
+    /// and the one in `keys` only as the old key.
+    pub async fn spawn_with_login(
+        config: ts_control::Config,
+        auth_key: Option<String>,
+        keys: ts_keys::NodeState,
+        login: ts_control::LoginFlags,
+    ) -> Result<Self, Error> {
         config.validate()?;
 
         let start_netmon = should_start_netmon(
@@ -957,6 +969,7 @@ impl Runtime {
             control_runner::Params {
                 config,
                 auth_key,
+                login,
                 env: env.clone(),
                 state_tx,
                 key_tx,
