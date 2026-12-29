@@ -829,9 +829,11 @@ fn root_a_route_of_another_program_in_table_52_stays() {
     let net = "198.51.100.0/24";
     for (route, remove) in [
         ("dev ts0", "dev ts0 proto boot"),
+        // The first next hop is not the one of our route. Linux compares only as many next hops as the route
+        // in the table has, so otherwise even this command takes ours.
         (
-            "proto 82 nexthop dev ts0 nexthop dev lan0",
-            "proto 82 nexthop dev ts0 nexthop dev lan0",
+            "proto 82 nexthop dev lan0 nexthop dev ts0",
+            "proto 82 nexthop dev lan0 nexthop dev ts0",
         ),
     ] {
         sh(&format!("ip -4 route append {net} table 52 {route}"));
