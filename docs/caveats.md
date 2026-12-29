@@ -274,8 +274,8 @@ exceptions:
 - The next start is refused, for example because of the routes below.
 - The next node does not run in TUN mode.
 - A firewall program hangs or fails while the next node starts. The node can start all the same, and then
-  the old rule can stay until a later try works. The node tries again by itself, and the log has a
-  warning.
+  the old rule can stay. After a program that did not end in time, the node tries again by itself. After
+  another failure it may not, so look for the rule with the commands below. The log has a warning.
 
 To take the rule out by hand, look for it with `iptables -S ts-input` and `ip6tables -S ts-input`. Delete
 it with `iptables` or `ip6tables` and the line that you see, with `-D` in place of `-A`. If the rules come
