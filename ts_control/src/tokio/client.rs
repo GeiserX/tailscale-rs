@@ -378,24 +378,30 @@ impl AsyncControlClient {
         login_gen: LoginGen,
         paused: bool,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
-        Self::start_with(config, node_keys, auth_key, epoch, login_gen, paused, None)
+        let login = (login_gen, LoginFlags::default());
+        Self::start_with(config, node_keys, auth_key, epoch, login, paused, None)
     }
 
     /// Like [`start`](Self::start), but ask `locked` before every registration that carries a new
     /// node key. While it says yes, the new key stays here and the login fails with
     /// [`TAILNET_LOCK_REFUSAL`], unless the auth key signs the new key. The callback must be
     /// synchronous and nonblocking.
+    ///
+    /// `login` is the goal of the first registration and its flags. With
+    /// [`new_node_key`](LoginFlags::new_node_key), that registration carries a new key from the
+    /// beginning, and every try of it carries the same one. The key in `node_keys` goes out only as
+    /// the `OldNodeKey`, so an auth key that works once is not spent on it.
     pub fn start_guarded(
         config: &crate::Config,
         node_keys: &ts_keys::NodeState,
         auth_key: Option<&str>,
         epoch: Epoch,
-        login_gen: LoginGen,
+        login: (LoginGen, LoginFlags),
         paused: bool,
         locked: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         let guard = Some(RotationGuard(Arc::new(locked)));
-        Self::start_with(config, node_keys, auth_key, epoch, login_gen, paused, guard)
+        Self::start_with(config, node_keys, auth_key, epoch, login, paused, guard)
     }
 
     fn start_with(
@@ -403,14 +409,14 @@ impl AsyncControlClient {
         node_keys: &ts_keys::NodeState,
         auth_key: Option<&str>,
         epoch: Epoch,
-        login_gen: LoginGen,
+        (login_gen, flags): (LoginGen, LoginFlags),
         paused: bool,
         guard: Option<RotationGuard>,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         config.validate()?;
         let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
         let mut started = ClientLoop::new(params);
-        started.0.register_first(guard);
+        started.0.register_first(guard, flags);
         // The loop applies the pause before it first polls that registration.
         started.1.set_paused(paused);
         Ok(Self::spawn(started))
@@ -509,7 +515,7 @@ impl AsyncControlClient {
             })
         }));
         let mut started = ClientLoop::new(params);
-        started.0.register_first(None);
+        started.0.register_first(None, LoginFlags::default());
         Self::spawn(started)
     }
 
@@ -1404,8 +1410,9 @@ struct Shared {
 #[derive(Debug, Default)]
 struct Goal {
     /// The client's first registration ([`AsyncControlClient::start`]). A rejection does not end
-    /// it. It sends the start-up key, and makes one new key if control says that this one expired,
-    /// as Go does (`doLoginOrRegen`, v1.106.8 `direct.go:539-550`).
+    /// it. Unless its flags ask for a new key, it sends the start-up key, and makes one new key if
+    /// control says that this one expired, as Go does (`doLoginOrRegen`, v1.106.8
+    /// `direct.go:539-550`).
     first: bool,
     url: Option<Url>,
     /// Go `tryingNewKey`: sent to control, but never used by a poll until committed.
@@ -1834,12 +1841,15 @@ impl ClientLoop {
     }
 
     /// Begin the first registration, before [`run`](Self::run).
-    fn register_first(&mut self, guard: Option<RotationGuard>) {
+    fn register_first(&mut self, guard: Option<RotationGuard>, flags: LoginFlags) {
         self.auth.logged_in = false;
+        let trial = flags.new_node_key.then(ts_keys::NodeKeyPair::new);
         self.auth.goal = Some(Goal {
             first: true,
+            url: None,
+            made_key: trial.is_some(),
+            trial,
             guard,
-            ..Goal::default()
         });
         self.start_login(None, core::time::Duration::ZERO);
     }

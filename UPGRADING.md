@@ -38,6 +38,9 @@ makes a new node key and logs in, as Go does. With an auth key it does that at o
 - Save the new keys, as you do after any login: `Device::watch_key_state` shows them once control has accepted
   the new key. The old ones are good enough for another login if the program ends before it saved them.
 - `Config::rotate_node_key()` is no longer needed for this.
+- To replace a node key that is still good, start the device once with the new
+  `Device::new_with_login(&config, auth_key, LoginFlags::INTERACTIVE)`. It registers once, so an auth key that
+  works only once is enough. The old key stays valid until control has accepted the new one.
 - `Device::login` works on a device whose first registration was refused. It returned `LoginError::Starting`.
 - With Tailnet Lock the new node key needs a signature, and this library cannot sign it with the old one yet.
   The device then reports the new `RegistrationError::TailnetLocked` and sends no new key. It does the same if
