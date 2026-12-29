@@ -50,8 +50,11 @@ pub enum DeviceState {
     /// [`NeedsLogin`](Self::NeedsLogin).
     ///
     /// The automatic login needs a retained auth key and `Config::reauth_on_expiry` (off by default),
-    /// and it does not happen while Tailnet Lock is enforced: the node shows
-    /// [`Expired`](Self::Expired) then. One login is submitted per expiry, after withdrawal.
+    /// and an auth key that is signed for the lock while Tailnet Lock is enforced. Without them the node
+    /// shows [`Expired`](Self::Expired). One login is submitted per expiry, after withdrawal.
+    ///
+    /// The node also shows [`Expired`](Self::Expired) when control calls the new key expired too, and
+    /// after a logout. After the first of the two, the login goes on and can still succeed.
     Reauthenticating,
     /// The node key has expired (control reported the self-node's key expiry is in the past). The
     /// node must re-authenticate to continue. Surfaced from the netmap self-node, not registration.

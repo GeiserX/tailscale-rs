@@ -3285,12 +3285,17 @@ impl ControlRunner {
         }
         self.apply_first_auth(kind.clone()).await;
         // A program that replaced a refused first registration watches its own login. It hears of the
-        // result after the state shows it, and of no URL that this node may not open.
-        let refused_url = matches!(kind, AuthKind::Url(_))
-            && !matches!(self.backend.project(), crate::DeviceState::NeedsLogin(_));
-        if !refused_url {
-            self.backend.login_event(&kind);
-        }
+        // result after the state shows it. A URL that this node may not open ends that login, without
+        // the URL.
+        let kind = match kind {
+            AuthKind::Url(_)
+                if !matches!(self.backend.project(), crate::DeviceState::NeedsLogin(_)) =>
+            {
+                AuthKind::Rejected(REFUSED_LOGIN_URL.into())
+            }
+            other => other,
+        };
+        self.backend.login_event(&kind);
     }
 
     async fn apply_first_auth(&mut self, kind: AuthKind) {
@@ -3298,10 +3303,9 @@ impl ControlRunner {
             AuthKind::Succeeded => self.on_first_registration().await,
             AuthKind::Url(url) => {
                 if !valid_pop_browser_url(url.as_str(), &self.params.config.server_url) {
-                    const MSG: &str = "control sent a login URL that this node may not open";
-                    tracing::warn!("{MSG}");
+                    tracing::warn!("{REFUSED_LOGIN_URL}");
                     self.backend.on_startup(StartupEvent::Failed(
-                        crate::RegistrationError::Control(MSG.into()),
+                        crate::RegistrationError::Control(REFUSED_LOGIN_URL.into()),
                     ));
                     return;
                 }
@@ -3389,9 +3393,8 @@ impl ControlRunner {
             AuthKind::Url(url)
                 if !valid_pop_browser_url(url.as_str(), &self.params.config.server_url) =>
             {
-                const MSG: &str = "control sent a login URL that this node may not open";
-                tracing::warn!("{MSG}");
-                AuthKind::Rejected(MSG.into())
+                tracing::warn!("{REFUSED_LOGIN_URL}");
+                AuthKind::Rejected(REFUSED_LOGIN_URL.into())
             }
             other => other,
         };
@@ -3571,6 +3574,9 @@ pub(crate) struct StatusMap {
     /// key once the map is sent ([`KeyHandoff::apply`](crate::key_handoff::KeyHandoff::apply)).
     pub(crate) self_key: Option<ts_keys::NodePublicKey>,
 }
+
+/// What the program hears instead of a login URL that this node may not open.
+const REFUSED_LOGIN_URL: &str = "control sent a login URL that this node may not open";
 
 /// A status as the runner takes it: its `Persist` first (control RPCs use its node key from here
 /// on, even for a status with no map), then, for a map, its update and install ([`map_messages`])
@@ -9736,6 +9742,16 @@ pub(crate) mod status_handoff_tests {
     /// `AuthKind::Rejected` (without leaking the URL) instead of hanging forever.
     #[tokio::test]
     async fn refused_later_login_url_rejects_interactive_login_without_leaking_url() {
+        a_refused_url_rejects_the_login(false).await;
+    }
+
+    /// The same for a login that takes the place of a first registration that control refused.
+    #[tokio::test]
+    async fn refused_login_url_rejects_the_login_after_a_refused_start() {
+        a_refused_url_rejects_the_login(true).await;
+    }
+
+    async fn a_refused_url_rejects_the_login(start_refused: bool) {
         let stack = Stack::start().await;
         let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
         let config = ts_control::Config {
@@ -9779,10 +9795,28 @@ pub(crate) mod status_handoff_tests {
             kameo::mailbox::unbounded(),
         );
         entered_rx.await.unwrap();
-        hold_tx.send(true).unwrap();
-        state_rx.changed().await.unwrap();
+        let answer = |login_gen, kind| ts_control::Status {
+            source: ts_control::StatusSource::Client,
+            epoch: Epoch::initial(),
+            logged_in: !start_refused,
+            auth_cant_continue: false,
+            in_map_poll: !start_refused,
+            err: None,
+            auth: Some(ts_control::AuthOutcome { login_gen, kind }),
+            map: None,
+            persist: None,
+        };
+        let mut hold_tx = Some(hold_tx);
+        if start_refused {
+            let refused = ts_control::AuthKind::Rejected("invalid key".into());
+            let start = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
+            runner.ask(answer(start, refused)).await.unwrap();
+        } else {
+            hold_tx.take().unwrap().send(true).unwrap();
+            state_rx.changed().await.unwrap();
+        }
 
-        let progress = runner
+        let mut progress = runner
             .ask(Login {
                 flags: ts_control::LoginFlags::INTERACTIVE,
                 resume: true,
@@ -9793,23 +9827,21 @@ pub(crate) mod status_handoff_tests {
 
         let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
         runner
-            .ask(ts_control::Status {
-                source: ts_control::StatusSource::Client,
-                epoch: Epoch::initial(),
-                logged_in: true,
-                auth_cant_continue: false,
-                in_map_poll: true,
-                err: None,
-                auth: Some(ts_control::AuthOutcome {
-                    login_gen: goal,
-                    kind: ts_control::AuthKind::Url(bad_url),
-                }),
-                map: None,
-                persist: None,
-            })
+            .ask(answer(goal, ts_control::AuthKind::Url(bad_url)))
             .await
             .unwrap();
 
+        if start_refused {
+            let shown = "control sent a login URL that this node may not open".into();
+            let shown = crate::DeviceState::Failed(crate::RegistrationError::Control(shown));
+            assert_eq!(*state_rx.borrow(), shown);
+        }
+        // One event, and then the login is over.
+        tokio::time::timeout(core::time::Duration::from_secs(5), progress.changed())
+            .await
+            .expect("the program hears nothing of its login")
+            .unwrap();
+        assert!(progress.has_changed().is_err());
         match progress.borrow().clone() {
             Some(ts_control::AuthKind::Rejected(msg)) => {
                 assert_eq!(msg, "control sent a login URL that this node may not open");

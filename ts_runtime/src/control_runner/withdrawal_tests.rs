@@ -1346,6 +1346,40 @@ async fn a_logout_while_blocked_keeps_the_tunnel_withdrawn_until_a_map_decides()
     );
 }
 
+/// A logout ends the login of an expired node, so a wait for that login ends too. A late answer to the
+/// login changes nothing.
+#[tokio::test]
+async fn a_logout_ends_the_wait_for_a_login() {
+    let rig = Rig::with(Setup {
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+    let past = Some(local_now() - TimeDelta::hours(1));
+    rig.map(E0, past, &[row("a", 2, 2)]).await;
+    rig.state(DeviceState::Expired).await;
+    let mut login = rig.runner.ask(interactive()).await.unwrap();
+    let goal = rig.runner.ask(CurrentLogin).await.unwrap().0;
+    assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+    let wait = crate::device_state::wait_for_running(rig.state.clone(), None);
+    let mut wait = std::pin::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+
+    // Nothing answers the logout here, so do not wait for its reply.
+    let runner = rig.runner.clone();
+    let logout = tokio::spawn(async move { runner.ask(Logout).await });
+    let end = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    let expired = Err(crate::RegistrationError::KeyExpired);
+    assert_eq!(end.expect("the wait goes on after the logout"), expired);
+    assert!(login.changed().await.is_err(), "the login is over");
+    logout.abort();
+
+    rig.auth(goal, AuthKind::Succeeded).await;
+    rig.settle().await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+    assert!(rig.last().withdrawn);
+}
+
 /// A rotation after an expiry: the DERP step of the handoff stalls and the route update
 /// arrives before the key. The tunnel has no peer until the tunnel step, then the peer is reachable
 /// with no further map or route update.
