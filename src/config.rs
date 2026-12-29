@@ -547,9 +547,10 @@ pub struct Config {
     ///
     /// The cached frame carries the tailnet's peer list (with public keys and endpoints), the DNS
     /// configuration and the packet filter, so the directory is created `0700` and the file `0600`
-    /// on Unix. On Windows the permissions of the folder are not checked, so it must be one that only
-    /// the user of the program can read and write. `tsnet::Server::dir` fills this in as
-    /// `<dir>/netmap-cache`.
+    /// on Unix. On Windows only the current user, SYSTEM and Administrators can reach them. A folder
+    /// that others can reach is made private if it holds only files of the cache. Else, and on a drive
+    /// without access lists, the node starts without the cache, and the log has a warning.
+    /// `tsnet::Server::dir` fills this in as `<dir>/netmap-cache`.
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
@@ -1355,6 +1356,16 @@ where
 
     #[cfg(unix)]
     restrict_existing_key_file(path).await;
+    #[cfg(windows)]
+    {
+        let path = path.to_owned();
+        blocking(move || {
+            crate::state_file::restrict_existing_key_file(&path);
+            Ok(())
+        })
+        .await
+        .ok();
+    }
 
     match tokio::fs::read(path).await {
         Ok(contents) => match serde_json::from_slice::<KeyState>(&contents) {
@@ -1404,7 +1415,7 @@ where
 ///
 /// Use the same path as [`load_key_file`] or [`Config::default_with_key_file`]. The parent
 /// directory must already exist. On Unix the file is written with mode `0600`. On Windows
-/// the file inherits permissions from its parent directory, so use a private directory.
+/// only the current user and Administrators can open it, if the drive has access lists.
 /// Serialize writes for each path so an older identity cannot replace a newer one. A timed-out
 /// save may still finish in the background. Wait for completion before reusing the path.
 pub async fn save_key_file(

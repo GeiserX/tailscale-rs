@@ -327,18 +327,6 @@ tokio = { workspace = true, features = ["fs", "net", "io-util", "sync"] }
 tracing.workspace = true
 url.workspace = true
 
-# Windows: the Win32 security calls that lock the `tailscale` state directory to the current user and
-# Administrators (Go `paths.ensureStateDirPermsWindows`). Already in the graph at this version, as a
-# dependency of tokio, socket2 and others, so no new crate enters it.
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Threading",
-] }
-
 [dev-dependencies]
 # Dependencies for examples
 clap = { workspace = true, features = ["derive", "env", "string"] }
@@ -383,6 +371,10 @@ ts_http_util.workspace = true
 etherparse = "0.19"
 ts_tunnel.workspace = true
 zeroize.workspace = true
+
+# The `exit_node` example refuses a key file with more than one hard link.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [lints]
 workspace = true

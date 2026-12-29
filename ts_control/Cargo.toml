@@ -94,6 +94,18 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The Win32 security calls that keep the key file and the netmap cache to the current user and
+# Administrators (Go `paths.ensureStateDirPermsWindows`). Already in the graph at this version, as a
+# dependency of tokio, socket2 and others, so no new crate enters it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 # The fake DERP servers in `tests/derp_tls_fallback.rs` seal their `ServerInfo` with it.
 crypto_box.workspace = true

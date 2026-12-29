@@ -15,7 +15,7 @@ pub use map_stream::{FilterUpdate, NetmapFrameDecoder, PeerUpdate, StateUpdate};
 pub use map_watchdog::MapPollState;
 pub use netmap_cache::{
     NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
-    NetmapCache, TKA_CHAIN_CACHE_FILE, netmap_caching_enabled,
+    NetmapCache, TKA_CHAIN_CACHE_FILE, TKA_CHAIN_LOCK_FILE, netmap_caching_enabled,
 };
 pub use netmap_cache_writer::{NetmapCacheAck, NetmapCacheWriter};
 #[cfg(feature = "acme")]

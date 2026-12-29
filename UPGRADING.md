@@ -3,6 +3,27 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.72.0
+
+### Files on Windows
+
+- Only the user of the program and Administrators can open the key file now, in any folder. Before, the
+  file took its rights from its folder. So another account without administrator rights can no longer read
+  a key file that it shared before. A key file of an older version is changed at the next start. If the
+  file belongs to another account, the node leaves it alone and gives a warning.
+- A key folder that exists keeps its rights, unless its name is `tailscale`. Others who can write to the
+  folder can still delete or replace the key file. The log warns about that. A key folder that the node
+  makes is private.
+- The folder of the netmap cache (`Config::netmap_cache_dir`) is now private too. For a folder of an older
+  version that others can reach:
+  - If it has only files of the cache, the node makes it private. If others could write to it, the node
+    also deletes the cached netmap and does not use the stored Tailnet Lock chain. The next connection to
+    the control server brings both back.
+  - If it has other files too, the node does not use it and does not change it. It starts without the
+    cache, and the log has a warning. Give the cache a folder of its own.
+- A drive without access lists, for example with FAT, cannot protect these files. The node then starts
+  without the cache. It still writes the key file, and the log has a warning.
+
 ## 0.71.0
 
 ### Types of the control protocol

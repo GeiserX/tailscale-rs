@@ -196,6 +196,8 @@ impl StateStore for FileStore {
     }
 
     fn read_state(&self, _id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        #[cfg(windows)]
+        crate::state_file::restrict_existing_key_file(self.path()?);
         match std::fs::read(self.path()?) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -204,7 +206,7 @@ impl StateStore for FileStore {
     }
 
     /// Replace the file atomically as in Go's `FileStore.WriteState`. Unix files use mode
-    /// `0600`. On Windows the file inherits access permissions from its parent directory.
+    /// `0600`. On Windows only the current user and Administrators can open the file.
     fn write_state(&self, _id: &str, value: &[u8]) -> std::io::Result<()> {
         let path = self.path()?;
         if let Some(parent) = path.parent() {
@@ -672,7 +674,8 @@ pub struct Server {
     /// engine's key-file format. Absent `store`, this is the standard on-disk identity. When unset
     /// on a persistent node with no `store`, it defaults to Go's `UserConfigDir/tsnet-<prog>`
     /// (for example `~/.config/tsnet-myapp` on Linux), created with mode `0700`.
-    /// Use a private directory. On Windows the key file inherits the directory's permissions.
+    /// Use a private directory. On Windows the key file is private in any directory, but others who can
+    /// write to the directory can delete or replace it.
     pub dir: Option<PathBuf>,
 
     /// A pluggable state store (Go `Store`). Takes precedence over [`Server::dir`]. `None` + no

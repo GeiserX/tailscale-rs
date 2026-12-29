@@ -75,10 +75,6 @@ pub(crate) enum ChainStoreError {
     Stopped,
 }
 
-/// The lock entry of a configured chain store: `<dir>/tka-chain.lock`, an empty private file that
-/// is created once and never removed or replaced, so every start contends on the same file.
-pub(crate) const TKA_CHAIN_LOCK_FILE: &str = "tka-chain.lock";
-
 /// How long a start waits for the profile's previous owner to release its lease before it fails
 /// with [`LeaseError::Busy`]: long enough for a write a stopped owner had begun to rename into
 /// place.
@@ -163,8 +159,12 @@ impl ProfileLease {
         let dir = freeze_profile_dir(dir).map_err(|e| unavailable(dir, e))?;
         // Make and vet the directory and open and vet the lock entry once, on this thread: a few
         // local metadata calls, so the wait below never queues behind the blocking pool.
+        // On Windows the directory opens here and becomes private below, under the lock.
+        #[cfg(windows)]
+        let opened = ts_control::windows_cache_dir::CacheDir::open(&dir)
+            .map_err(|e| unavailable(&dir, e))?;
         let lock = create_private_dir(&dir)
-            .and_then(|()| open_lock_entry(&dir.join(TKA_CHAIN_LOCK_FILE)))
+            .and_then(|()| open_lock_entry(&dir.join(ts_control::TKA_CHAIN_LOCK_FILE)))
             .map_err(|e| unavailable(&dir, e))?;
         // Only contention is retried, on the handle already open, and never past the deadline.
         loop {
@@ -186,6 +186,8 @@ impl ProfileLease {
                 }
             }
         }
+        #[cfg(windows)]
+        opened.secure(&dir).map_err(|e| unavailable(&dir, e))?;
         // Held now: no other owner writes here until this lease is released, so every stage
         // already in the directory is a dead write's leftover.
         sweep_stale_stages(&dir);
@@ -217,13 +219,17 @@ impl ProfileLease {
         #[cfg(unix)]
         let dir = File::open(&self.dir)?;
 
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
+        #[cfg(not(windows))]
+        let options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options
+        };
         let mut attempts = 0;
         let (tmp, mut file) = loop {
             let n = STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -232,7 +238,11 @@ impl ProfileLease {
                 ts_control::TKA_CHAIN_CACHE_FILE,
                 std::process::id()
             ));
-            match options.open(&tmp) {
+            #[cfg(windows)]
+            let made = ts_control::windows_acl::create_new_file(&tmp);
+            #[cfg(not(windows))]
+            let made = options.open(&tmp);
+            match made {
                 Ok(file) => break (tmp, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => {
                     attempts += 1;
@@ -2608,7 +2618,7 @@ mod tests {
             let dir = parent.join(label);
             std::fs::create_dir(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            (dir.clone(), dir.join(TKA_CHAIN_LOCK_FILE))
+            (dir.clone(), dir.join(ts_control::TKA_CHAIN_LOCK_FILE))
         };
         let (linked, link) = entry("linked");
         std::fs::write(parent.join("target"), b"").unwrap();
@@ -2664,7 +2674,7 @@ mod tests {
     async fn a_netmap_discard_leaves_the_lease_in_place() {
         let dir = scratch_dir("discard-leased");
         drop(ProfileLease::acquire(&dir).await.unwrap());
-        let entry = dir.join(TKA_CHAIN_LOCK_FILE);
+        let entry = dir.join(ts_control::TKA_CHAIN_LOCK_FILE);
         std::fs::write(&entry, b"kept").unwrap();
         let lease = ProfileLease::acquire(&dir).await.unwrap();
         let cache = ts_control::NetmapCache::new(&dir);

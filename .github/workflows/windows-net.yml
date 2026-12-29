@@ -15,6 +15,12 @@ on:
       - 'ts_runtime/src/lib.rs'
       - 'ts_runtime/src/error.rs'
       - 'ts_transport_tun/**'
+      - 'src/config.rs'
+      - 'src/state_file.rs'
+      - 'ts_control/src/tokio/netmap_cache.rs'
+      - 'ts_control/src/windows_acl.rs'
+      - 'ts_control/src/windows_cache_dir.rs'
+      - 'ts_runtime/src/tka_chain.rs'
       - '.github/workflows/windows-net.yml'
   pull_request:
     paths:
@@ -28,6 +34,12 @@ on:
       - 'ts_runtime/src/lib.rs'
       - 'ts_runtime/src/error.rs'
       - 'ts_transport_tun/**'
+      - 'src/config.rs'
+      - 'src/state_file.rs'
+      - 'ts_control/src/tokio/netmap_cache.rs'
+      - 'ts_control/src/windows_acl.rs'
+      - 'ts_control/src/windows_cache_dir.rs'
+      - 'ts_runtime/src/tka_chain.rs'
       - '.github/workflows/windows-net.yml'
   workflow_dispatch:
 
@@ -79,6 +91,146 @@ jobs:
             echo "Expected Windows Taildrop tests to run and pass"
             exit 1
           fi
+
+  # Whether the key file and the netmap cache are private, also against a real second account. The
+  # account exists only on this runner and only for this job.
+  windows_private_state:
+    name: windows private state tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: '1.95.0'
+          builder-triple: x86_64-pc-windows-msvc
+          components: ''
+          cache-key: windows-private-state
+
+      - name: Run the tests of the access lists
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          # The number is the least that has to run, so that a renamed test cannot leave this green.
+          check() {
+            local least="$1" ran
+            shift
+            cargo test "$@" | tee "$out"
+            ran="$(sed -nE 's/^test result: ok\. ([0-9]+) passed; 0 failed;.*/\1/p' "$out")"
+            if [[ -z "$ran" || "$ran" -lt "$least" ]]; then
+              echo "Expected at least $least tests to run and pass: ${ran:-none}"
+              exit 1
+            fi
+          }
+          check 10 -p geiserx_ts_control --lib -- windows_cache_dir::tests
+          check 10 -p geiserx_ts_control --lib -- netmap_cache::tests
+          check 1 -p geiserx_ts_runtime --lib -- no_peer_is_trusted_from_a_folder_that_others_could_write
+          check 10 -p geiserx_ts_runtime --lib -- tka_chain::tests
+          check 5 -p geiserx_tailscale --lib -- state_file::tests
+
+      - name: Write files in a folder that everybody can use
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'ts-shared'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          icacls $dir /grant '*S-1-1-0:(OI)(CI)F'
+          if ($LASTEXITCODE) { throw 'icacls failed' }
+          $env:TS_SHARED_DIR = $dir
+          $out = cargo test -p geiserx_tailscale --lib -- --ignored --exact state_file::tests::write_files_for_the_second_account
+          $out
+          if ($LASTEXITCODE -or -not ($out -match '^test result: ok\. 1 passed; 0 failed;')) { throw 'the files are not there' }
+
+      - name: Try to reach the files as another account
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Security.Principal;
+          using Microsoft.Win32.SafeHandles;
+
+          public static class OtherAccount {
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool LogonUserW(string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+
+            public static SafeAccessTokenHandle Logon(string user, string password) {
+              // LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT.
+              if (!LogonUserW(user, ".", password, 3, 0, out var token)) throw new Win32Exception();
+              return token;
+            }
+
+            // "done", "denied", or the text of another error.
+            public static string Try(SafeAccessTokenHandle token, string what, string path) {
+              return WindowsIdentity.RunImpersonated(token, () => {
+                try {
+                  switch (what) {
+                    case "name": return WindowsIdentity.GetCurrent().Name;
+                    case "read": File.ReadAllBytes(path); break;
+                    case "write": using (new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) { } break;
+                    case "list": Directory.GetFileSystemEntries(path); break;
+                    case "create": File.WriteAllText(path, "x"); break;
+                    default: throw new ArgumentException(what);
+                  }
+                  return "done";
+                } catch (UnauthorizedAccessException) {
+                  return "denied";
+                } catch (Exception e) {
+                  return e.ToString();
+                }
+              });
+            }
+          }
+          '@
+
+          $name = 'ts-other'
+          $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + 'aA1!'
+          Write-Host "::add-mask::$password"
+          $failures = @()
+          try {
+            New-LocalUser -Name $name -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name
+            $token = [OtherAccount]::Logon($name, $password)
+            $who = [OtherAccount]::Try($token, 'name', '')
+            Write-Host "as $who"
+            if ($who -notlike "*\$name") { throw "not the other account: $who" }
+
+            $dir = Join-Path $env:RUNNER_TEMP 'ts-shared'
+            $cases = @(
+              # These show that the account works and that the folder is shared.
+              @('list', '.', 'done'), @('read', 'copy.json', 'done'), @('write', 'copy.json', 'done'),
+              @('create', 'new.txt', 'done'),
+              # A new key file, one of an older version, and one in a folder that the node made.
+              @('read', 'keys.json', 'denied'), @('write', 'keys.json', 'denied'),
+              @('read', 'old.json', 'denied'), @('write', 'old.json', 'denied'),
+              @('list', 'made', 'denied'), @('read', 'made\keys.json', 'denied'), @('create', 'made\new.txt', 'denied'),
+              # The folder of the cache.
+              @('list', 'cache', 'denied'), @('read', 'cache\netmap.json', 'denied'),
+              @('write', 'cache\netmap.json', 'denied'), @('create', 'cache\new.txt', 'denied')
+            )
+            foreach ($case in $cases) {
+              $what, $file, $want = $case
+              $path = Join-Path $dir $file
+              # A file that is not there would be no proof.
+              if ($what -ne 'create' -and -not (Test-Path $path)) { throw "$file is missing" }
+              $got = [OtherAccount]::Try($token, $what, $path)
+              Write-Host "$what ${file}: $got"
+              if ($got -ne $want) { $failures += "$what ${file}: $got, not $want" }
+            }
+          } finally {
+            if ($token) { $token.Dispose() }
+            Get-LocalUser -Name $name -ErrorAction SilentlyContinue | Remove-LocalUser
+          }
+          if ($failures) { throw ($failures -join "`n") }
 
   # Runs the 10 live Wintun routing, underlay-bypass, NRPT DNS, and monitor tests on GitHub's
   # hosted Windows runner. Protected by a saved pre-test network snapshot, a 5-minute SYSTEM

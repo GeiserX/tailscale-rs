@@ -58,6 +58,13 @@ mod tokio;
 pub mod view;
 #[cfg(feature = "identity-federation")]
 pub mod wif;
+// For the key file in the `tailscale` crate and the profile directory in `ts_runtime`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_acl;
+#[cfg(all(windows, feature = "async_tokio"))]
+#[doc(hidden)]
+pub mod windows_cache_dir;
 
 use std::fmt;
 
@@ -173,10 +180,10 @@ pub use crate::tokio::{
     NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate, Persist, SessionId,
     SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, SshActionClient, StateUpdate,
     Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
-    TkaSyncError, TkaSyncInternalErrorKind, WEB_CLIENT_INIT_TIMEOUT, WebClientError,
-    WebClientInternalErrorKind, clamp_web_client_wait_timeout, fetch_id_token, fetch_ssh_action,
-    logout, netmap_caching_enabled, resolve_peer_overlap, send_audit_log, set_dns,
-    tka_affected_sigs, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
+    TKA_CHAIN_LOCK_FILE, TkaSyncError, TkaSyncInternalErrorKind, WEB_CLIENT_INIT_TIMEOUT,
+    WebClientError, WebClientInternalErrorKind, clamp_web_client_wait_timeout, fetch_id_token,
+    fetch_ssh_action, logout, netmap_caching_enabled, resolve_peer_overlap, send_audit_log,
+    set_dns, tka_affected_sigs, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
     tka_submit_signature, tka_sync_offer, tka_sync_send, wait_retry_after, web_client_init,
     web_client_wait,
 };
