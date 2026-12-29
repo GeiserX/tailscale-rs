@@ -708,18 +708,15 @@ fn root_a_rule_with_another_mark_survives_a_start_and_a_stop() {
             sh(&format!("ip {family} rule add pref {pref}{mark} {rest}"));
         }
     }
-    let foreign = || {
-        let rules = sh("ip -4 rule; ip -6 rule");
-        rules.matches("fwmark 0x40000/0xff0000").count()
+    let marked = |mark: &str| {
+        let count = |family| sh(&format!("ip {family} rule")).matches(mark).count();
+        count("-4") + count("-6")
     };
+    let foreign = || marked("fwmark 0x40000/0xff0000");
     let before = state();
     assert_eq!(foreign(), 6);
     let wanted = exit_node_and("198.51.100.0/24");
-    let ours = || {
-        sh("ip -4 rule; ip -6 rule")
-            .matches("fwmark 0x80000/0xff0000")
-            .count()
-    };
+    let ours = || marked("fwmark 0x80000/0xff0000");
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
     assert_eq!((foreign(), ours()), (6, 6));
