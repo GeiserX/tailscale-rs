@@ -288,11 +288,16 @@ On a persistent TUN interface, other routes of the node can stay too, because th
 away with the node. The routes in table 52 have the protocol number 82. The next start on the same interface
 takes them over, and then removes those that it does not need.
 
-If table 52 holds any other route, the node refuses to start and changes nothing. That can be a route of
-another VPN program, or one that a crash of version 0.71 or older left, because those versions did not set the
-number. The error names the route, says why it does not count as one of the node, and gives the command that
-removes only that route. If another program uses the table, stop that program instead. Without policy routing,
-the routes are in the table `main`, and a start does not look for old ones there. Remove those by hand.
+If table 52 holds any other route, the node refuses to start and removes no route or rule. That can be a
+route of another VPN program, or one that a crash of version 0.71 or older left, because those versions did
+not set the number. The error names the route, says why it does not count as one of the node, and gives the
+command that removes only that route. If another program uses the table, stop that program instead. Without
+policy routing, the routes are in the table `main`, and a start does not look for old ones there. Remove those
+by hand.
+
+After such a refusal, the node still takes its own address off the interface. If that was the only IPv4
+address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit node.
+IPv4 traffic then leaves the host directly. The IPv6 routes stay.
 
 ### macOS: one node in TUN mode
 
