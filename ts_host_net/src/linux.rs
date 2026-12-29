@@ -2499,6 +2499,18 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     impl LinuxHostNet {
+        /// After a failed apply, go back to the firewall rules from before it.
+        ///
+        /// On a first apply there are none. If routes stay in all the same, for example those of a crashed
+        /// run, the new rules stay too: as long as the host answers through the tunnel, it must not be
+        /// possible to spoof tailnet addresses. The next apply or the stop changes them.
+        fn roll_back_firewall(&mut self, previous: &crate::linux_netfilter::Firewall) {
+            let routed = !self.installed_routes.is_empty();
+            if !(routed && previous.is_empty() && !self.firewall.is_empty()) {
+                self.firewall.restore(previous);
+            }
+        }
+
         pub(super) fn apply_with_firewall(
             &mut self,
             routes: &HostRoutes,
@@ -2536,7 +2548,7 @@ mod imp {
             let result = self.apply_routes_with(routes, v6, ops);
             let Err(error) = firewall else {
                 if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
-                    self.firewall.restore(&previous);
+                    self.roll_back_firewall(&previous);
                     return result;
                 }
                 let Some(late) = self.firewall.late() else {
@@ -2560,7 +2572,7 @@ mod imp {
                     Err(HostNetError::Firewall(format!("{message}\n{e}")))
                 }
                 Err(e) => {
-                    self.firewall.restore(&previous);
+                    self.roll_back_firewall(&previous);
                     let routes = match e {
                         HostNetError::Route(routes) => routes,
                         e => e.to_string(),
