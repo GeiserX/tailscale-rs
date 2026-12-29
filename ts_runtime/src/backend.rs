@@ -104,6 +104,9 @@ pub(crate) struct Backend {
     auth_url: Option<(url::Url, tokio::time::Instant)>,
     /// One sender per explicit goal. Dropping it signals replacement or logout.
     login_events: Option<watch::Sender<Option<AuthKind>>>,
+    /// Control accepted the explicit login, and no map came since. What is known of an expiry or a
+    /// removal is from before that login.
+    accepted: bool,
     /// Go ipn/ipnlocal/local.go:1954-1958,2002,7278-7284. A map 404 can
     /// arrive before the first self node and survives registration retries.
     node_removed: bool,
@@ -131,6 +134,7 @@ impl Backend {
             mapped: false,
             auth_url: None,
             login_events: None,
+            accepted: false,
             node_removed: false,
             expiry: Expiry::Live,
             health,
@@ -147,6 +151,7 @@ impl Backend {
             Phase::Registering(Some(Registering::Approval)) => DeviceState::NeedsMachineAuth,
             Phase::Registered if self.node_removed => match &self.auth_url {
                 Some((url, _)) => DeviceState::NeedsLogin(url.clone()),
+                None if self.renewing() => DeviceState::Reauthenticating,
                 None => DeviceState::NodeRemoved,
             },
             Phase::Registered => match (self.expiry, &self.auth_url) {
@@ -154,11 +159,21 @@ impl Backend {
                 // node nobody can visit it.
                 (Expiry::Pending(_), _) => DeviceState::Reauthenticating,
                 (_, Some((url, _))) => DeviceState::NeedsLogin(url.clone()),
+                (Expiry::Expired | Expiry::Spent, None) if self.renewing() => {
+                    DeviceState::Reauthenticating
+                }
                 (Expiry::Expired | Expiry::Spent, None) => DeviceState::Expired,
                 (Expiry::Live, None) if !self.mapped => DeviceState::Connecting,
                 (Expiry::Live, None) => DeviceState::Running,
             },
         }
+    }
+
+    /// Whether a login that the program started is under way, or control took it and the map that
+    /// shows its effect is still to come. Go's `tsnet.Server.Up` waits through both
+    /// (v1.106.8 `tsnet/tsnet.go:622-631`), so neither may show as a settled state.
+    fn renewing(&self) -> bool {
+        self.login_events.is_some() || self.accepted
     }
 
     /// Whether the tunnel is blocked: the self key expired, an automatic re-auth is under way, or
@@ -306,6 +321,7 @@ impl Backend {
         self.auth_url = None;
         let (tx, rx) = watch::channel(None);
         self.login_events = Some(tx);
+        self.accepted = false;
         self.publish_if_modified();
         rx
     }
@@ -316,16 +332,20 @@ impl Backend {
         let terminal = matches!(kind, AuthKind::Succeeded | AuthKind::Rejected(_));
         if terminal || matches!(kind, AuthKind::NeedsMachineApproval | AuthKind::UrlGone) {
             self.auth_url = None;
-            self.publish_if_modified();
         }
+        if terminal && let Some(events) = self.login_events.take() {
+            // The committed key may have expired during the explicit
+            // login. Do not let a queued old map start another rotation.
+            self.take_over_auto_login();
+            self.accepted = matches!(kind, AuthKind::Succeeded);
+            // The state first, so that whoever sees the end of the login sees its state too.
+            self.publish_if_modified();
+            events.send_replace(Some(kind.clone()));
+            return;
+        }
+        self.publish_if_modified();
         if let Some(events) = &self.login_events {
             events.send_replace(Some(kind.clone()));
-            if terminal {
-                // The committed key may have expired during the explicit
-                // login. Do not let a queued old map start another rotation.
-                self.take_over_auto_login();
-                self.login_events = None;
-            }
         }
     }
 
@@ -333,7 +353,13 @@ impl Backend {
     /// does not wake watchers, and other errors do not clear the warning.
     /// Returns true on entry so the runner can request a full projection.
     pub(crate) fn on_poll_error(&mut self, error: &ts_control::StatusError) -> bool {
-        if self.node_removed || !matches!(error, ts_control::StatusError::NodeRemoved) {
+        if !matches!(error, ts_control::StatusError::NodeRemoved) {
+            return false;
+        }
+        // Control does not know the node after its login either.
+        self.accepted = false;
+        if self.node_removed {
+            self.publish_if_modified();
             return false;
         }
         self.node_removed = true;
@@ -349,6 +375,7 @@ impl Backend {
     /// that goal or spend another attempt (control/controlclient/direct.go:717-722).
     pub(crate) fn on_self_node(&mut self, expired: Option<ts_keys::NodePublicKey>) {
         self.mapped = true;
+        self.accepted = false;
         self.node_removed = false;
         self.health.set_node_removed(false);
         if self.login_events.is_none()
@@ -460,6 +487,7 @@ impl Backend {
         self.epoch_cell.send_replace(epoch);
         self.current_login = None;
         self.login_events = None;
+        self.accepted = false;
         if self.registering() {
             self.phase = Phase::Failed(RegistrationError::LoggedOut);
             self.publish_if_modified();
@@ -986,6 +1014,70 @@ mod tests {
         );
         assert!(erx.has_changed().unwrap());
         assert_eq!(*erx.borrow_and_update(), Epoch::initial());
+    }
+
+    /// A login that the program started ends the settled states `Expired` and `NodeRemoved`, so a wait
+    /// for the node does not end with what was true before that login. It lasts until the first map
+    /// after the login. A refusal or a new answer of control settles the state again.
+    #[tokio::test]
+    async fn a_wait_after_an_explicit_login_does_not_see_the_state_before_it() {
+        let removed = StatusError::NodeRemoved;
+        for by_removal in [false, true] {
+            let settle = |b: &mut Backend| {
+                if by_removal {
+                    b.on_poll_error(&removed);
+                } else {
+                    b.on_self_node(Some(expired_key()));
+                }
+            };
+            let old = if by_removal {
+                (DeviceState::NodeRemoved, RegistrationError::NodeRemoved)
+            } else {
+                (DeviceState::Expired, RegistrationError::KeyExpired)
+            };
+            let (mut b, rx, _erx) = backend();
+            b.on_started(Epoch::initial(), LoginGen::next());
+            b.on_registered();
+            settle(&mut b);
+            let state = || rx.borrow().clone();
+            let wait = || {
+                use futures::FutureExt as _;
+                crate::device_state::wait_for_running(rx.clone(), None).now_or_never()
+            };
+            assert_eq!(state(), old.0);
+            assert_eq!(wait(), Some(Err(old.1.clone())));
+
+            // Refused: the state is settled again when the program hears of it.
+            let progress = b.watch_login();
+            assert_eq!(state(), DeviceState::Reauthenticating);
+            assert_eq!(wait(), None);
+            b.login_event(&AuthKind::Rejected("spent key".into()));
+            assert!(matches!(&*progress.borrow(), Some(AuthKind::Rejected(_))));
+            assert_eq!(state(), old.0);
+
+            // A person has to visit a URL: the wait says so.
+            let progress = b.watch_login();
+            b.on_auth_url(url("https://login.example/1"));
+            assert!(matches!(
+                wait(),
+                Some(Err(RegistrationError::NeedsLogin(_)))
+            ));
+            assert!(b.blocked());
+
+            // Accepted, but the next map still says the old thing, then a login that helps.
+            b.login_event(&AuthKind::Succeeded);
+            assert_eq!(*progress.borrow(), Some(AuthKind::Succeeded));
+            assert_eq!(wait(), None);
+            assert!(b.blocked(), "the tunnel waits for the map");
+            settle(&mut b);
+            assert_eq!(state(), old.0);
+            drop(b.watch_login());
+            b.login_event(&AuthKind::Succeeded);
+            assert_eq!(wait(), None);
+            b.on_self_node(None);
+            assert_eq!(wait(), Some(Ok(())));
+            assert!(!b.blocked());
+        }
     }
 
     /// The first registration publishes with `send_replace`: it notifies even when the cell already
