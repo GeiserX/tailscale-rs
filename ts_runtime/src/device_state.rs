@@ -129,7 +129,11 @@ pub enum RegistrationError {
     /// - The device gets an auth key that is signed for Tailnet Lock.
     /// - The tailnet no longer uses the lock, and the program calls
     ///   `Device::tka_force_local_disable`. That removes the stored lock state of this node. The node
-    ///   keeps its machine key and its address, and the login goes on by itself.
+    ///   keeps its machine key and its address, and the login of the start goes on by itself. After a
+    ///   refused `Device::login` call it again.
+    ///
+    /// Control can also ask for the signature itself. Then switching the lock off on this node does not
+    /// help, and the login needs a signed auth key.
     #[error("{}", ts_control::TAILNET_LOCK_REFUSAL)]
     TailnetLocked,
 
@@ -183,7 +187,12 @@ impl RegistrationError {
 
     /// Why a login was rejected: by this node for Tailnet Lock, or by control.
     pub(crate) fn rejected(reason: String) -> Self {
-        if reason == ts_control::TAILNET_LOCK_REFUSAL {
+        if [
+            ts_control::TAILNET_LOCK_REFUSAL,
+            ts_control::TAILNET_LOCK_DEMAND,
+        ]
+        .contains(&&*reason)
+        {
             Self::TailnetLocked
         } else {
             Self::AuthRejected(reason)

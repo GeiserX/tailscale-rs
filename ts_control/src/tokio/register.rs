@@ -155,6 +155,11 @@ pub const TAILNET_LOCK_REFUSAL: &str = "this login needs a new node key, and Tai
      its stored state cannot be read: use an auth key that is signed for Tailnet Lock, or switch the \
      lock off on this node if the tailnet no longer uses it";
 
+/// Like [`TAILNET_LOCK_REFUSAL`], but control asked for the signature. This stays true when the lock is
+/// off on this node only.
+pub const TAILNET_LOCK_DEMAND: &str = "control asks for a Tailnet Lock signature of the new node key: \
+     use an auth key that is signed for Tailnet Lock";
+
 /// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
 ///
 /// A nonempty `Error` overrides all other fields (Go v1.106.0,
@@ -196,7 +201,7 @@ impl LoginAnswer {
     /// node key and re-signs none.
     fn into_result(self) -> Result<(), RegistrationError> {
         match self {
-            Self::Demand => Err(RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into())),
+            Self::Demand => Err(RegistrationError::Rejected(TAILNET_LOCK_DEMAND.into())),
             Self::Expired => Err(RegistrationError::Internal(
                 InternalErrorKind::NodeKeyExpired,
             )),
@@ -1406,7 +1411,7 @@ mod tests {
         use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
 
         let expired = RegistrationError::Internal(InternalErrorKind::NodeKeyExpired);
-        let demand = RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into());
+        let demand = RegistrationError::Rejected(TAILNET_LOCK_DEMAND.into());
         for (extra, want) in [
             (r#""NodeKeyExpired":true"#, Err(expired)),
             (

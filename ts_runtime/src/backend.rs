@@ -93,6 +93,8 @@ pub(crate) struct Backend {
     epoch: Epoch,
     /// The login goal whose results are accepted: the one submitted last. `None` after a logout.
     current_login: Option<LoginGen>,
+    /// The goal is still the one of the start. The client repeats it after a refusal, and only it.
+    start_goal: bool,
     /// Any submitted login can regenerate the key, even on an unflagged request.
     rotated: bool,
     phase: Phase,
@@ -129,6 +131,7 @@ impl Backend {
             epoch_cell,
             epoch: Epoch::initial(),
             current_login: None,
+            start_goal: false,
             rotated: false,
             phase: Phase::Registering(None),
             mapped: false,
@@ -267,6 +270,7 @@ impl Backend {
     pub(crate) fn on_started(&mut self, epoch: Epoch, login_gen: LoginGen) {
         self.epoch = epoch;
         self.current_login = Some(login_gen);
+        self.start_goal = true;
         self.epoch_cell.send_replace(epoch);
     }
 
@@ -287,10 +291,18 @@ impl Backend {
         self.expiry = Expiry::Live;
     }
 
+    /// Whether the client goes on by itself with the login that it was started with.
+    pub(crate) fn repeats_start(&self) -> bool {
+        self.registering() && self.start_goal
+    }
+
     /// The stored Tailnet Lock is gone. If it held the first registration back, that goes on with its
-    /// next try, so the refusal is over.
+    /// next try, so the refusal is over. A login that took its place has ended with the refusal, so the
+    /// program has to log in again.
     pub(crate) fn on_lock_removed(&mut self) {
-        if matches!(&self.phase, Phase::Failed(RegistrationError::TailnetLocked)) {
+        if self.repeats_start()
+            && matches!(&self.phase, Phase::Failed(RegistrationError::TailnetLocked))
+        {
             self.phase = Phase::Registering(None);
             self.publish_if_modified();
         }
@@ -469,6 +481,7 @@ impl Backend {
             Ok(send) => {
                 let login_gen = LoginGen::next();
                 self.current_login = Some(login_gen);
+                self.start_goal = false;
                 // Even an unflagged login may regenerate after NodeKeyExpired
                 // (Go control/controlclient/direct.go:536-547).
                 self.rotated = true;
@@ -675,6 +688,20 @@ mod tests {
             assert_eq!(take(&mut rx), (DeviceState::Connecting, true));
             assert!(b.registering() && !b.refused());
         }
+    }
+
+    /// A login that took the place of the first registration ends with its refusal, and nothing repeats
+    /// it. So the refusal stays without the lock, and the program can log in again.
+    #[test]
+    fn a_refused_login_stays_refused_when_the_lock_goes() {
+        let (mut b, _rx, _) = backend();
+        b.on_started(Epoch::initial(), LoginGen::next());
+        assert!(b.repeats_start());
+        b.submit_login(Ok(|_, _| ()), LoginFlags::default())
+            .unwrap();
+        b.on_startup(StartupEvent::Failed(RegistrationError::TailnetLocked));
+        b.on_lock_removed();
+        assert!(b.refused());
     }
 
     /// A start-up failure publishes `Failed` with its reason, from any start-up state.

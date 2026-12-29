@@ -33,7 +33,8 @@ use crate::{
         netmap_cache_writer::NetmapCacheWriter,
         ping::{PingDedupe, handle_ping},
         register::{
-            LoginAnswer, RegistrationError, TAILNET_LOCK_REFUSAL, register_login, register_once,
+            LoginAnswer, RegistrationError, TAILNET_LOCK_DEMAND, TAILNET_LOCK_REFUSAL,
+            register_login, register_once,
         },
         status::{
             AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
@@ -2224,7 +2225,7 @@ impl ClientLoop {
             )),
             // Go re-signs and registers again (`direct.go:541-544`). Until then stop here.
             Ok((_, LoginAnswer::Demand)) => {
-                Err(RegistrationError::Rejected(TAILNET_LOCK_REFUSAL.into()))
+                Err(RegistrationError::Rejected(TAILNET_LOCK_DEMAND.into()))
             }
             Ok((_, LoginAnswer::Url(url))) => {
                 Err(RegistrationError::MachineNotAuthorized(Some(url)))

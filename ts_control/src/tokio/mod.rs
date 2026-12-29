@@ -37,7 +37,7 @@ pub use status::{
 // `set_dns` is a generic control RPC. It is exposed unconditionally because the `tailscale` facade
 // surfaces it as `Device::set_dns` (Go `LocalClient.SetDNS`), independent of the `acme` feature;
 // the (feature-gated) ACME DNS-01 engine is a second caller, not the only one.
-pub use register::TAILNET_LOCK_REFUSAL;
+pub use register::{TAILNET_LOCK_DEMAND, TAILNET_LOCK_REFUSAL};
 pub use set_dns::{SetDnsError, SetDnsInternalErrorKind, set_dns};
 pub use ssh_action::{SshActionClient, fetch_ssh_action};
 pub use tka_mutation::{

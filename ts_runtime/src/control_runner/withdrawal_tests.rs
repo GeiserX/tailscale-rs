@@ -207,6 +207,9 @@ struct Setup {
     expiry_dials: bool,
     /// The flags of the first login.
     login: ts_control::LoginFlags,
+    /// Start with a stored Tailnet Lock chain that cannot be read, in a directory of this name.
+    #[cfg(unix)]
+    damaged_lock: Option<&'static str>,
     /// Hold the registration until the test sends: `true` lets it finish, `false` stops the
     /// runner.
     hold: Option<(
@@ -279,6 +282,17 @@ impl Rig {
             None => "http://127.0.0.1:1/".to_owned(),
         };
         let cache_dir = setup.cache.map(|write| write(env.keys.node_keys.public));
+        let tka_store = TkaChainStore::memory();
+        #[cfg(unix)]
+        let (cache_dir, tka_store) = match setup.damaged_lock {
+            None => (cache_dir, tka_store),
+            Some(name) => {
+                let dir = replay::cache_with(name, "", "");
+                std::fs::write(dir.join(ts_control::TKA_CHAIN_CACHE_FILE), b"damaged").unwrap();
+                let store = TkaChainStore::open(Some(&dir)).await.unwrap();
+                (Some(dir), store)
+            }
+        };
         let config = ts_control::Config {
             server_url: server.parse().unwrap(),
             netmap_cache_dir: cache_dir.clone(),
@@ -320,7 +334,7 @@ impl Rig {
                 control_time: control_time.clone(),
                 client_version: watch::Sender::new(None),
                 epoch,
-                tka_store: TkaChainStore::memory(),
+                tka_store,
                 direct,
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
@@ -2684,9 +2698,89 @@ async fn unlock_after_omitted_self_expiry_needs_no_second_wake() {
     unlock_after_expiry(true).await;
 }
 
-async fn unlock_after_expiry(omitted_self: bool) {
+/// The authority of a verified Tailnet Lock chain.
+fn lock_authority() -> Arc<ts_tka::Authority> {
     use ed25519_dalek::SigningKey;
 
+    let signer = SigningKey::from_bytes(&[7u8; 32]);
+    let key = ts_tka::AumKey {
+        kind: ts_tka::KeyKind::Ed25519,
+        votes: 1,
+        public: signer.verifying_key().to_bytes().to_vec(),
+        meta: Vec::new(),
+    };
+    let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
+        .expect("a genesis checkpoint");
+    genesis.sign(&signer);
+    let oldest = genesis.hash();
+    let store = ts_tka::MemAumStore::from_aums([genesis]);
+    let blob = crate::tka_sync::encode_chain(&store, oldest).expect("encode");
+    crate::tka_sync::synced_from_encoded_chain(&blob)
+        .expect("verified chain")
+        .authority
+}
+
+/// The program can switch the lock off while a refusal of the login is on its way to the runner. The
+/// client tries again then, so a wait must not end with that old answer. If control asks for a
+/// signature, the refusal does not depend on the lock of this node.
+#[tokio::test]
+async fn a_refusal_from_before_the_lock_went_is_dropped() {
+    use ts_control::{TAILNET_LOCK_DEMAND, TAILNET_LOCK_REFUSAL};
+
+    for (locked, reason, shown) in [
+        (true, TAILNET_LOCK_REFUSAL, true),
+        (false, TAILNET_LOCK_REFUSAL, false),
+        (false, TAILNET_LOCK_DEMAND, true),
+    ] {
+        let (_registering, hold) = tokio::sync::oneshot::channel();
+        let rig = Rig::with(Setup {
+            hold: Some((hold, tokio::sync::oneshot::channel().0)),
+            ..Setup::default()
+        })
+        .await;
+        let lock = locked.then(lock_authority);
+        rig.runner.ask(SetTkaAuthority(lock)).await.unwrap();
+        rig.status(rig.login_result(AuthKind::Rejected(reason.into())))
+            .await;
+        rig.settle().await;
+        let want = match shown {
+            true => DeviceState::Failed(crate::RegistrationError::TailnetLocked),
+            false => DeviceState::Connecting,
+        };
+        assert_eq!(*rig.state.borrow(), want, "{locked} {reason}");
+    }
+}
+
+/// The same with the real call: a wait that starts after it does not end with the late refusal, but
+/// with the login that follows.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wait_after_the_lock_went_ends_with_the_next_login() {
+    let (_registering, hold) = tokio::sync::oneshot::channel();
+    let rig = Rig::with(Setup {
+        hold: Some((hold, tokio::sync::oneshot::channel().0)),
+        damaged_lock: Some("late-refusal"),
+        ..Setup::default()
+    })
+    .await;
+    let refusal = || rig.login_result(AuthKind::Rejected(ts_control::TAILNET_LOCK_REFUSAL.into()));
+    let locked = crate::RegistrationError::TailnetLocked;
+    rig.status(refusal()).await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Failed(locked));
+
+    rig.runner.ask(super::TkaForceLocalDisable).await.unwrap();
+    let wait = crate::device_state::wait_for_running(rig.state.clone(), None);
+    let mut wait = std::pin::pin!(wait);
+    rig.status(refusal()).await;
+    let now = futures::poll!(&mut wait);
+    assert!(now.is_pending(), "{now:?}");
+    rig.status(rig.login_result(AuthKind::Succeeded)).await;
+    rig.map(E0, None, &[]).await;
+    let end = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    assert_eq!(end.unwrap(), Ok(()));
+}
+
+async fn unlock_after_expiry(omitted_self: bool) {
     let _clock = test_clock::install(at(0));
     let rig = Rig::with(Setup {
         auth_key: true,
@@ -2702,22 +2796,8 @@ async fn unlock_after_expiry(omitted_self: bool) {
     assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(70)));
 
     // Enforce a verified Tailnet Lock authority on the runner.
-    let signer = SigningKey::from_bytes(&[7u8; 32]);
-    let key = ts_tka::AumKey {
-        kind: ts_tka::KeyKind::Ed25519,
-        votes: 1,
-        public: signer.verifying_key().to_bytes().to_vec(),
-        meta: Vec::new(),
-    };
-    let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
-        .expect("a genesis checkpoint");
-    genesis.sign(&signer);
-    let oldest = genesis.hash();
-    let store = ts_tka::MemAumStore::from_aums([genesis]);
-    let blob = crate::tka_sync::encode_chain(&store, oldest).expect("encode");
-    let synced = crate::tka_sync::synced_from_encoded_chain(&blob).expect("verified chain");
     rig.runner
-        .ask(SetTkaAuthority(Some(synced.authority)))
+        .ask(SetTkaAuthority(Some(lock_authority())))
         .await
         .unwrap();
 
