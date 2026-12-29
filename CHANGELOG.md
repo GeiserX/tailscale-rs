@@ -75,6 +75,37 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.72.0](https://github.com/GeiserX/tailscale-rs/compare/v0.71.1...v0.72.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **control:** log in with a new node key when a node starts with an expired one, as Go does
+* **config:** leave a node offline when its key expires, as Go does
+
+### Features
+
+* **bindings:** let C, Python and Elixir choose the login at key expiry ([e90d7d6](https://github.com/GeiserX/tailscale-rs/commit/e90d7d60565862e968f72c9b7a989deb89fc76e3))
+* **config:** leave a node offline when its key expires, as Go does ([d1eebb7](https://github.com/GeiserX/tailscale-rs/commit/d1eebb7b94dc103b239d21070d0e21b93077e898))
+* **control:** log in with a new node key when a node starts with an expired one, as Go does ([fe1777b](https://github.com/GeiserX/tailscale-rs/commit/fe1777b5cc04e05653ef89e13547d1ac4fff59cf))
+* **device:** start a device with a new login ([00d8088](https://github.com/GeiserX/tailscale-rs/commit/00d8088615be9bc8456d928e055b19a2d0c984df))
+
+
+### Bug Fixes
+
+* **control:** keep copies of the netmap cache that somebody made ([8c4900a](https://github.com/GeiserX/tailscale-rs/commit/8c4900abdca52f194950bf45356c7a391bb4720f))
+* **linux:** give no removal command that can take a route of the node ([413bd25](https://github.com/GeiserX/tailscale-rs/commit/413bd252073d49c370019d6b207f6ccafd8db54e))
+* **linux:** keep the firewall while the routes of a crashed run stay ([d7581c4](https://github.com/GeiserX/tailscale-rs/commit/d7581c44b72f9ba4db51dbe31a4356e03d5e4a3b))
+* **linux:** keep the IPv6 rules of a crashed run when IPv6 comes up late ([79beb11](https://github.com/GeiserX/tailscale-rs/commit/79beb1110051b4c37dd00e0586c7b51b1a3f2dfa))
+* **linux:** keep what a crashed run left when an IPv6 rule cannot be added ([4cc74c8](https://github.com/GeiserX/tailscale-rs/commit/4cc74c8fb3e5f5e405fa11dd772b8ee8c30264b0))
+* **linux:** name an IPv6 next hop of an IPv4 route in the removal command ([8abe71b](https://github.com/GeiserX/tailscale-rs/commit/8abe71bf472180aafcde21919f0f9d60341cde72))
+* **linux:** start again after a crash on a persistent TUN ([d4c0518](https://github.com/GeiserX/tailscale-rs/commit/d4c0518cb289a0281e4b81a54e41f4cc18d2b1a4))
+* **linux:** take out the IPv6 routes of a crashed run at a stop ([ced8426](https://github.com/GeiserX/tailscale-rs/commit/ced84263266dbfea3e701ef21f4895a5713b963b))
+* **runtime:** drop a Tailnet Lock refusal that is older than the removal of the lock ([b0f5cbd](https://github.com/GeiserX/tailscale-rs/commit/b0f5cbd78ddcbe159889bab17180b437959d41ee))
+* **runtime:** end a wait for a login that nothing can end any more ([ea0a342](https://github.com/GeiserX/tailscale-rs/commit/ea0a342f6588ff0a65b4ff05489ea148014f05b2))
+* **runtime:** keep waiting for a login that the program started on an expired node ([334d746](https://github.com/GeiserX/tailscale-rs/commit/334d74608616d861882cf049f302306b5959ad4c))
+* **windows:** keep the key file and the netmap cache from other users ([99ca448](https://github.com/GeiserX/tailscale-rs/commit/99ca448db60a9ee16d44e2ffaf89ab715682ba42))
+
 ## [0.71.1](https://github.com/GeiserX/tailscale-rs/compare/v0.71.0...v0.71.1) (2026-12-29)
 
 
