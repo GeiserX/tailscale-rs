@@ -715,20 +715,15 @@ mod imp {
     impl PolicyLease {
         /// Abstract socket names are scoped to the network namespace and
         /// released even on a crash. No filesystem or PID cleanup is needed.
-        pub(super) fn bind(name: &[u8]) -> Result<Self, HostNetError> {
+        pub(super) fn bind(name: &[u8]) -> std::io::Result<Self> {
             use std::os::{
                 linux::net::SocketAddrExt,
                 unix::net::{SocketAddr, UnixDatagram},
             };
 
             let addr = SocketAddr::from_abstract_name(name)?;
-            let socket = UnixDatagram::bind_addr(&addr).map_err(|e| {
-                HostNetError::Route(format!(
-                    "cannot claim TUN policy routing in this network namespace: {e}"
-                ))
-            })?;
             Ok(Self {
-                _socket: socket.into(),
+                _socket: UnixDatagram::bind_addr(&addr)?.into(),
             })
         }
     }
@@ -2175,6 +2170,39 @@ mod imp {
         msg.contains("Unknown operation") || msg.contains("Unknown command verb")
     }
 
+    /// Only one node at a time can have it.
+    #[cfg(target_os = "linux")]
+    fn claim_namespace() -> std::io::Result<PolicyLease> {
+        PolicyLease::bind(b"tailscale-rs.ipv4.table.52")
+    }
+
+    /// Call `work` with the `claim`, or without one if it is not known who has it. While another node has
+    /// it, do nothing.
+    pub(super) fn unless_claimed<T>(
+        claim: std::io::Result<T>,
+        work: impl FnOnce() -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        if let Err(error) = &claim {
+            if error.kind() == ErrorKind::AddrInUse {
+                tracing::info!("a node runs in this network namespace; its DNS settings stay");
+                return Ok(());
+            }
+            tracing::warn!(%error, "cannot see whether a node runs in this network namespace");
+        }
+        // The claim ends after the work.
+        let result = work();
+        drop(claim);
+        result
+    }
+
+    /// Call `work` unless a node runs in this network namespace.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_no_node_runs(
+        work: impl FnOnce() -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        unless_claimed(claim_namespace(), work)
+    }
+
     /// Go does not participate in the Rust lease. A live router normally
     /// has at least its service route in table 52. Never take over an
     /// occupied table or mistake a failed inspection for an empty table.
@@ -2183,7 +2211,11 @@ mod imp {
         if_name: &str,
     ) -> Result<(PolicyLease, Leftovers), HostNetError> {
         #[cfg(target_os = "linux")]
-        let lease = PolicyLease::bind(b"tailscale-rs.ipv4.table.52")?;
+        let lease = claim_namespace().map_err(|e| {
+            HostNetError::Route(format!(
+                "cannot claim TUN policy routing in this network namespace: {e}"
+            ))
+        })?;
         #[cfg(not(target_os = "linux"))]
         let lease = PolicyLease {};
         let mut left = Leftovers::default();
@@ -2756,6 +2788,18 @@ mod imp {
                 _ => self.clear_dns(resolvectl(end)),
             }
         }
+
+        pub(super) fn withdraw_dns(
+            &mut self,
+            ops: &impl IpOps,
+            end: Instant,
+        ) -> Result<(), HostNetError> {
+            let drops_v6 = (self.dns.as_ref()).is_some_and(Backend::clear_drops_v6_routes);
+            self.keep_v6_routes_with(drops_v6, ops, |this| match &mut this.dns {
+                Some(backend) if !matches!(backend, Backend::Resolved { .. }) => backend.clear(end),
+                _ => this.clear_dns(resolvectl(end)),
+            })
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2770,13 +2814,6 @@ mod imp {
                 Some(backend) => self.dns.insert(backend),
                 None => self.dns.insert(Backend::detect(if_name, end)?),
             })
-        }
-
-        fn withdraw_dns(&mut self, end: Instant) -> Result<(), HostNetError> {
-            match &mut self.dns {
-                Some(backend) if !matches!(backend, Backend::Resolved { .. }) => backend.clear(end),
-                _ => self.clear_dns(resolvectl(end)),
-            }
         }
 
         /// Ask the backend something at the start of a change. The rest of the change has the time that is
@@ -2817,7 +2854,7 @@ mod imp {
                 let dns = self.dns_in_reach(dns);
                 if dns.is_withdrawal() {
                     // Nobody asks anything before.
-                    return self.withdraw_dns(dns_end());
+                    return self.withdraw_dns(&SystemIp, dns_end());
                 }
                 let backend = self.dns_backend(&dns.if_name, end)?;
                 if !matches!(backend, Backend::Resolved { .. }) {
@@ -2902,6 +2939,8 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub(crate) use imp::LinuxHostNet;
+#[cfg(target_os = "linux")]
+pub(crate) use imp::while_no_node_runs;
 
 #[cfg(test)]
 mod tests {
@@ -4303,6 +4342,52 @@ mod tests {
         assert!(fake.take().is_empty());
     }
 
+    /// NetworkManager can take the routes off the interface although the change fails, and again when
+    /// the withdrawal is the first call that it accepts.
+    #[test]
+    fn a_dns_withdrawal_puts_the_ipv6_routes_back() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut fake = FakeIp {
+            policy_v6: true,
+            v6_usable: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let desired = HostRoutes {
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..routes(vec!["0.0.0.0/0".parse().unwrap()])
+        };
+        fake.apply(&mut host, &desired, true).unwrap();
+        let end = || std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let codes = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(4 << 8));
+        let code = codes.clone();
+        let mut backend = crate::linux_dns::Backend::network_manager_for_test(Box::new(
+            move |_: &mut _, _: &str, _| {
+                Ok(std::process::Output {
+                    status: ExitStatusExt::from_raw(code.load(std::sync::atomic::Ordering::SeqCst)),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            },
+        ));
+        backend.set(&scoped_dns(), end()).unwrap_err();
+        host.dns = Some(backend);
+        fake.take();
+
+        codes.store(0, std::sync::atomic::Ordering::SeqCst);
+        fake.fail_route = Some("8000::/1");
+        host.withdraw_dns(&fake, end()).unwrap_err();
+        let back = ["::/1", "8000::/1"].map(|net| format!("route-add tun0 {net} table 52"));
+        assert_eq!(fake.take(), back);
+        // The settings are gone, but a route is still missing.
+        fake.fail_route = None;
+        host.withdraw_dns(&fake, end()).unwrap();
+        assert_eq!(fake.take(), back);
+        host.withdraw_dns(&fake, end()).unwrap();
+        assert!(fake.take().is_empty());
+    }
+
     #[test]
     fn teardown_retries_only_the_failed_rule_then_releases_ownership() {
         let fake = FakeIp::default();
@@ -4359,13 +4444,35 @@ mod tests {
         );
     }
 
+    /// The start of a second node must not take the DNS settings of the first one away.
+    #[test]
+    fn a_dns_clean_up_needs_the_claim_of_the_namespace() {
+        use std::io::{Error, ErrorKind};
+
+        for (claim, runs) in [
+            (Ok(()), true),
+            (Err(Error::from(ErrorKind::AddrInUse)), false),
+            (Err(Error::from(ErrorKind::PermissionDenied)), true),
+        ] {
+            let case = format!("{claim:?}");
+            let mut ran = false;
+            imp::unless_claimed(claim, || {
+                ran = true;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ran, runs, "{case}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn policy_lease_excludes_a_second_runtime_until_drop() {
         let name = format!("tailscale-rs.test.{}", std::process::id());
         let claim = || imp::PolicyLease::bind(name.as_bytes());
         let first = claim().unwrap();
-        assert!(claim().is_err());
+        let refused = claim().map(drop).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
         drop(first);
         assert!(claim().is_ok());
     }

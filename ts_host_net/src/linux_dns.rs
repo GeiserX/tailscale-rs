@@ -768,6 +768,11 @@ impl Backend {
         matches!(self, Self::NetworkManager(nm) if !nm.has_interface)
     }
 
+    /// The same for the next [`Self::clear`], after a [`Self::set`] that failed.
+    pub(crate) fn clear_drops_v6_routes(&self) -> bool {
+        self.drops_v6_routes() && matches!(self, Self::NetworkManager(nm) if nm.is_set)
+    }
+
     /// Make the nameservers of `dns` those of the host, for all names unless it [splits](Self::splits).
     pub(crate) fn set(&mut self, dns: &HostDns, end: Instant) -> Result<(), HostNetError> {
         let (primary, match_domains) = crate::primary_and_domains(&dns.match_domains);
@@ -835,6 +840,11 @@ impl Backend {
         Self::Direct(Direct::new(Disk { root }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn network_manager_for_test(run: Run) -> Self {
+        Self::NetworkManager(NetworkManager::new("tun0", run))
+    }
+
     /// The settings that the host has without ours.
     pub(crate) fn base(&self, end: Instant) -> Result<BaseDns, HostNetError> {
         let conf = match self {
@@ -893,12 +903,16 @@ impl Backend {
     }
 }
 
-/// Undo what an earlier process did, which can have crashed.
+/// Undo what an earlier process did, which can have crashed. Nothing happens while a node runs in this
+/// network namespace: these are its settings. Go does not check that.
+#[cfg(target_os = "linux")]
 pub(crate) fn clean_up() -> Result<(), HostNetError> {
-    let end = Instant::now() + process::DNS_LIMIT;
-    let result = Backend::detect("", end).and_then(|mut backend| backend.close(end));
-    // Another program can set the DNS of the host by now.
-    result.and(Debian::new("/".into()).remove_script(end))
+    crate::linux::while_no_node_runs(|| {
+        let end = Instant::now() + process::DNS_LIMIT;
+        let result = Backend::detect("", end).and_then(|mut backend| backend.close(end));
+        // Another program can set the DNS of the host by now.
+        result.and(Debian::new("/".into()).remove_script(end))
+    })
 }
 
 /// The text of a `resolv.conf`, byte for byte as Go writes it: other programs, and this one after a
@@ -1102,6 +1116,8 @@ pub(crate) struct Direct<F = Disk> {
     files: F,
     /// What the file must contain now, if anything of ours. Then our last write is complete.
     want: Option<Vec<u8>>,
+    /// Whether the host had no file before ours.
+    created: bool,
     /// The file could not be labelled for SELinux.
     not_relabeled: bool,
     /// Another program replaces the file too: how often in a row, and when it did last.
@@ -1135,6 +1151,7 @@ impl<F: Files> Direct<F> {
         Self {
             files,
             want: None,
+            created: false,
             not_relabeled: false,
             overwrites: 0,
             last_overwrite: None,
@@ -1144,6 +1161,8 @@ impl<F: Files> Direct<F> {
 
     fn set(&mut self, text: &str, end: Instant) -> Result<(), HostNetError> {
         let _lock = self.files.lock(end).map_err(|e| failed("locking", e))?;
+        let writer = self.writer().map_err(|e| failed("reading", e))?;
+        self.created |= writer == Writer::Nobody;
         // If this fails, the file is still the one of the host.
         self.back_up().map_err(|e| failed("backing up", e))?;
         self.want = None;
@@ -1168,6 +1187,7 @@ impl<F: Files> Direct<F> {
     fn clear_locked(&mut self, end: Instant) -> Result<(), HostNetError> {
         let restored = self.restore(end);
         self.want = None;
+        self.created = false;
         self.lost_to = None;
         if restored.map_err(|e| failed("restoring", e))? {
             self.files.restart_resolved(end);
@@ -1300,10 +1320,19 @@ impl<F: Files> Direct<F> {
 
     /// Put the backup back. `false` if there is none, or if the file is not ours any more: then the
     /// backup is out of date, and goes away.
+    ///
+    /// Our own file also goes away if there was none before, where Go leaves it. After a crash that is not
+    /// known, and the file stays: it can be a copy that a container has of the one of its host.
     fn restore(&mut self, end: Instant) -> io::Result<bool> {
         let backup = self.files.kind(BACKUP)?;
         if backup == Kind::Nothing {
-            return Ok(false);
+            let ours =
+                |want: &Vec<u8>| self.files.read(RESOLV_CONF).is_ok_and(|text| text == *want);
+            let remove = self.created && self.want.as_ref().is_some_and(ours);
+            if remove {
+                self.files.remove(RESOLV_CONF)?;
+            }
+            return Ok(remove);
         }
         if self.writer()? == Writer::Other {
             self.files.remove(BACKUP).ok();
@@ -2067,8 +2096,27 @@ mod tests {
         for etc in &sandboxes() {
             let mut direct = Direct::new(etc);
             assert!(direct.base().is_err());
+            for stop in [Direct::clear, Direct::close] {
+                for _ in 0..2 {
+                    direct.set(&ours(), end()).unwrap();
+                    assert_eq!(etc.names(), ["resolv.conf"]);
+                }
+                stop(&mut direct, end()).unwrap();
+                assert!(etc.names().is_empty(), "{:?}", etc.names());
+            }
+            // Another program has written its own by then.
             direct.set(&ours(), end()).unwrap();
-            assert_eq!(etc.names(), ["resolv.conf"]);
+            etc.disk.write(RESOLV_CONF, ORIGINAL.as_bytes()).unwrap();
+            direct.close(end()).unwrap();
+            assert_eq!(etc.has(RESOLV_CONF).unwrap(), ORIGINAL);
+        }
+        // The same text without a backup is not from this process: a container can have a copy.
+        for etc in &sandboxes() {
+            etc.disk.write(RESOLV_CONF, OURS.as_bytes()).unwrap();
+            let mut direct = Direct::new(etc);
+            direct.set(&ours(), end()).unwrap();
+            direct.close(end()).unwrap();
+            assert_eq!(etc.has(RESOLV_CONF).unwrap(), OURS);
         }
         // Only a process that was stopped leaves a backup without the file.
         for etc in &sandboxes() {

@@ -921,9 +921,9 @@ pub(crate) fn valid_route_if_name(s: &str, windows: bool) -> bool {
 /// The files in `/etc/resolver` and the primary resolver on macOS, the Name Resolution Policy Table
 /// rules on Windows, and `/etc/resolv.conf` on a Linux host without systemd-resolved stay when the
 /// process and its interface are gone. On Linux this puts back the `resolv.conf` from before, also one
-/// that Go's tailscaled replaced. On macOS the settings of a node that
-/// still runs stay: it holds a file lock that the system releases when its process ends. On Windows
-/// this removes the rules of every node of this crate, so run only one per machine.
+/// that Go's tailscaled replaced. It does nothing there while a node runs in the same network
+/// namespace. On macOS the settings of a node that still runs stay: it holds a file lock that the system
+/// releases when its process ends. On Windows this removes the rules of every node of this crate, so run only one per machine.
 ///
 /// On macOS and Linux it can wait a few seconds for other processes, so do not call it on an async
 /// worker thread.
