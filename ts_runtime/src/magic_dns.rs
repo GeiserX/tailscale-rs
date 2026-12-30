@@ -579,8 +579,9 @@ impl DnsView {
     /// Longest-suffix wins among [`DnsConfig::routes`]: a route's suffix matches `name` if `name`
     /// equals it or ends with `.suffix`. A matched route with a non-empty upstream list forwards
     /// there; a matched route with an **empty** list is a negative route ([`Upstreams::Block`] =>
-    /// NXDOMAIN). With no route match, the [`default_resolvers`] resolve recursively; without any we
-    /// stay fail-closed ([`Upstreams::None`] => SERVFAIL).
+    /// NXDOMAIN). With no route match, the [`default_resolvers`] or the
+    /// [`base_resolvers`](Self::base_resolvers) resolve recursively; without any we stay fail-closed
+    /// ([`Upstreams::None`] => SERVFAIL).
     fn route_for(&self, name: &str) -> Upstreams<'_> {
         // Go v1.106.8 net/dns/resolver/tsdns.go:803-809: resolveLocal checks every local domain
         // (MagicDNS suffix unless replaced by an exact route, negative split-DNS routes, uncovered
@@ -641,14 +642,22 @@ impl DnsView {
         }
 
         // `forward_plan_with_encrypted` delegates an empty list to the exit node's DoH proxy.
-        default_resolvers(
+        let exit_node_selected = self.exit_node_is_selected();
+        let default = default_resolvers(
             &self.cfg,
             self.exit_proxies_dns,
-            self.exit_node_is_selected(),
+            exit_node_selected,
             &self.exit_node_dns_resolvers,
-        )
-        .or((!self.base_resolvers.is_empty()).then_some(self.base_resolvers.as_slice()))
-        .map_or(Upstreams::None, Upstreams::Recursive)
+        );
+        let base = (!self.base_resolvers.is_empty()).then_some(self.base_resolvers.as_slice());
+        // Without an exit node, the resolvers of the host are there only if this node can reach none of
+        // the tailnet's.
+        let resolvers = if exit_node_selected {
+            default.or(base)
+        } else {
+            base.or(default)
+        };
+        resolvers.map_or(Upstreams::None, Upstreams::Recursive)
     }
 
     /// Whether the forwarder may use TCP to an upstream resolver — to re-ask a truncated answer, or

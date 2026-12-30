@@ -8736,7 +8736,22 @@ pub(crate) mod tests {
                 assert_eq!(base().await, ["192.0.2.54:53"]);
             }
 
-            // A resolver of the tailnet for all names takes the place of those of the host.
+            // The tailnet has a resolver for all names, but this node has no route to it.
+            let mut dns = dns_cfg(&["tailnet.ts.net"]);
+            dns.resolvers = vec![ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Udp("10.20.0.53:53".parse().unwrap()),
+                use_with_exit_node: false,
+            }];
+            actor.ask(state_update(None, Some(dns))).await.unwrap();
+            let view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            let question = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+            let (_, asked) = crate::magic_dns::plan_question(&view, question);
+            let asked: Vec<_> = asked.into_iter().map(|one| one.target).collect();
+            let host = "192.0.2.54:53".parse().unwrap();
+            use crate::dns_forward_encrypted::UpstreamTarget::Udp;
+            assert!(matches!(asked[..], [Udp(server)] if server == host));
+
+            // A resolver of the tailnet that it can reach takes the place of those of the host.
             let mut dns = dns_cfg(&["tailnet.ts.net"]);
             dns.resolvers = vec![ts_control::DnsResolver {
                 transport: ts_control::ResolverTransport::Udp("8.8.8.8:53".parse().unwrap()),

@@ -2225,11 +2225,27 @@ mod tests {
         );
         let behind = DnsView {
             exit_selector: some_exit_node(),
-            ..view
+            ..view.clone()
         };
         assert_eq!(
             asked(&behind, &["example", "com"]),
             [("192.0.2.53:53".to_owned(), overlay)]
+        );
+
+        // The tailnet has a resolver for all names, which this node cannot reach without an exit node.
+        let mut unreachable = view;
+        unreachable.cfg.resolvers = vec![udp_resolver("10.20.0.53:53")];
+        assert_eq!(
+            asked(&unreachable, &["example", "com"])[0].0,
+            "192.0.2.53:53"
+        );
+        let behind = DnsView {
+            exit_selector: some_exit_node(),
+            ..unreachable
+        };
+        assert_eq!(
+            asked(&behind, &["example", "com"]),
+            [("10.20.0.53:53".to_owned(), overlay)]
         );
     }
 
