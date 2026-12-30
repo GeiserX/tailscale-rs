@@ -75,6 +75,21 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.73.0](https://github.com/GeiserX/tailscale-rs/compare/v0.72.1...v0.73.0) (2026-12-30)
+
+
+### Features
+
+* **linux:** make MagicDNS work on hosts without systemd-resolved ([d30a68b](https://github.com/GeiserX/tailscale-rs/commit/d30a68bb4b59ed49b70cffd16b487058213d34bf))
+
+
+### Bug Fixes
+
+* **dns:** keep the resolvers of the host until its own DNS settings are back ([a289caf](https://github.com/GeiserX/tailscale-rs/commit/a289caf9e328fd08d84765497a281c36c6bafbe1))
+* **linux:** do not forget our resolv.conf when it cannot be read ([551b711](https://github.com/GeiserX/tailscale-rs/commit/551b7115b0ef56c0b3808a31955456a0d9249a16))
+* **linux:** stop without an error when something is mounted over our resolv.conf ([a3f9759](https://github.com/GeiserX/tailscale-rs/commit/a3f9759e0c6a104fe0a8bfa4d65a510e1250b656))
+* **linux:** take our resolv.conf away also after a try that failed ([4e10305](https://github.com/GeiserX/tailscale-rs/commit/4e10305183680bd5c311129af534d5de97a5fa9f))
+
 ## [0.72.1](https://github.com/GeiserX/tailscale-rs/compare/v0.72.0...v0.72.1) (2026-12-30)
 
 
