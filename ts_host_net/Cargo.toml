@@ -54,6 +54,10 @@ windows-sys = { version = "0.61.2", features = [
 tracing-test.workspace = true
 ts_test_util.workspace = true
 
+# Connects from an address of its choice in the firewall tests.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+socket2 = "0.6"
+
 [target.'cfg(windows)'.dev-dependencies]
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net", "sync"] }
