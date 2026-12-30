@@ -57,9 +57,9 @@ To find these facts, a registration or logout does two new things on Linux:
 
 - It runs `loginctl` to look for a desktop, for at most 100 ms. The first answer after one minute is final.
 - If the firmware looks like a virtual machine of Azure or an old one of Google, it asks the metadata server
-  of the cloud at `169.254.169.254`. It does so once in the life of the process, with one or two requests,
-  and for at most 2 seconds in all. A Hyper-V machine outside Azure asks too, because its firmware looks the
-  same.
+  of the cloud at `169.254.169.254`. It does so once, with one or two requests and for at most 2 seconds in
+  all. Only nodes of one process that register for the first time at the same moment can each ask. A Hyper-V
+  machine outside Azure asks too, because its firmware looks the same.
 
 ### Firewall on Linux
 
