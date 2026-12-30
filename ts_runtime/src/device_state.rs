@@ -132,9 +132,10 @@ pub enum RegistrationError {
     /// - The device gets an auth key that is signed for Tailnet Lock.
     /// - The tailnet no longer uses the lock, and the program calls
     ///   `Device::tka_force_local_disable`. That removes the stored lock state of this node. The node
-    ///   keeps its machine key and its address, and the login of the start goes on by itself. Call
-    ///   `Device::login` again only if control refused it. Save the state from
-    ///   `Device::watch_key_state` afterwards, or the node may take the same lock again after a restart.
+    ///   keeps its machine key and its address, and the login of the start goes on by itself. If a
+    ///   `Device::login` was refused before, call it again. `LoginError::Starting` then means that the
+    ///   login of the start is still going on. Save the state from `Device::watch_key_state` afterwards,
+    ///   or the node may take the same lock again after a restart.
     ///
     /// Control can also ask for the signature itself. Then switching the lock off on this node does not
     /// help, and the login needs a signed auth key.
