@@ -377,10 +377,10 @@ pub(crate) mod tests {
 
     /// A region with one server, which is this machine.
     #[cfg(any(target_os = "linux", windows))]
-    fn loopback_region() -> DerpRegion {
+    fn own_region(address: Ipv4Addr) -> DerpRegion {
         let mut server =
             ServerConnInfo::default_from_url(&"https://derp.test".parse().unwrap()).unwrap();
-        server.ipv4 = IpUsage::FixedAddr(Ipv4Addr::LOCALHOST);
+        server.ipv4 = IpUsage::FixedAddr(address);
         DerpRegion {
             info: ts_derp::RegionInfo {
                 name: "R".to_owned(),
@@ -395,9 +395,17 @@ pub(crate) mod tests {
     /// A Windows service has the right to open the raw socket, so the ping runs there for real.
     #[cfg(windows)]
     #[tokio::test]
+    #[tracing_test::traced_test]
     #[ignore = "needs administrator rights"]
     async fn windows_pings_itself() {
-        let region = loopback_region();
+        // The bypass sends over the interface of the default route, so ping the address of this machine
+        // there and not 127.0.0.1. To connect a UDP socket sends nothing.
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        probe.connect(("192.0.2.1", 9)).unwrap();
+        let SocketAddr::V4(own) = probe.local_addr().unwrap() else {
+            panic!("an IPv4 socket has an IPv4 address");
+        };
+        let region = own_region(*own.ip());
         let id = RegionId(core::num::NonZeroU32::MIN);
         let found = measure(&[(id, &region)], open_raw, Instant::now() + PROBE_TIMEOUT).await;
         assert_eq!(found.len(), 1);
@@ -415,7 +423,7 @@ pub(crate) mod tests {
             return;
         }
         ts_test_util::sh("ip link set lo up");
-        let region = loopback_region();
+        let region = own_region(Ipv4Addr::LOCALHOST);
         let id = RegionId(core::num::NonZeroU32::MIN);
         let regions = [(id, &region)];
         let in_time = || Instant::now() + PROBE_TIMEOUT;
