@@ -26,6 +26,9 @@ const PORT: u16 = 41641;
 const DNS_V4: &str = "100.100.100.100";
 const DNS_V6: &str = "fd7a:115c:a1e0::53";
 
+/// Held by each test whose device uses the interface names and the systemd-resolved of this machine.
+static MACHINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Everything of the host that a TUN device may change. `resolvectl` fails when an interface goes
 /// away while it lists them, and the failure is then part of the state.
 fn host_state() -> String {
@@ -217,6 +220,7 @@ pub async fn join_peer(net: &Net) -> Device {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn root_a_tun_device_passes_packets_and_leaves_nothing_behind() {
+    let _machine = MACHINE.lock().await;
     let net = Net::start().await;
     let peer = join_peer(&net).await;
     let before = host_state();
@@ -231,6 +235,58 @@ async fn root_a_tun_device_passes_packets_and_leaves_nothing_behind() {
     // A device that is only dropped, as when its program fails, cleans up too.
     drop(use_tun_device(&net, &peer, &before).await);
     is_clean(host_state, &before).await;
+}
+
+/// systemd-resolved restarts, as after an update of its package, and MagicDNS works again soon.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_sets_dns_again_after_a_restart_of_systemd_resolved() {
+    let _machine = MACHINE.lock().await;
+    let net = Net::start().await;
+    let peer = join_peer(&net).await;
+    let before = host_state();
+    let tun = net.join_with(tun_config(&net)).await;
+
+    let restarts = AssertUnwindSafe(restart_resolved(&peer)).catch_unwind();
+    let restarts = restarts.await;
+    assert!(tun.shutdown(None).await);
+    is_clean(host_state, &before).await;
+    restarts.unwrap();
+}
+
+async fn restart_resolved(peer: &Device) {
+    let peer_ip = peer.ipv4_addr().await.unwrap().to_string();
+    let magic_dns_works = async || {
+        for ip in [DNS_V4, DNS_V6] {
+            prints(&format!("resolvectl dns {NAME}"), ip).await;
+        }
+        for option in ["llmnr", "mdns", "dnssec", "dnsovertls"] {
+            prints(&format!("resolvectl {option} {NAME}"), ": no").await;
+        }
+        let query = "resolvectl query --legend=no peer.example.ts.net";
+        prints(query, &peer_ip).await;
+    };
+    magic_dns_works().await;
+
+    let index = std::fs::read_to_string(format!("/sys/class/net/{NAME}/ifindex")).unwrap();
+    let saved = format!("/run/systemd/resolve/netif/{}", index.trim());
+    // systemd-resolved saves the settings of an interface there and reads them when it starts. Without
+    // the file, only the device can bring them back.
+    for is_saved in [true, false, false] {
+        if !is_saved {
+            std::fs::remove_file(&saved).unwrap();
+        }
+        // This returns when the new one is ready.
+        sh("systemctl restart systemd-resolved.service");
+        let start = std::time::Instant::now();
+        let limit = core::time::Duration::from_secs(15);
+        let works = tokio::time::timeout(limit, magic_dns_works()).await;
+        assert!(works.is_ok(), "no MagicDNS, settings saved: {is_saved}");
+        println!(
+            "MagicDNS after {:?}, settings saved: {is_saved}",
+            start.elapsed()
+        );
+    }
 }
 
 /// An exit node for IPv6, a second node that is refused, and a kernel with IPv6 turned off. In a
