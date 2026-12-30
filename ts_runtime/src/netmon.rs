@@ -951,6 +951,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The other names are files that both programs write there too.
+    #[test]
+    fn only_the_locks_of_resolvconf_are_a_hint() {
+        for name in ["lock", "run-lock"] {
+            assert!(is_resolvconf_lock(name.as_bytes()), "{name}");
+        }
+        for name in ["resolv.conf", "enable-updates", "interface", "interfaces"] {
+            assert!(!is_resolvconf_lock(name.as_bytes()), "{name}");
+        }
+    }
+
     /// A file that is written beside the old one and moved there, as most programs do.
     #[cfg(all(target_os = "linux", feature = "tun"))]
     #[tokio::test]
@@ -1223,7 +1234,7 @@ pub(crate) async fn watch_resolvconf(check: impl AsyncFnMut() -> bool) {
 /// Whether a file in `/run/resolvconf` with this name is a lock that is there during each change: the
 /// first is the one of openresolv, the other that of Debian's `resolvconf`. To read the servers, as a
 /// check does, nobody takes it.
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
 fn is_resolvconf_lock(name: &[u8]) -> bool {
     name == b"lock" || name == b"run-lock"
 }
