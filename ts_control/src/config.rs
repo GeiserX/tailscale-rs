@@ -116,8 +116,8 @@ pub enum TransportMode {
 #[serde(default)]
 pub struct ProgramInfo {
     /// How the program is packaged (Go `hostinfo.SetPackage`, sent as `Hostinfo.Package`). Defaults
-    /// to [`PACKAGE_TSNET`](crate::PACKAGE_TSNET). Go's daemon sends nothing here, which an empty
-    /// string does, or the kind of its package, such as `container`.
+    /// to [`PACKAGE_TSNET`](crate::PACKAGE_TSNET). An empty string sends nothing, as Go's daemon does
+    /// on Linux. In a package it sends the kind of the package, such as `container`.
     pub package: String,
 
     /// Whether the program can install an update of itself when control asks for one. Only then does

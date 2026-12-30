@@ -4183,7 +4183,7 @@ fn report_router_health(
 }
 
 /// Tell control which exit node this node uses, now and when it changes (Go
-/// `applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go:7215-7226`).
+/// `applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go:7225-7243`).
 fn report_exit_node(
     mut selected: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
     mut resolved: watch::Receiver<Option<crate::env::ResolvedExitNode>>,
