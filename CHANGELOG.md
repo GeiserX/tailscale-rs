@@ -78,6 +78,12 @@ Record breaking or significant changes here. All dates are UTC.
 ## [0.73.0](https://github.com/GeiserX/tailscale-rs/compare/v0.72.1...v0.73.0) (2026-12-30)
 
 
+### Before you upgrade
+
+This change can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscale-rs/blob/v0.73.0/UPGRADING.md#dns-on-linux) says what to do.
+
+- **In TUN mode on Linux without systemd-resolved, the node now changes the DNS settings of the host.** It replaces `/etc/resolv.conf` while it runs, or gives its settings to the program that manages that file, and puts everything back when it stops. To turn this off, set `Config::accept_dns` to `false`. If the node crashes, names do not resolve on that host until it starts again or your program calls `tailscale::clean_up_dns`.
+
 ### Features
 
 * **linux:** make MagicDNS work on hosts without systemd-resolved ([d30a68b](https://github.com/GeiserX/tailscale-rs/commit/d30a68bb4b59ed49b70cffd16b487058213d34bf))
