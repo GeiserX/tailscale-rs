@@ -302,6 +302,7 @@ with the remaining API-surface gaps already tracked in `MIGRATION_STATUS.md` §3
 | ~~**`Dir` / `Store` / `FileStore` on-disk state-root**~~ | PRESENT in the facade (corrected 2026-10-14) | *(none needed)* |
 | **`GetRootPath`** | ABSENT | `tsr-reh3` |
 | **`Sys()` subsystem handle** | ABSENT (by design) | `tsr-reh3` |
+| Sockets that go around a tunnel of the host, in netstack mode. `tsnet` marks its sockets or binds them to the default interface. This library does so only in TUN mode, as `tailscaled` does. Otherwise a program that runs behind a VPN could show its real address without any error. Read in the code of Go v1.106.8, not tested | ABSENT (by design) | — |
 | **`ListenSSH`: exec / SFTP / port-forward** (method and session recording PRESENT) | PARTIAL | `tsr-v5gw`, `tsr-0h2` |
 | ~~**`LocalClient` typed handle**~~ | PRESENT in the facade (`src/tsnet.rs:945`, corrected 2026-10-14) | — |
 | `RunWebClient` embedded web client behavior (pref carried) | PARTIAL | `tsr-reh3` |
