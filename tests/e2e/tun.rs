@@ -26,8 +26,20 @@ const PORT: u16 = 41641;
 const DNS_V4: &str = "100.100.100.100";
 const DNS_V6: &str = "fd7a:115c:a1e0::53";
 
-/// Held by each test whose device uses the interface names and the systemd-resolved of this machine.
-static MACHINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Wait for the turn of a test whose device uses the interface names and the systemd-resolved of this
+/// machine.
+async fn machine() -> tokio::sync::MutexGuard<'static, ()> {
+    static MACHINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let turn = MACHINE.lock().await;
+    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap();
+    // Without this, a device replaces the file and leaves systemd-resolved alone.
+    let is_stub = text.contains("systemd-resolved") && text.contains("nameserver 127.0.0.53");
+    assert!(
+        is_stub,
+        "this machine does not ask systemd-resolved:\n{text}"
+    );
+    turn
+}
 
 /// Everything of the host that a TUN device may change. `resolvectl` fails when an interface goes
 /// away while it lists them, and the failure is then part of the state.
@@ -220,7 +232,7 @@ pub async fn join_peer(net: &Net) -> Device {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn root_a_tun_device_passes_packets_and_leaves_nothing_behind() {
-    let _machine = MACHINE.lock().await;
+    let _machine = machine().await;
     let net = Net::start().await;
     let peer = join_peer(&net).await;
     let before = host_state();
@@ -241,7 +253,7 @@ async fn root_a_tun_device_passes_packets_and_leaves_nothing_behind() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn root_a_tun_device_sets_dns_again_after_a_restart_of_systemd_resolved() {
-    let _machine = MACHINE.lock().await;
+    let _machine = machine().await;
     let net = Net::start().await;
     let peer = join_peer(&net).await;
     let before = host_state();

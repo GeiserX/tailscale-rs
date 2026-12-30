@@ -207,6 +207,11 @@ jobs:
           # What the engine says in a test that fails.
           RUST_LOG: warn,ts_host_net=info
         run: |
+          # Some runners have a file of their own here, and not the link to the one of systemd-resolved. A
+          # node replaces such a file and leaves systemd-resolved alone, but the tests are about the link.
+          sudo cp -a /etc/resolv.conf "$RUNNER_TEMP/resolv.conf"
+          trap 'sudo cp -a --remove-destination "$RUNNER_TEMP/resolv.conf" /etc/resolv.conf' EXIT
+          sudo ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
           cargo test $COMMON_FLAGS --all-features --lib --test e2e --test linux_kernel \
             -- --ignored root_ | tee "$RUNNER_TEMP/root-tests.log"
           test "$(grep -cE '^test .*root_.* ok$' "$RUNNER_TEMP/root-tests.log")" -eq 34
