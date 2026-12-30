@@ -40,6 +40,26 @@ fn choose(
     }
 }
 
+/// What `iptables -S` and `ip6tables -S` say: whether iptables is missing, and whether it has rules if
+/// one of them worked (Go v1.106.8 `util/linuxfw/iptables.go:45-93`). Go waits for both without a limit.
+/// One that does not end in time is there, so the host is not one without iptables.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn iptables_use(listings: [std::io::Result<std::process::Output>; 2]) -> (bool, Option<bool>) {
+    let failed = |kind| {
+        let mut errors = listings.iter().filter_map(|l| l.as_ref().err());
+        errors.any(|e| e.kind() == kind)
+    };
+    let mut rules = None;
+    for listing in listings.iter().flatten().filter(|o| o.status.success()) {
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        let has_rules = listing.lines().any(|l| l.trim_start().starts_with("-A "));
+        rules = Some(rules == Some(true) || has_rules);
+    }
+    use std::io::ErrorKind::{NotFound, TimedOut};
+    let missing = rules.is_none() && failed(NotFound) && !failed(TimedOut);
+    (missing, rules)
+}
+
 /// Whether this host has an IPv6 table, from what `ip6tables` said when it had to list it. An error
 /// if that says nothing about the host: the program did not end in time, or another one kept the lock.
 /// Go waits for both without a limit (go-iptables v0.8.0 `runWithOutput`).
@@ -945,24 +965,9 @@ mod system {
             choose(&mode, false, None, None)
         } else {
             let probe = |bin: &str| output(bin, &["-S"], "");
-            let v4 = probe("iptables");
-            let v6 = probe("ip6tables");
-            let mut results = [&v4, &v6]
-                .into_iter()
-                .filter_map(|r| r.as_ref().ok().filter(|o| o.status.success()))
-                .peekable();
-            let ipt = results.peek().is_some().then(|| {
-                results.any(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|s| s.trim_start().starts_with("-A "))
-                })
-            });
-            let missing = ipt.is_none()
-                && [&v4, &v6].iter().any(|r| {
-                    r.as_ref()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                });
+            let (missing, ipt) = iptables_use([probe("iptables"), probe("ip6tables")]);
+            // With `auto`, a program that hangs counts as one that does not work. Then the rules go in with
+            // the other one.
             let nft = if mode == "auto" {
                 nft_objects()
                     .ok()
@@ -1325,9 +1330,12 @@ mod tests {
         ..IPT
     };
 
-    /// What an iptables kernel does with a restore script: apply all of it or none of it.
+    /// What a kernel does with a script of `iptables-restore` or `nft`: apply all of it or none of it.
     #[derive(Default)]
     struct FakeKernel {
+        /// Whether it takes the scripts of nft, and not those of iptables.
+        nft: bool,
+        /// The rules of each chain. An empty name is the table of nft itself.
         chains: RefCell<Chains>,
         /// The state after each transaction.
         history: RefCell<Vec<Chains>>,
@@ -1346,11 +1354,23 @@ mod tests {
         works: bool,
     }
 
-    type Chains = BTreeMap<(&'static str, String, String), Vec<String>>;
+    type ChainKey = (&'static str, String, String);
+    type Chains = BTreeMap<ChainKey, Vec<String>>;
 
     impl FakeKernel {
-        fn key(family: Family, table: &str, chain: &str) -> (&'static str, String, String) {
+        fn key(family: Family, table: &str, chain: &str) -> ChainKey {
             (family.flag(), table.into(), chain.into())
+        }
+
+        fn new(backend: Backend) -> Self {
+            Self {
+                nft: backend == Backend::Nft,
+                ..Self::default()
+            }
+        }
+
+        fn backend(&self) -> Backend {
+            if self.nft { Backend::Nft } else { Backend::Ipt }
         }
 
         fn install(&self, tables: &[Table]) {
@@ -1362,7 +1382,7 @@ mod tests {
             f.reconcile(to, false, |family, table, tracked, new| {
                 commit(
                     self,
-                    Backend::Ipt,
+                    self.backend(),
                     family,
                     table,
                     tracked,
@@ -1375,7 +1395,7 @@ mod tests {
         fn cleanup(&self, f: &mut Firewall, to: &[Table]) -> Result<(), HostNetError> {
             f.reconcile(to, true, |family, table, tracked, new| {
                 let managed = !to.is_empty();
-                commit(self, Backend::Ipt, family, table, tracked, managed, new)
+                commit(self, self.backend(), family, table, tracked, managed, new)
             })
         }
 
@@ -1400,12 +1420,114 @@ mod tests {
             chains.retain(|k, rules| k.2.starts_with("ts-") || !rules.is_empty());
             chains
         }
+
+        /// The rules with the handles that nft shows. They count from 1 and stay until the next change.
+        fn handles(chains: &Chains) -> impl Iterator<Item = (u64, &ChainKey, &String)> {
+            let rules = chains
+                .iter()
+                .flat_map(|(key, rules)| rules.iter().map(move |rule| (key, rule)));
+            (1..)
+                .zip(rules)
+                .map(|(handle, (key, rule))| (handle, key, rule))
+        }
+
+        /// What `nft -j -a list ruleset` prints, as far as this module reads it.
+        fn objects(&self) -> Vec<Value> {
+            use serde_json::json;
+            let chains = self.chains.borrow();
+            let family = |flag: &str| if flag == "-4" { "ip" } else { "ip6" };
+            let mut objects = vec![];
+            for (flag, table, chain) in chains.keys() {
+                objects.push(match chain.as_str() {
+                    "" => json!({"table": {"family": family(flag), "name": table}}),
+                    _ => {
+                        json!({"chain": {"family": family(flag), "table": table, "name": chain}})
+                    }
+                });
+            }
+            for (handle, (flag, table, chain), rule) in Self::handles(&chains) {
+                let mut object = json!({"rule": {
+                    "family": family(flag), "table": table, "chain": chain, "handle": handle,
+                    "expr": [],
+                }});
+                let (text, comment) = match rule.split_once(" comment ") {
+                    Some((text, comment)) => (text, Some(comment.trim_matches('"'))),
+                    None => (rule.as_str(), None),
+                };
+                if let Some(comment) = comment {
+                    object["rule"]["comment"] = comment.into();
+                }
+                if let Some(target) = text.strip_prefix("jump ") {
+                    object["rule"]["expr"] = json!([{"jump": {"target": target}}]);
+                }
+                objects.push(object);
+            }
+            objects
+        }
+
+        /// What the script of nft makes of `chains`, or the line that fails.
+        fn after_nft(chains: &Chains, family: Family, script: &str) -> Result<Chains, String> {
+            let mut next = chains.clone();
+            for line in script.lines() {
+                let fail = || format!("line failed: {line}");
+                let words: Vec<&str> = line.splitn(6, ' ').collect();
+                let [verb, kind, scope, table, rest @ ..] = &words[..] else {
+                    return Err(fail());
+                };
+                if *scope != nft_scope(family, "").trim_end() {
+                    return Err(fail());
+                }
+                let chain = rest.first().copied().unwrap_or_default();
+                let key = Self::key(family, table, chain);
+                let has_table = next.contains_key(&Self::key(family, table, ""));
+                let text = rest.get(1).copied().unwrap_or_default();
+                match (*verb, *kind) {
+                    ("add", "table") => {
+                        next.entry(key).or_default();
+                    }
+                    ("add", "chain") if has_table => {
+                        next.entry(key).or_default();
+                    }
+                    ("create", "chain") if has_table && !next.contains_key(&key) => {
+                        next.insert(key, vec![]);
+                    }
+                    ("flush", "chain") => next.get_mut(&key).ok_or_else(fail)?.clear(),
+                    ("insert", "rule") => {
+                        next.get_mut(&key).ok_or_else(fail)?.insert(0, text.into());
+                    }
+                    ("add", "rule") => next.get_mut(&key).ok_or_else(fail)?.push(text.into()),
+                    ("delete", "rule") => {
+                        let handle = text.strip_prefix("handle ").and_then(|h| h.parse().ok());
+                        let (_, _, rule) = Self::handles(chains)
+                            .find(|(h, at, _)| Some(*h) == handle && **at == key)
+                            .ok_or_else(fail)?;
+                        let rules = next.get_mut(&key).ok_or_else(fail)?;
+                        let at = rules.iter().position(|r| r == rule).ok_or_else(fail)?;
+                        rules.remove(at);
+                    }
+                    ("delete", "chain") => {
+                        let jump = format!("jump {chain}");
+                        let used = next.iter().any(|((f, t, _), rules)| {
+                            (*f, t) == (key.0, &key.1) && rules.iter().any(|r| r.contains(&jump))
+                        });
+                        if used || next.remove(&key).is_none_or(|rules| !rules.is_empty()) {
+                            return Err(fail());
+                        }
+                    }
+                    _ => return Err(fail()),
+                }
+            }
+            Ok(next)
+        }
     }
 
     impl Kernel for FakeKernel {
         fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
             if self.hangs().is_some() {
                 return Err(HostNetError::Route("the listing hangs".into()));
+            }
+            if self.nft {
+                return nft_live(family, table, &self.objects());
             }
             let mut listing = String::new();
             for ((f, t, chain), rules) in self.chains.borrow().iter() {
@@ -1427,6 +1549,13 @@ mod tests {
             let late = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
             if hangs == Some(false) {
                 return late();
+            }
+            if self.nft {
+                let next = Self::after_nft(&self.chains.borrow(), family, script)
+                    .map_err(HostNetError::Route)?;
+                self.history.borrow_mut().push(next.clone());
+                *self.chains.borrow_mut() = next;
+                return hangs.map_or(Ok(()), |_| late());
             }
             let fail = |line: &str| Err(HostNetError::Route(format!("line failed: {line}")));
             let mut next = self.chains.borrow().clone();
@@ -2097,6 +2226,45 @@ mod tests {
         assert!(error.contains("waited 5s; the IPv6"), "{error}");
     }
 
+    /// iptables is missing only if no program of it is there. One that hangs is.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_hangs_is_not_missing() {
+        use std::{
+            io::{Error, ErrorKind},
+            os::unix::process::ExitStatusExt,
+            process::{ExitStatus, Output},
+        };
+        let ended = |code: i32, stdout: &str| {
+            Ok(Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: stdout.into(),
+                stderr: vec![],
+            })
+        };
+        let missing = || Err(Error::from(ErrorKind::NotFound));
+        let hangs = || Err(Error::from(ErrorKind::TimedOut));
+        let (empty, rules) = ("-P INPUT ACCEPT\n", "-P INPUT DROP\n-A INPUT -j ACCEPT\n");
+        for (listings, expected) in [
+            ([missing(), missing()], (true, None)),
+            ([missing(), ended(1, "")], (true, None)),
+            ([ended(1, ""), ended(1, "")], (false, None)),
+            ([hangs(), missing()], (false, None)),
+            ([missing(), hangs()], (false, None)),
+            ([hangs(), hangs()], (false, None)),
+            ([ended(0, empty), missing()], (false, Some(false))),
+            ([ended(0, empty), ended(0, rules)], (false, Some(true))),
+            ([ended(0, rules), ended(0, empty)], (false, Some(true))),
+            ([hangs(), ended(0, rules)], (false, Some(true))),
+        ] {
+            let case = format!("{listings:?}");
+            assert_eq!(iptables_use(listings), expected, "{case}");
+        }
+        // Go's choice for a host with iptables, and not the one for a host without it.
+        let (missing, ipt) = iptables_use([hangs(), missing()]);
+        assert_eq!(choose("", missing, ipt, None).0, Backend::Ipt);
+    }
+
     #[test]
     fn detection_matches_go() {
         use Backend::*;
@@ -2411,20 +2579,30 @@ flush chain ip filter ts-input
     /// ones, and an update that says it worked has them too.
     #[test]
     fn the_rules_are_right_after_any_program_that_hangs() {
+        check_every_hang(IPT);
+    }
+
+    #[test]
+    fn the_rules_are_right_after_nft_hangs() {
+        check_every_hang(NFT);
+    }
+
+    fn check_every_hang(driver: Driver) {
+        let backend = driver.backend;
         let mut other = routes();
         other.netfilter.udp_port_v4 = Some(5000);
         other.netfilter.udp_port_v6 = None;
         let mut no_divert = routes();
         no_divert.netfilter.mode = NetfilterMode::NoDivert;
         let mut targets = vec![vec![]];
-        targets.extend([routes(), other, no_divert].map(|r| IPT.tables(&r).unwrap()));
+        targets.extend([routes(), other, no_divert].map(|r| driver.tables(&r).unwrap()));
         let want = |target: &[Table]| {
-            let kernel = FakeKernel::default();
+            let kernel = FakeKernel::new(backend);
             kernel.install(target);
             kernel.acting()
         };
         let hanging = |from: &[Table], to: &[Table], swept, hang| {
-            let kernel = FakeKernel::default();
+            let kernel = FakeKernel::new(backend);
             let mut firewall = Firewall::default();
             kernel.reconcile(&mut firewall, from).unwrap();
             firewall.swept = swept;
@@ -2447,7 +2625,11 @@ flush chain ip filter ts-input
                     }
                     hangs += 1;
                     if result.is_ok() {
-                        assert_eq!(kernel.acting(), want(to), "{call} {all} {works}");
+                        assert_eq!(
+                            kernel.acting(),
+                            want(to),
+                            "{backend:?} {call} {all} {works}"
+                        );
                     }
                     for (rollback, next) in [false, true]
                         .iter()
@@ -2466,13 +2648,13 @@ flush chain ip filter ts-input
                         assert_eq!(
                             kernel.acting(),
                             want(next),
-                            "{call} {all} {works} rollback: {rollback}"
+                            "{backend:?} {call} {all} {works} rollback: {rollback}"
                         );
                     }
                 }
             }
         }
-        assert!(hangs > 500, "{hangs}");
+        assert!(hangs > 500, "{backend:?} {hangs}");
     }
 
     /// `ip6tables` did not say which tables there are. The IPv6 rules of an earlier process stay until
