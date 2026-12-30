@@ -83,6 +83,20 @@ Record breaking or significant changes here. All dates are UTC.
 * **dns:** send DNS for exit-node clients the same way as their other traffic ([fb71834](https://github.com/GeiserX/tailscale-rs/commit/fb718341a861018b531f022cb7ac7b3a77485cf8))
 * **netcheck:** measure DERP latency over ICMP when UDP is blocked ([ea5f218](https://github.com/GeiserX/tailscale-rs/commit/ea5f218ac6146c0d5d4cade416b0d863f9744e83))
 
+<!-- changelog.d -->
+### Change details
+
+* **netcheck:** If UDP is blocked, a netcheck now also measures the DERP regions with ICMP pings, as Go does,
+  next to the measurement over HTTPS. The lower latency counts, so the node can choose another home region.
+  * The node sends one IPv4 ping to the first server of each region that has no latency yet. It sends none if
+    UDP works, with `only_tcp_443` or with `only_stun`.
+  * This needs the right to open a raw socket, which most systems give only to a privileged process. Without
+    it, nothing changes.
+  * The node now tells the control server whether a ping was answered (`WorkingICMPv4`), as Go does. See
+    [UPGRADING.md](UPGRADING.md).
+  * `Report::icmpv4` is true if a ping was answered. Before, it was always false.
+<!-- /changelog.d -->
+
 ## [0.72.0](https://github.com/GeiserX/tailscale-rs/compare/v0.71.1...v0.72.0) (2026-12-29)
 
 
