@@ -392,10 +392,18 @@ impl HostGuard {
         }
         let withdraws = config.is_withdrawal();
         let applied = off_worker(|| {
-            self.widen(&mut config)?;
+            if !withdraws {
+                self.widen(&mut config)?;
+            }
             (self.host.apply_dns(&config)).map_err(|e| {
                 format!("Tailscale failed to set the DNS configuration of your device: {e}")
-            })
+            })?;
+            if withdraws {
+                // Not before: until its own settings are back, the host asks MagicDNS for all names. Go
+                // forgets them first (v1.106.8 `net/dns/manager.go`, `setLocked`).
+                self.set_base_resolvers(Vec::new());
+            }
+            Ok(())
         });
         match applied {
             Ok(()) => {
@@ -436,8 +444,7 @@ impl HostGuard {
         let unreadable =
             |e| format!("Tailscale failed to fetch the DNS configuration of your device: {e}");
         let mut base = Vec::new();
-        if !config.is_withdrawal()
-            && !config.match_domains.iter().any(|d| d == primary)
+        if !config.match_domains.iter().any(|d| d == primary)
             && !self.host.splits_dns(&config.if_name).map_err(unreadable)?
         {
             let host = self.host.base_dns(&config.if_name).map_err(unreadable)?;
@@ -461,8 +468,13 @@ impl HostGuard {
             transport: ts_control::ResolverTransport::Udp(SocketAddr::new(ip, MAGIC_DNS_PORT)),
             use_with_exit_node: false,
         };
-        let base: Vec<_> = base.into_iter().map(resolver).collect();
         // Before the host asks MagicDNS for all names.
+        self.set_base_resolvers(base.into_iter().map(resolver).collect());
+        Ok(())
+    }
+
+    /// The resolvers of the host that MagicDNS asks.
+    fn set_base_resolvers(&self, base: Vec<ts_control::DnsResolver>) {
         self.dns_view.send_if_modified(|view| {
             let changed = view.base_resolvers != base;
             if changed {
@@ -470,7 +482,6 @@ impl HostGuard {
             }
             changed
         });
-        Ok(())
     }
 }
 
@@ -8735,6 +8746,24 @@ pub(crate) mod tests {
                 assert_eq!(calls(), before + 1);
                 assert_eq!(base().await, ["192.0.2.54:53"]);
             }
+
+            // The host asks MagicDNS until its own settings are back.
+            (log.lock().unwrap().dns_results).push_back(Err("read-only".into()));
+            let off = DnsConfig::default();
+            actor.ask(state_update(None, Some(off))).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .is_withdrawal()
+            );
+            assert!(warning().unwrap().contains("read-only"));
+            assert_eq!(base().await, ["192.0.2.54:53"]);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(warning(), None);
+            assert!(base().await.is_empty());
 
             // The tailnet has a resolver for all names, but this node has no route to it.
             let mut dns = dns_cfg(&["tailnet.ts.net"]);
