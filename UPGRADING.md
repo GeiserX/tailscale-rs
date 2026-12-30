@@ -61,6 +61,11 @@ To find these facts, a registration or logout does two new things on Linux:
   and for at most 2 seconds in all. A Hyper-V machine outside Azure asks too, because its firmware looks the
   same.
 
+### Firewall on Linux
+
+- With the firewall rules of the node, its UDP port is now reachable from `100.64.0.0/10` outside the
+  tunnel, as in a normal start of Go.
+
 ## 0.73.0
 
 ### DNS on Linux

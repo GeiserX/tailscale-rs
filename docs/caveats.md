@@ -284,9 +284,9 @@ mode replaces them. A new node cannot start in TUN mode while the old removal st
 error, so start it again later.
 
 One of these firewall rules lets in the UDP port of the node. While it stays, another program that
-listens on this port can get traffic that the firewall would drop without the rule. The next start takes
-the rule out, also if the node then uses another port, or `NetfilterMode::Off`. There are four
-exceptions:
+listens on this port can get traffic that the firewall would drop without the rule. That includes traffic
+from `100.64.0.0/10` outside the tunnel. The next start takes the rule out, also if the node then uses
+another port, or `NetfilterMode::Off`. There are four exceptions:
 
 - The node ran with `NetfilterMode::NoDivert`, and the next one runs with `NetfilterMode::Off`. The old
   rules have no mark of the node then, so they stay.

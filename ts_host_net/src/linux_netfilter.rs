@@ -135,6 +135,26 @@ impl Driver {
                     format!("iifname \"{tun}\" accept"),
                 ),
             ));
+            // In front of the CGNAT rules, so that a peer whose own address is in that range reaches
+            // the port. WireGuard trusts no source address. At a normal start, Go v1.106.8 has the
+            // same order: it knows the port before it writes the rules, and adds the CGNAT rules last
+            // (wgengine/router/osrouter/router_linux.go:711-762,861-879,911-917). Here a port that
+            // comes or changes later goes to the same place.
+            let port = if v4 {
+                prefs.udp_port_v4
+            } else {
+                prefs.udp_port_v6
+            };
+            // A socket that is not bound yet has port 0.
+            if let Some(port) = port.filter(|port| *port != 0) {
+                filter.rules.push((
+                    input,
+                    rule(
+                        format!("-p udp --dport {port} -j ACCEPT"),
+                        format!("udp dport {port} accept"),
+                    ),
+                ));
+            }
             if v4 {
                 let mut external = |net, verdict: &str| {
                     filter.rules.push((
@@ -154,23 +174,6 @@ impl Driver {
                     external(CHROMEOS_VM_RANGE, "RETURN");
                     external(CGNAT_RANGE, "DROP");
                 }
-            }
-            // iptables_runner.go:640-662, nftables_runner.go:1500-1545. Behind the rules above, so
-            // the port does not let in the addresses that they drop.
-            let port = if v4 {
-                prefs.udp_port_v4
-            } else {
-                prefs.udp_port_v6
-            };
-            // A socket that is not bound yet has port 0.
-            if let Some(port) = port.filter(|port| *port != 0) {
-                filter.rules.push((
-                    input,
-                    rule(
-                        format!("-p udp --dport {port} -j ACCEPT"),
-                        format!("udp dport {port} accept"),
-                    ),
-                ));
             }
             let mut forward = |expr| filter.rules.push(("ts-forward", expr));
             forward(rule(
@@ -2139,9 +2142,9 @@ mod tests {
 -I FORWARD 1 -m comment --comment ts-host-net -j ts-forward
 -A ts-input -m comment --comment ts-host-net -i lo -s 100.101.102.104 -j ACCEPT
 -A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net -p udp --dport 41641 -j ACCEPT
 -A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 -A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.64.0.0/10 -j DROP
--A ts-input -m comment --comment ts-host-net -p udp --dport 41641 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 -A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -o tailscale0 -s 100.64.0.0/10 -j DROP
@@ -2697,6 +2700,158 @@ flush chain ip filter ts-input
                         assert_eq!(rules(backend), [""; 0], "{backend:?} {mode:?} {n}");
                     }
                 }
+            }
+        }
+
+        /// Who sends to [`HERE`] in [`only_the_udp_port_is_open_to_cgnat_sources`]. All of them are
+        /// addresses of `lo`, which is as little the TUN interface as a network card.
+        const HERE: &str = "192.0.2.1";
+        const NODE: &str = "100.101.102.104";
+        const CGNAT: &str = "100.64.1.1";
+        const CHROMEOS: &str = "100.115.92.5";
+
+        /// A host with these addresses that drops what no rule accepts, until the end of the test.
+        struct ClosedHost;
+
+        impl ClosedHost {
+            /// `INPUT` has to exist, so apply a firewall first.
+            fn new(backend: Backend) -> Self {
+                let host = Self;
+                sh(&format!(
+                    "ip link set lo up
+                     for a in {HERE} {NODE} {CGNAT} {CHROMEOS}; do ip addr add $a/32 dev lo; done"
+                ));
+                // The answers of TCP come from this address, over `lo` and `INPUT` too.
+                sh(&match backend {
+                    Backend::Ipt => {
+                        format!("iptables -A INPUT -s {HERE} -j ACCEPT; iptables -P INPUT DROP")
+                    }
+                    Backend::Nft => format!(
+                        "nft add rule ip filter INPUT ip saddr {HERE} accept
+                         nft 'add chain ip filter INPUT {{ policy drop; }}'"
+                    ),
+                });
+                host
+            }
+        }
+
+        impl Drop for ClosedHost {
+            fn drop(&mut self) {
+                let script = format!(
+                    "iptables -P INPUT ACCEPT; nft flush ruleset
+                     for a in {HERE} {NODE} {CGNAT} {CHROMEOS}; do ip addr del $a/32 dev lo; done"
+                );
+                drop(Command::new("sh").args(["-c", &script]).output());
+            }
+        }
+
+        /// Whether a UDP packet from `source` gets to `port`. The packet of the node itself always does,
+        /// so its arrival says that the one before it was dropped, and that the listener works. The short
+        /// second wait is for packets that change places.
+        fn udp_is_open(source: &str, port: u16) -> bool {
+            use std::{net::UdpSocket, time::Duration};
+            let server = UdpSocket::bind((HERE, port)).unwrap();
+            for (from, text) in [(source, b"?"), (NODE, b"!")] {
+                let client = UdpSocket::bind((from, 0)).unwrap();
+                client.send_to(text, (HERE, port)).unwrap();
+            }
+            let mut got = Vec::new();
+            for wait in [5000, 20] {
+                let wait = Duration::from_millis(wait);
+                server.set_read_timeout(Some(wait)).unwrap();
+                let mut text = [0; 1];
+                if server.recv(&mut text).is_ok() {
+                    got.push(text[0]);
+                }
+            }
+            assert!(got.contains(&b'!'), "{source} {port}: {got:?}");
+            got.contains(&b'?')
+        }
+
+        /// Whether `source` can connect to the TCP `port`.
+        fn tcp_is_open(source: &str, port: u16) -> bool {
+            use std::net::{SocketAddr, TcpListener};
+            let _server = TcpListener::bind((HERE, port)).unwrap();
+            let client =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let address = |ip: &str, port| SocketAddr::new(ip.parse().unwrap(), port).into();
+            client.bind(&address(source, 0)).unwrap();
+            match client
+                .connect_timeout(&address(HERE, port), std::time::Duration::from_millis(500))
+            {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => false,
+                Err(e) => panic!("{source} {port}: {e}"),
+            }
+        }
+
+        // Real packets, on a host that drops what no rule accepts. A peer can have a CGNAT address of its
+        // provider, and a ChromeOS VM has one too. They reach the UDP port of the node and nothing else.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn only_the_udp_port_is_open_to_cgnat_sources() {
+            const PORT: u16 = 41641;
+            const NEXT: u16 = 41642;
+            const OTHER: u16 = 5353;
+            for (backend, exempt) in [Backend::Ipt, Backend::Nft]
+                .into_iter()
+                .flat_map(|backend| [(backend, false), (backend, true)])
+            {
+                let case = format!("{backend:?}, without the CGNAT drop: {exempt}");
+                let on = |port| {
+                    let mut on = with_mode(NetfilterMode::On);
+                    on.netfilter.remove_cgnat_drop_rule = exempt;
+                    on.netfilter.udp_port_v4 = port;
+                    on
+                };
+                let assert_only = |open: Option<u16>| {
+                    for source in [CGNAT, CHROMEOS] {
+                        for port in [PORT, NEXT, OTHER] {
+                            let is_open = udp_is_open(source, port);
+                            assert_eq!(is_open, open == Some(port), "{case}: {source} {port}");
+                        }
+                    }
+                    if let Some(port) = open {
+                        assert!(!tcp_is_open(CGNAT, port), "{case}: TCP {port}");
+                    }
+                };
+                reset();
+                let mut node = firewall(backend);
+                node.apply(&on(None), true).unwrap();
+                let _host = ClosedHost::new(backend);
+                assert!(tcp_is_open(NODE, PORT), "{case}: the probe itself");
+                assert_only(None);
+                // The port comes when the firewall is on already, and then it changes.
+                node.apply(&on(Some(PORT)), true).unwrap();
+                assert_only(Some(PORT));
+                node.apply(&on(Some(NEXT)), true).unwrap();
+                assert_only(Some(NEXT));
+
+                // The order of version 0.73.0, which kept these sources out. A new start corrects it.
+                let right = rules(backend);
+                close_the_port_by_hand(backend);
+                let behind = match backend {
+                    Backend::Ipt => format!("-A ts-input -p udp --dport {NEXT} -j ACCEPT"),
+                    Backend::Nft => format!("add rule ip filter ts-input udp dport {NEXT} accept"),
+                };
+                edit(backend, Family::V4, "filter", &[behind]);
+                assert_only(None);
+                firewall(backend).apply(&on(Some(NEXT)), true).unwrap();
+                assert_eq!(rules(backend), right, "{case}");
+                assert_only(Some(NEXT));
+
+                // A rule that is too wide would not pass above.
+                for proto in ["udp", "tcp"] {
+                    let wide = match backend {
+                        Backend::Ipt => format!("-I ts-input 1 -p {proto} -j ACCEPT"),
+                        Backend::Nft => {
+                            format!("insert rule ip filter ts-input meta l4proto {proto} accept")
+                        }
+                    };
+                    edit(backend, Family::V4, "filter", &[wide]);
+                }
+                assert!(udp_is_open(CGNAT, OTHER), "{case}");
+                assert!(tcp_is_open(CGNAT, NEXT), "{case}");
             }
         }
 
