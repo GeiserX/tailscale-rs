@@ -273,6 +273,64 @@ async fn root_a_tun_device_sets_dns_without_systemd_resolved() {
     assert!(!std::path::Path::new(BACKUP).exists());
 }
 
+/// A service manager can give a program a read-only `/etc`. The node then works without the DNS settings
+/// of the host, which stay as they are, and says why in its health.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_works_with_a_read_only_etc() {
+    if !in_new_netns("tun_dns::root_a_tun_device_works_with_a_read_only_etc") {
+        return;
+    }
+    for hidden in ["/run/dbus", "/run/systemd"] {
+        if std::path::Path::new(hidden).exists() {
+            sh(&format!("mount -t tmpfs tmpfs {hidden}"));
+        }
+    }
+    sh(&format!("mount --bind /bin/false {}", sh("which busctl")));
+    sh("ip link set lo up");
+    const RESOLV_CONF: &str = "/etc/resolv.conf";
+    let of_host = "nameserver 127.0.0.2\n";
+    std::fs::write("/etc/nsswitch.conf", "hosts: files dns\n").unwrap();
+    std::fs::remove_file(RESOLV_CONF).ok();
+    std::fs::write(RESOLV_CONF, of_host).unwrap();
+    serve_on_host((Ipv4Addr::new(127, 0, 0, 2), 53).into(), FROM_HOST).await;
+    let names = || {
+        let names = std::fs::read_dir("/etc").unwrap();
+        let mut names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    sh("mount -o remount,bind,ro /etc");
+    let refused = std::fs::write(RESOLV_CONF, "").unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+    let net = Net::start().await;
+    let peer = net.join("peer").await;
+    let tun = net.join_with(tun_config(&net)).await;
+    let is_told = || {
+        let health = tun.health();
+        (health.iter()).any(|warning| warning.contains("Read-only file system"))
+    };
+    within("the health warning", async {
+        while !is_told() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    dials_by_name(&tun, &peer, "peer.example.ts.net").await;
+    // The node tries again after one second and after two more.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(is_told(), "{:?}", tun.health());
+    let answer = ask(MAGIC_DNS.parse().unwrap(), "peer.example.ts.net", Over::Udp).await;
+    assert_eq!(answer, Ok(peer.ipv4_addr().await.unwrap()));
+    prints("getent ahostsv4 a.example.org", &FROM_HOST.to_string()).await;
+
+    assert!(tun.shutdown(None).await);
+    assert_eq!(std::fs::read_to_string(RESOLV_CONF).unwrap(), of_host);
+    assert_eq!(names(), before);
+}
+
 /// In namespaces of its own: an exit node takes the traffic of the whole machine, and the settings
 /// for the system resolver must not reach the real one.
 #[tokio::test(flavor = "multi_thread")]

@@ -4344,6 +4344,7 @@ mod tests {
 
     /// NetworkManager can take the routes off the interface although the change fails, and again when
     /// the withdrawal is the first call that it accepts.
+    #[cfg(unix)]
     #[test]
     fn a_dns_withdrawal_puts_the_ipv6_routes_back() {
         use std::os::unix::process::ExitStatusExt;
