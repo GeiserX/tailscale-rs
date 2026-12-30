@@ -105,7 +105,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
-# The version of Windows for `Hostinfo.OSVersion`. `ts_host_net` has it already.
+# The version of Windows for `Hostinfo.OSVersion`. `ts_host_net` depends on this crate too.
 windows-registry = "0.6.1"
 
 [dev-dependencies]

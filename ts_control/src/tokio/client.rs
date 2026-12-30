@@ -1074,7 +1074,7 @@ impl ControlHandle {
     }
 
     /// Set which exit node this node uses (`Hostinfo.ExitNodeID`, Go
-    /// `ipn/ipnlocal/local.go:7215-7226`), `None` for none.
+    /// `ipn/ipnlocal/local.go:7225-7243`), `None` for none.
     ///
     /// Go's `"auto:any"` placeholder (`ipn.UnresolvedExitNodeID`) means resolution is still pending,
     /// so it is skipped here without overwriting the last real ID (Go

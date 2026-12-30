@@ -3,6 +3,62 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.74.0
+
+### What you change in your code
+
+- `Config` has the new fields `tailnet` and `program`, in `tailscale` and in `ts_control`. Add
+  `..Default::default()` where you build one with all its fields.
+- A program that sets `auto_update_apply` must also set `ProgramInfo::can_update` in `Config::program`, or
+  control no longer hears that the node allows updates. Set it only if your program can update itself.
+- A daemon that is not an embedding program sets `ProgramInfo::package` to an empty string, or to the kind
+  of its package. It says in `ProgramInfo::state_encrypted` whether it keeps the state encrypted.
+- `HostInfoData` has the new fields `desktop`, `device_model` and `go_arch_var`. Its `machine` is empty on
+  Windows, and `distro` can name a system such as `synology` or, on Windows, `Server`.
+- `tsnet::Server` has the new field `tailnet`, and `tsnet::Error` the new variants `WrongTailnet` and
+  `UnknownTailnet`. If your own `StateStore` encrypts what it writes, implement `is_encrypted`.
+
+### Data that the node sends to the control server
+
+The node now tells the control server more about itself. Go's client v1.106.8 sends each of these too.
+
+These are new:
+
+| Field | What it says | When the node sends it |
+| --- | --- | --- |
+| `Hostinfo.ShieldsUp` | The node refuses incoming connections. | With `Config::block_incoming` |
+| `Hostinfo.ExitNodeID` | The ID of the exit node that this node uses | While an exit node is selected and known. Each change is sent. |
+| `Hostinfo.UserspaceRouter` | The subnet router runs in user space. | Always, as `true` |
+| `Hostinfo.StateEncrypted` | Whether the state of the node is stored encrypted | Always from `tsnet::Server`. Otherwise when `ProgramInfo::state_encrypted` is set. |
+| `Hostinfo.GoArchVar` | The variant of the processor that the program was built for, such as `v8.0` | On x86 and 64-bit ARM |
+| `Hostinfo.Desktop` | Whether the host runs a desktop | On Linux |
+| `Hostinfo.DeviceModel` | The model of the device, such as `Raspberry Pi 4 Model B Rev 1.2` | On Linux, when the host names one |
+| `RegisterRequest.Tailnet` | The tailnet to join | When `Config::tailnet` or `tsnet::Server::tailnet` is set |
+| `MapRequest.DebugFlags` | `netstack`: the subnet router runs in user space. | Always |
+| | `warn-router-unhealthy`: the host refused the routes or addresses of the node. | While that is so |
+| | `warn-etc-apt-source-disabled`: an upgrade of the distribution turned off the apt source of Tailscale. | On Linux, when that is so |
+
+These fields of `Hostinfo` existed before and can now have another value:
+
+- `Userspace` is `false` for a node with a TUN device. It was always `true`.
+- `Package` has the value of `ProgramInfo::package`. The default is `tsnet`, as before.
+- `Container` is `true` on Linux if that package is `container`.
+- `AllowsUpdate` also needs `ProgramInfo::can_update`.
+- `OSVersion` has the version of Windows. It was empty there.
+- `Machine` is empty on Windows. It was the architecture of the program.
+- `Distro` and `DistroVersion` know Synology, QNAP, TrueNAS, Unraid, OpenWrt and other systems. `Distro` is
+  `Server` on Windows Server.
+- `Cloud` can also be `azure`, and it is `gcp` on old machines of Google too.
+
+A logout now sends the same `Hostinfo` as a registration. Before, it left out the routes, the tags, the
+services and the network facts of the node.
+
+To find these facts, a registration or logout does two new things on Linux:
+
+- It runs `loginctl` to look for a desktop, for at most 100 ms. The first answer after one minute is final.
+- If the firmware looks like a virtual machine of Azure or an old one of Google, it asks the metadata server
+  of the cloud at `169.254.169.254`. It does so once in the life of the process, for at most 2 seconds.
+
 ## 0.73.0
 
 ### DNS on Linux
@@ -137,19 +193,6 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
     `None` for an entry to leave out.
 - `ts_control_serde::util::deserialize_string_list` now needs `T: DeserializeOwned`. It was
   `T: Deserialize<'de>`. Use a type for `T` that owns its text, for example `String` in place of `&str`.
-
-### What a node tells control about itself
-
-- `Config` has the new fields `tailnet` and `program`, in `tailscale` and in `ts_control`. Add
-  `..Default::default()` where you build one with all its fields.
-- A program that sets `auto_update_apply` must also set `ProgramInfo::can_update` in `Config::program`, or
-  control no longer hears that the node allows updates. Set it only if your program can update itself.
-- A daemon that is not an embedding program sets `ProgramInfo::package` to an empty string, or to the kind
-  of its package. It says in `ProgramInfo::state_encrypted` whether it keeps the state encrypted.
-- `HostInfoData` has the new fields `desktop`, `device_model` and `go_arch_var`. Its `machine` is empty on
-  Windows, and `distro` can name a system such as `synology` or, on Windows, `Server`.
-- `tsnet::Server` has the new field `tailnet`, and `tsnet::Error` the new variants `WrongTailnet` and
-  `UnknownTailnet`. If your own `StateStore` encrypts what it writes, implement `is_encrypted`.
 
 ### Packet filters
 
