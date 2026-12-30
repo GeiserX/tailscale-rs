@@ -413,6 +413,13 @@ async fn root_a_tun_device_is_an_app_connector() {
         return;
     }
     let _neighbor = isolate().await;
+    // The node replaces `/etc/resolv.conf` below, and then starts systemd-resolved again. That must not
+    // reach the one of the machine, which a device of another test uses.
+    for hidden in ["/run/dbus", "/run/systemd"] {
+        if std::path::Path::new(hidden).exists() {
+            sh(&format!("mount -t tmpfs tmpfs {hidden}"));
+        }
+    }
     sh(&format!("ip addr add {APP}/32 dev lan0"));
     // The resolver of this host, where the connector asks.
     serve_on_host((Ipv4Addr::LOCALHOST, 53).into(), APP).await;
