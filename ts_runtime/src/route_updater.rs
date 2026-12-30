@@ -1457,6 +1457,7 @@ mod tests {
         let candidate = crate::env::ExitNodeCandidate::new(
             ExitNodeSelector::Name("peer2".into()),
             h.exit_node.clone(),
+            h.env.resolved_exit_node.clone(),
         );
         candidate.give_up(Some(selector.clone()));
         assert_eq!(h.env.exit_node(), Some(selector), "selection never changed");
@@ -1496,6 +1497,7 @@ mod tests {
             let candidate = crate::env::ExitNodeCandidate::new(
                 ExitNodeSelector::Name("peer2".into()),
                 h.exit_node.clone(),
+                h.env.resolved_exit_node.clone(),
             );
             rx.mark_unchanged();
             candidate.select();
@@ -1537,9 +1539,11 @@ mod tests {
             let candidate = crate::env::ExitNodeCandidate::new(
                 ExitNodeSelector::Name("peer2".into()),
                 h.exit_node.clone(),
+                h.env.resolved_exit_node.clone(),
             );
             candidate.select();
             candidate.give_up(previous.clone());
+            assert_eq!(reported(), None, "at once, before the next rebuild");
             h.updater.ask(RecomputeRoutes).await.unwrap();
             assert_eq!(
                 reported(),

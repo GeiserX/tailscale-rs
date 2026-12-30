@@ -2453,7 +2453,8 @@ impl Runtime {
         #[cfg(feature = "tun")]
         let candidate = selector.clone().filter(|_| tun.is_some()).map(|selector| {
             let exit_node = self.exit_node_tx.clone();
-            Arc::new(env::ExitNodeCandidate::new(selector, exit_node))
+            let resolved = self.env.resolved_exit_node.clone();
+            Arc::new(env::ExitNodeCandidate::new(selector, exit_node, resolved))
         });
         #[cfg(feature = "tun")]
         let select_now = candidate.is_none();
@@ -2482,10 +2483,10 @@ impl Runtime {
                 #[cfg(feature = "tun")]
                 match &self.candidate {
                     Some(candidate) => candidate.give_up(previous),
-                    None => drop(runtime.exit_node_tx.send_replace(previous)),
+                    None => runtime.select_exit_node(previous),
                 }
                 #[cfg(not(feature = "tun"))]
-                runtime.exit_node_tx.send_replace(previous);
+                runtime.select_exit_node(previous);
                 let peer_tracker = runtime.peer_tracker.clone();
                 #[cfg(feature = "tun")]
                 let tun = runtime.tun.clone();
@@ -2514,10 +2515,7 @@ impl Runtime {
             committed: false,
         };
         if select_now {
-            // Update the live cell every reader borrows from. `send_replace` keeps the value current
-            // even with no active receivers (none can have dropped while the runtime is up, but it
-            // is the right non-failing primitive here).
-            self.exit_node_tx.send_replace(selector.clone());
+            self.select_exit_node(selector.clone());
         }
 
         // In TUN mode, when selecting an exit node, verify the host actually has exit routes in
@@ -2554,6 +2552,13 @@ impl Runtime {
 
         rollback.committed = true;
         Ok(())
+    }
+
+    /// Update the live cell that every reader borrows from.
+    fn select_exit_node(&self, to: Option<ts_control::ExitNodeSelector>) {
+        self.exit_node_tx.send_if_modified(|selected| {
+            env::change_exit_node(selected, &self.env.resolved_exit_node, to)
+        });
     }
 
     /// The currently-selected exit node, or `None` if none is selected.
@@ -7120,6 +7125,75 @@ mod tests {
         .await
         .unwrap();
         (runtime, state)
+    }
+
+    /// A node without a TUN that has selected the exit node `peer1`. Its peer is not in the network map, and
+    /// its ID is `n1` from before.
+    async fn runtime_with_an_absent_exit_node() -> (Runtime, ts_control::ExitNodeSelector) {
+        let config = ts_control::Config {
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .unwrap();
+        let selector = ts_control::ExitNodeSelector::Name("peer1".into());
+        runtime.set_exit_node(Some(selector.clone())).await.unwrap();
+        let id = ts_control::StableNodeId("n1".into());
+        runtime
+            .env
+            .resolved_exit_node
+            .send_replace(Some((selector.clone(), id)));
+        (runtime, selector)
+    }
+
+    /// The same exit node again changes nothing that control hears, also while its peer is not in the network
+    /// map. The route updater keeps the ID as long as nothing marks the selection as changed.
+    #[tokio::test]
+    async fn the_same_exit_node_again_keeps_its_id() {
+        let (runtime, selector) = runtime_with_an_absent_exit_node().await;
+        let reported = || crate::control_runner::reported_exit_node_id(&runtime.env).map(|i| i.0);
+        let watcher = runtime.exit_node_tx.subscribe();
+        {
+            // One poll changes the selection. No other task runs before the checks, as there is one thread.
+            let mut again = std::pin::pin!(runtime.set_exit_node(Some(selector)));
+            assert!(futures::poll!(again.as_mut()).is_pending());
+            assert!(!watcher.has_changed().unwrap(), "marked as changed");
+            assert_eq!(reported().as_deref(), Some("n1"));
+            again.await.unwrap();
+        }
+
+        let other = ts_control::ExitNodeSelector::Name("peer2".into());
+        runtime.set_exit_node(Some(other)).await.unwrap();
+        assert!(watcher.has_changed().unwrap());
+        assert_eq!(reported(), None, "another one");
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// A clear drops the ID at once, not when the route updater gets to it. The same name can be selected again
+    /// before that, and control must not hear the ID from before.
+    #[tokio::test]
+    async fn an_exit_node_selected_again_after_a_clear_has_no_id() {
+        let (runtime, selector) = runtime_with_an_absent_exit_node().await;
+        {
+            // One poll, as above.
+            let mut clear = std::pin::pin!(runtime.set_exit_node(None));
+            assert!(futures::poll!(clear.as_mut()).is_pending());
+            assert_eq!(runtime.exit_node(), None);
+            let resolved = runtime.env.resolved_exit_node.borrow().clone();
+            assert_eq!(resolved, None, "the ID from before");
+            clear.await.unwrap();
+        }
+        runtime.set_exit_node(Some(selector)).await.unwrap();
+        assert_eq!(
+            crate::control_runner::reported_exit_node_id(&runtime.env),
+            None
+        );
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 
     /// When the host refuses a new exit-node selection in TUN mode, the existing selection never
