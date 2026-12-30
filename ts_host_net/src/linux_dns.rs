@@ -1332,10 +1332,14 @@ impl<F: Files> Direct<F> {
     fn restore(&mut self, end: Instant) -> io::Result<bool> {
         let backup = self.files.kind(BACKUP)?;
         if backup == Kind::Nothing {
-            let ours =
-                |last: &Vec<u8>| self.files.read(RESOLV_CONF).is_ok_and(|text| text == *last);
-            if !self.created || !self.last.as_ref().is_some_and(ours) {
+            let Some(last) = self.last.as_ref().filter(|_| self.created) else {
                 return Ok(false);
+            };
+            match self.files.read(RESOLV_CONF) {
+                Ok(text) if text == *last => {}
+                // It can still be ours, so the next try must look again.
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => return Ok(false),
             }
             return match self.files.remove(RESOLV_CONF) {
                 // Something is mounted there by now, so the file is not ours to remove.
@@ -1816,6 +1820,8 @@ mod tests {
         /// New files are for their owner only, as with a strict umask.
         private: bool,
         no_label: std::cell::Cell<bool>,
+        /// `resolv.conf` cannot be read, as when the process has no free file descriptor.
+        no_read: std::cell::Cell<bool>,
         restarts: std::cell::Cell<usize>,
         /// How many changes work, before one is cut off at so many bytes.
         steps: std::cell::Cell<usize>,
@@ -1858,6 +1864,7 @@ mod tests {
                 mounted: Vec::new(),
                 private: false,
                 no_label: Default::default(),
+                no_read: Default::default(),
                 restarts: Default::default(),
                 steps: usize::MAX.into(),
                 cut: 0,
@@ -1911,6 +1918,9 @@ mod tests {
 
     impl Files for &Sandbox {
         fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+            if self.no_read.get() && name == RESOLV_CONF {
+                return Err(io::ErrorKind::Other.into());
+            }
             self.disk.read(name)
         }
         fn write(&self, name: &str, contents: &[u8]) -> io::Result<()> {
@@ -2132,6 +2142,23 @@ mod tests {
                 stop(&mut direct, end()).unwrap();
                 assert_eq!(etc.names().is_empty(), !etc.no_remove, "{:?}", etc.names());
                 etc.disk.remove(RESOLV_CONF).ok();
+            }
+        }
+        // Also one that cannot read the file.
+        for etc in &sandboxes() {
+            for stop in [Direct::clear, Direct::close] {
+                let mut direct = Direct::new(etc);
+                direct.set(&ours(), end()).unwrap();
+                etc.no_read.set(true);
+                stop(&mut direct, end()).unwrap_err();
+                etc.no_read.set(false);
+                assert_eq!(etc.has(RESOLV_CONF).unwrap(), OURS);
+                stop(&mut direct, end()).unwrap();
+                assert_eq!(etc.names().is_empty(), !etc.no_remove, "{:?}", etc.names());
+                // A file that somebody removed is no error.
+                direct.set(&ours(), end()).unwrap();
+                etc.disk.remove(RESOLV_CONF).unwrap();
+                stop(&mut direct, end()).unwrap();
             }
         }
         // A change that fails does not make our file one of the host, also if nothing works after it.
