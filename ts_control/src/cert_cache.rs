@@ -28,6 +28,10 @@
 //!   while retries back off exponentially from [`INITIAL_RETRY_BACKOFF`] (60 s) up to
 //!   [`MAX_RETRY_BACKOFF`] (1 hour) so a failing CA or control plane cannot trigger a rate-limit
 //!   storm.
+//! - **A clock that is behind**: a certificate that is not valid yet by the clock of this host is used, with
+//!   one warning. The CA dates each one by its own clock, so the clock of the host is wrong, and the
+//!   peers check the dates with their clocks. Go orders a new one each time
+//!   (`validCertPEM`, `feature/acme/certstore.go`).
 //! - **Rate limits**: when the CA refuses an order with [`CertError::RateLimited`], the domain is left
 //!   alone until the time that the CA named is over ([`INITIAL_RETRY_BACKOFF`] if it named none).
 //!   Callers that need a new certificate get the same error with the time that is left, and the
@@ -475,6 +479,13 @@ struct DomainEntry {
     generation: u64,
 }
 
+impl DomainEntry {
+    /// Whether it is time to renew it.
+    fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.validity.is_expired_at(now) || now > self.renew_at
+    }
+}
+
 #[derive(Default)]
 struct CacheState {
     entries: BTreeMap<String, DomainEntry>,
@@ -538,6 +549,17 @@ pub struct CertCache {
     max_concurrent_renewals: usize,
     /// How long a background renewal attempt waits for the per-domain lock.
     renewal_timeout: Duration,
+    /// Where certificates and the ACME account key stay after a restart, if anywhere.
+    #[cfg(feature = "acme")]
+    store: Option<Arc<crate::cert_store::CertStore>>,
+    /// The ACME account key (PKCS#8 DER) of a cache without a store, made for its first order.
+    #[cfg(feature = "acme")]
+    account: tokio::sync::Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
+    /// Whether the log has said that a certificate of this cache does not survive a restart.
+    #[cfg(feature = "acme")]
+    warned_no_store: AtomicBool,
+    /// Whether the log has said that the clock of this host is behind.
+    warned_clock: AtomicBool,
 }
 
 impl core::fmt::Debug for CertCache {
@@ -577,7 +599,45 @@ impl CertCache {
             wake: watch::Sender::new(0),
             max_concurrent_renewals: MAX_CONCURRENT_RENEWALS,
             renewal_timeout: RENEWAL_ATTEMPT_TIMEOUT,
+            #[cfg(feature = "acme")]
+            store: None,
+            #[cfg(feature = "acme")]
+            account: tokio::sync::Mutex::new(None),
+            #[cfg(feature = "acme")]
+            warned_no_store: AtomicBool::new(false),
+            warned_clock: AtomicBool::new(false),
         }
+    }
+
+    /// Keep the certificates and the ACME account key in `dir` too, so that a restart orders no new
+    /// certificate. [`Config::cert_dir`](crate::Config::cert_dir) tells what is in the folder. Nothing is
+    /// read or created before the first certificate is needed.
+    ///
+    /// Two caches of one process with the same folder place one order for a name. Two processes can each
+    /// place one if they start at the same time.
+    #[cfg(feature = "acme")]
+    pub fn with_dir(mut self, dir: &std::path::Path) -> Self {
+        self.store = Some(crate::cert_store::CertStore::open(dir));
+        self
+    }
+
+    /// The ACME account key of this cache, a new one at the first call. It stays in the folder of
+    /// [`with_dir`](Self::with_dir), or in memory without one.
+    ///
+    /// An error means that the folder cannot be used. No order must follow then: the node could not
+    /// store the certificate, and each start would use up a part of the limits of the CA.
+    #[cfg(feature = "acme")]
+    pub async fn account_key(&self) -> Result<crate::acme::AcmeAccountKey, CertError> {
+        if let Some(store) = &self.store {
+            return store.account_key().await;
+        }
+        let mut account = self.account.lock().await;
+        if let Some(der) = account.as_ref() {
+            return crate::acme::AcmeAccountKey::from_pkcs8(der);
+        }
+        let (key, der) = crate::acme::AcmeAccountKey::generate()?;
+        *account = Some(zeroize::Zeroizing::new(der));
+        Ok(key)
     }
 
     /// Override the maximum number of concurrent background renewals (clamped to at least 1).
@@ -685,6 +745,17 @@ impl CertCache {
             return Ok(bundle);
         }
 
+        // Another node or an earlier run can have a certificate that this one does not know yet.
+        if self.load_stored(domain).await?
+            && let Some((bundle, renewal_gen)) =
+                self.lookup_usable(domain, self.clock.now(), min_validity)?
+        {
+            if let Some(generation) = renewal_gen {
+                self.request_renewal_if_generation(domain, generation);
+            }
+            return Ok(bundle);
+        }
+
         self.check_rate_limit(domain)?;
         let bundle = self.issue(domain, issuer).await?;
         // An order takes a while. Control can withdraw the name before it ends.
@@ -705,7 +776,25 @@ impl CertCache {
             .unwrap_or_else(|e| e.into_inner())
             .rate_limits
             .remove(domain);
+        #[cfg(feature = "acme")]
+        if self.store.is_none() && !self.warned_no_store.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "no folder for certificates is set, so each new start orders a new one; Let's Encrypt \
+                 gives 5 per 7 days for the same names"
+            );
+        }
         let result = issuer.issue(domain).await;
+        // Whatever happens to it next: the order counts for the limits of the CA.
+        #[cfg(feature = "acme")]
+        if let (Ok(bundle), Some(store)) = (&result, &self.store)
+            && let Err(e) = store.save(domain, bundle).await
+        {
+            tracing::warn!(
+                domain = %domain,
+                error = %e,
+                "cannot store the new TLS certificate; it is used until this node stops"
+            );
+        }
         if let Err(CertError::RateLimited {
             retry_after,
             detail,
@@ -720,6 +809,41 @@ impl CertCache {
             state.rate_limits.insert(domain.to_string(), limit);
         }
         result
+    }
+
+    /// Take the stored certificate of `domain` into the cache if it is newer than the one there, and
+    /// report whether it was. The caller holds the lock of the domain and is about to order.
+    ///
+    /// An error means that no order may follow, because the file cannot be read.
+    async fn load_stored(&self, domain: &str) -> Result<bool, CertError> {
+        #[cfg(feature = "acme")]
+        if let Some(store) = &self.store {
+            use crate::cert_store::Stored;
+
+            match store.load(domain, self.clock.now()).await? {
+                Stored::Missing => {}
+                Stored::Unusable(why) => tracing::warn!(
+                    domain = %domain,
+                    why,
+                    "the stored TLS certificate cannot be used; ordering a new one"
+                ),
+                Stored::Usable(bundle) => {
+                    let leaf = &bundle.certified.cert[0];
+                    let not_after = parse_cert_validity(leaf.as_ref())?.not_after;
+                    let newer = {
+                        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+                        let entry = state.entries.get(domain);
+                        entry.is_none_or(|entry| entry.validity.not_after < not_after)
+                    };
+                    if newer {
+                        self.store_bundle(domain, bundle, true)?;
+                    }
+                    return Ok(newer);
+                }
+            }
+        }
+        let _ = domain;
+        Ok(false)
     }
 
     /// The rate limit of the CA for `domain` as an error, if it is still active.
@@ -1014,7 +1138,7 @@ impl CertCache {
             let not_renewing = !state.renewing.contains(domain);
             (
                 entry
-                    .filter(|e| e.validity.is_valid_at(now))
+                    .filter(|e| !e.validity.is_expired_at(now))
                     .map(|e| Arc::clone(&e.bundle.certified)),
                 needs_renewal && retry_ready && not_renewing,
             )
@@ -1040,7 +1164,7 @@ impl CertCache {
         let Some(entry) = state.entries.get(domain) else {
             return Ok(None);
         };
-        if !entry.validity.is_valid_at(now) {
+        if entry.validity.is_expired_at(now) {
             return Ok(None);
         }
         let should_renew = entry.validity.should_renew_at(now, min_validity)?;
@@ -1069,7 +1193,7 @@ impl CertCache {
             }
             let is_due = match state.entries.get(domain) {
                 None => true,
-                Some(entry) => entry.validity.is_expired_at(now) || now > entry.renew_at,
+                Some(entry) => entry.is_due(now),
             };
             if is_due {
                 due.push(domain.clone());
@@ -1124,11 +1248,16 @@ impl CertCache {
             if !retry_ready {
                 return Ok(());
             }
-            if let Some(entry) = state.entries.get(domain) {
-                let past_threshold = entry.validity.is_expired_at(now) || now > entry.renew_at;
-                if !past_threshold {
-                    return Ok(());
-                }
+            if state.entries.get(domain).is_some_and(|e| !e.is_due(now)) {
+                return Ok(());
+            }
+        }
+        match self.load_stored(domain).await {
+            Ok(true) if self.has_fresh(domain) => return Ok(()),
+            Ok(_) => {}
+            Err(err) => {
+                self.log_renewal_failure(domain, &err);
+                return Err(err);
             }
         }
 
@@ -1148,6 +1277,13 @@ impl CertCache {
                 Err(err)
             }
         }
+    }
+
+    /// Whether the cache has a certificate for `domain` that needs no renewal yet.
+    fn has_fresh(&self, domain: &str) -> bool {
+        let now = self.clock.now();
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.entries.get(domain).is_some_and(|e| !e.is_due(now))
     }
 
     /// Generation of the cached entry for `domain`, or `None` when no certificate is cached.
@@ -1200,7 +1336,7 @@ impl CertCache {
         &self,
         domain: &str,
         bundle: CertBundle,
-        require_currently_valid: bool,
+        require_unexpired: bool,
     ) -> Result<(), CertError> {
         let leaf = bundle
             .certified
@@ -1209,20 +1345,19 @@ impl CertCache {
             .ok_or_else(|| CertError::Acme("certificate chain is empty".into()))?;
         let validity = parse_cert_validity(leaf.as_ref())?;
         let renew_at = validity.renewal_time()?;
-        if require_currently_valid {
-            let now = self.clock.now();
-            if now < validity.not_before {
-                return Err(CertError::Acme(format!(
-                    "issued certificate for {domain} is not yet valid (notBefore {})",
-                    validity.not_before
-                )));
-            }
-            if validity.is_expired_at(now) {
-                return Err(CertError::Acme(format!(
-                    "issued certificate for {domain} is already expired (notAfter {})",
-                    validity.not_after
-                )));
-            }
+        let now = self.clock.now();
+        if require_unexpired && validity.is_expired_at(now) {
+            return Err(CertError::Acme(format!(
+                "issued certificate for {domain} is already expired (notAfter {})",
+                validity.not_after
+            )));
+        }
+        if now < validity.not_before && !self.warned_clock.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                domain = %domain,
+                not_before = %validity.not_before,
+                "the TLS certificate is not valid yet, so the clock of this host is behind; using it"
+            );
         }
 
         let should_wake = {
@@ -1325,7 +1460,11 @@ impl CertCache {
     }
 
     fn domain_lock(&self, domain: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.domain_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let locks = &self.domain_locks;
+        // Shared with the other nodes of this process that use the same folder.
+        #[cfg(feature = "acme")]
+        let locks = self.store.as_ref().map_or(locks, |s| &s.domain_locks);
+        let mut locks = locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             locks
                 .entry(domain.to_string())
@@ -1495,7 +1634,10 @@ mod tests {
         not_after: DateTime<Utc>,
         serial: u64,
     ) -> CertBundle {
-        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        // A wildcard is ordered with the name below it.
+        let names = [Some(domain), domain.strip_prefix("*.")];
+        let names: Vec<_> = names.into_iter().flatten().map(str::to_owned).collect();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
         let epoch = rcgen::date_time_ymd(1970, 1, 1);
         params.not_before = epoch + Duration::from_secs(not_before.timestamp() as u64);
         params.not_after = epoch + Duration::from_secs(not_after.timestamp() as u64);
@@ -2707,7 +2849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn not_yet_valid_replacement_is_rejected_and_old_cert_kept() {
+    async fn a_certificate_that_is_not_valid_yet_is_used() {
         struct FutureIssuer {
             clock: Arc<FakeClock>,
         }
@@ -2735,16 +2877,21 @@ mod tests {
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
 
-        // Initial issuance of a not-yet-valid cert is rejected and not cached.
-        assert!(
-            cache
-                .get_or_issue(domain, None, &future_issuer)
-                .await
-                .is_err()
+        // The clock of the host is behind that of the CA. The first certificate is used.
+        let first = cache
+            .get_or_issue(domain, None, &future_issuer)
+            .await
+            .unwrap();
+        assert_eq!(cache.status(domain), CachedCertStatus::NotYetValid);
+        assert_eq!(
+            cache.resolve_for_handshake(domain).unwrap().cert[0],
+            first.certified.cert[0]
         );
-        assert_eq!(cache.status(domain), CachedCertStatus::Missing);
 
-        // During background renewal, a not-yet-valid replacement keeps the old cert and backs off.
+        // And so is a renewed one.
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
         let good_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
         let initial = cache
             .get_or_issue(domain, None, &good_issuer)
@@ -2755,10 +2902,9 @@ mod tests {
 
         let sweep = cache.renew_due_domains(&future_issuer).await;
         assert_eq!(sweep.len(), 1);
-        assert!(sweep[0].1.is_err());
-        assert_eq!(cache.consecutive_failures(domain), 1);
-        assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
-        assert_eq!(
+        assert!(sweep[0].1.is_ok());
+        assert_eq!(cache.consecutive_failures(domain), 0);
+        assert_ne!(
             cache.resolve_for_handshake(domain).unwrap().cert[0],
             initial.certified.cert[0]
         );
@@ -2919,7 +3065,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_for_handshake_returns_none_for_expired_and_not_yet_valid() {
+    fn a_handshake_gets_no_expired_certificate() {
         let domain = "node.tail.ts.net";
         let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let clock = Arc::new(FakeClock::new(start));
@@ -2939,7 +3085,7 @@ mod tests {
             "expired certificate must not be returned for handshake"
         );
 
-        // Before not_before -> must return None.
+        // Before not_before, the clock of the host is wrong, and the peer checks with its own.
         let before_clock = Arc::new(FakeClock::new(start - TimeDelta::hours(1)));
         let before_cache = Arc::new(CertCache::with_clock(
             Arc::clone(&before_clock) as Arc<dyn CertClock>
@@ -2947,8 +3093,8 @@ mod tests {
         let future_bundle = make_bundle(domain, start, start + TimeDelta::days(90), 2);
         before_cache.insert(domain, future_bundle).unwrap();
         assert!(
-            before_cache.resolve_for_handshake(domain).is_none(),
-            "not-yet-valid certificate must not be returned for handshake"
+            before_cache.resolve_for_handshake(domain).is_some(),
+            "the clock of the host is behind"
         );
     }
 
@@ -3320,6 +3466,345 @@ mod tests {
                 .try_spawn_renewal_loop(issuer as Arc<dyn CertIssuer>)
                 .is_err()
         );
+    }
+
+    /// Restarts of a node with a folder for its certificates. Each cache here is a new start.
+    #[cfg(feature = "acme")]
+    mod stored {
+        use std::path::{Path, PathBuf};
+
+        use super::*;
+
+        const NAME: &str = "stored.tail1234.ts.net";
+
+        struct Rig {
+            dir: PathBuf,
+            clock: Arc<FakeClock>,
+            ca: FakeIssuer,
+        }
+
+        impl Rig {
+            fn new(name: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("ts-cert-restart-{name}-{}", std::process::id()));
+                drop(std::fs::remove_dir_all(&dir));
+                drop(std::fs::remove_file(&dir));
+                let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+                let clock = Arc::new(FakeClock::new(start));
+                let ca = FakeIssuer::new(clock.clone(), TimeDelta::days(90));
+                Self { dir, clock, ca }
+            }
+
+            fn start(&self) -> CertCache {
+                CertCache::with_clock(self.clock.clone()).with_dir(&self.dir)
+            }
+
+            fn file(&self) -> PathBuf {
+                self.dir.join(format!("{NAME}.pem"))
+            }
+
+            async fn get(&self, cache: &CertCache) -> Result<CertBundle, CertError> {
+                cache.get_or_issue(NAME, None, &self.ca).await
+            }
+        }
+
+        impl Drop for Rig {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.dir));
+                drop(std::fs::remove_file(&self.dir));
+            }
+        }
+
+        fn text(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_restart_orders_no_new_certificate() {
+            let rig = Rig::new("restart");
+            let first = rig.get(&rig.start()).await.unwrap();
+            for _ in 0..6 {
+                let again = rig.get(&rig.start()).await.unwrap();
+                assert_eq!(again.cert_chain_pem, first.cert_chain_pem);
+                assert_eq!(again.key_pem.trim(), first.key_pem.trim());
+                assert_eq!(again.certified.cert, first.certified.cert);
+            }
+            assert_eq!(rig.ca.calls(), 1);
+
+            // Other names have their own file.
+            let wildcard = format!("*.{NAME}");
+            for _ in 0..2 {
+                let cache = rig.start();
+                cache.get_or_issue(&wildcard, None, &rig.ca).await.unwrap();
+                assert_eq!(rig.ca.calls(), 2);
+            }
+            rig.get(&rig.start()).await.unwrap();
+            assert_eq!(rig.ca.calls(), 2);
+        }
+
+        /// A name that control does not list is refused, whatever is stored.
+        #[tokio::test]
+        async fn a_stored_certificate_of_a_withdrawn_name_is_not_used() {
+            struct Withdrawn;
+            impl CertIssuer for Withdrawn {
+                fn issue(
+                    &self,
+                    _: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    panic!("no order for a name that is not ours")
+                }
+                fn owns(&self, _: &str) -> bool {
+                    false
+                }
+            }
+            let rig = Rig::new("withdrawn");
+            rig.get(&rig.start()).await.unwrap();
+            let err = rig
+                .start()
+                .get_or_issue(NAME, None, &Withdrawn)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CertError::NotCertDomain(_)), "{err}");
+            assert!(rig.file().exists());
+        }
+
+        /// A certificate that is due but still valid is used at once, and renewed in the background.
+        #[tokio::test]
+        async fn a_stored_certificate_that_is_due_is_used_and_renewed() {
+            let rig = Rig::new("due");
+            let old = rig.get(&rig.start()).await.unwrap();
+            rig.clock.advance(TimeDelta::days(61));
+            let cache = rig.start();
+            let used = rig.get(&cache).await.unwrap();
+            assert_eq!(used.cert_chain_pem, old.cert_chain_pem);
+            assert_eq!(rig.ca.calls(), 1);
+
+            let renewed = cache.renew_due_domains(&rig.ca).await;
+            assert!(matches!(&renewed[..], [(_, Ok(()))]), "{renewed:?}");
+            assert_eq!(rig.ca.calls(), 2);
+            let after = rig.get(&rig.start()).await.unwrap();
+            assert_ne!(after.cert_chain_pem, old.cert_chain_pem);
+            assert_eq!(rig.ca.calls(), 2);
+        }
+
+        /// A file that is of no use costs one order. It stays until the new certificate is there.
+        #[tokio::test]
+        async fn a_useless_file_costs_one_order_and_stays_until_it_succeeds() {
+            for what in ["expired", "damaged", "other-name"] {
+                let rig = Rig::new(what);
+                rig.get(&rig.start()).await.unwrap();
+                match what {
+                    "expired" => rig.clock.advance(TimeDelta::days(91)),
+                    "damaged" => std::fs::write(rig.file(), &text(&rig.file())[..300]).unwrap(),
+                    _ => {
+                        let now = rig.clock.now();
+                        let end = now + TimeDelta::days(90);
+                        let other = make_bundle("b.tail1234.ts.net", now, end, 7);
+                        let pem = format!("{}{}", other.key_pem, other.cert_chain_pem);
+                        std::fs::write(rig.file(), pem).unwrap();
+                    }
+                }
+                let old = text(&rig.file());
+
+                rig.ca.set_fail(true);
+                rig.get(&rig.start()).await.unwrap_err();
+                assert_eq!(rig.ca.calls(), 2, "{what}");
+                assert_eq!(
+                    text(&rig.file()),
+                    old,
+                    "{what}: a failed order leaves the file"
+                );
+
+                rig.ca.set_fail(false);
+                rig.get(&rig.start()).await.unwrap();
+                rig.get(&rig.start()).await.unwrap();
+                assert_eq!(
+                    rig.ca.calls(),
+                    3,
+                    "{what}: one order that succeeds is enough"
+                );
+            }
+        }
+
+        /// The background loop waits after a failed order, also with a useless file on disk.
+        #[tokio::test]
+        async fn the_wait_after_a_failed_renewal_holds() {
+            let rig = Rig::new("backoff");
+            rig.get(&rig.start()).await.unwrap();
+            let cache = Arc::new(rig.start());
+            let listener: Arc<dyn CertIssuer> =
+                Arc::new(FakeIssuer::new(rig.clock.clone(), TimeDelta::days(90)));
+            let _watched = cache.resolver_for(NAME, listener).unwrap();
+            rig.clock.advance(TimeDelta::days(91));
+            rig.ca.set_fail(true);
+            for _ in 0..5 {
+                cache.renew_due_domains(&rig.ca).await;
+            }
+            assert_eq!(rig.ca.calls(), 2, "the first one and one that failed");
+            assert_eq!(cache.consecutive_failures(NAME), 1);
+        }
+
+        /// A host without a battery for its clock starts in the past. It uses its stored certificate, asks the
+        /// CA nothing and warns once. When the clock is right, there is still no order, and the renewal
+        /// comes on time.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn a_clock_that_is_behind_costs_no_order_and_delays_no_renewal() {
+            let rig = Rig::new("clock");
+            let stored = rig.get(&rig.start()).await.unwrap();
+            // A second name must not bring a second warning.
+            let wildcard = format!("*.{NAME}");
+            let first = rig.start();
+            first.get_or_issue(&wildcard, None, &rig.ca).await.unwrap();
+            let right = rig.clock.now();
+            rig.clock.set_wall(TimeDelta::days(-20_000));
+
+            let cache = Arc::new(rig.start());
+            let ours: Arc<dyn CertIssuer> =
+                Arc::new(FakeIssuer::new(rig.clock.clone(), TimeDelta::days(90)));
+            let listener = cache.resolver_for(NAME, ours).unwrap();
+            for _ in 0..3 {
+                let used = rig.get(&cache).await.unwrap();
+                assert_eq!(used.cert_chain_pem, stored.cert_chain_pem);
+                cache.get_or_issue(&wildcard, None, &rig.ca).await.unwrap();
+                assert!(cache.resolve_for_handshake(NAME).is_some());
+                assert!(cache.renew_due_domains(&rig.ca).await.is_empty());
+            }
+            assert!(cache.next_wakeup_delay().unwrap() <= CERT_REFRESH_INTERVAL);
+            logs_assert(|lines| {
+                let warned = |l: &&&str| l.contains("the clock of this host is behind");
+                match lines.iter().filter(warned).count() {
+                    1 => Ok(()),
+                    n => Err(format!("{n} warnings")),
+                }
+            });
+
+            rig.clock.set_wall(right - rig.clock.now());
+            rig.get(&cache).await.unwrap();
+            assert_eq!(rig.ca.calls(), 2);
+
+            rig.clock
+                .advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+            let renewed = cache.renew_due_domains(&rig.ca).await;
+            assert!(matches!(&renewed[..], [(_, Ok(()))]), "{renewed:?}");
+            assert_eq!(rig.ca.calls(), 3);
+            drop(listener);
+        }
+
+        /// A first certificate that is ordered while the clock is behind is used and stored: one order.
+        #[tokio::test]
+        async fn a_first_order_with_a_clock_that_is_behind_is_the_only_one() {
+            let rig = Rig::new("clock-first");
+            struct RealTime<'a>(&'a FakeIssuer, DateTime<Utc>);
+            impl CertIssuer for RealTime<'_> {
+                fn issue(
+                    &self,
+                    domain: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    self.0.calls.fetch_add(1, Ordering::SeqCst);
+                    let bundle = make_bundle(domain, self.1, self.1 + TimeDelta::days(90), 1);
+                    Box::pin(async move { Ok(bundle) })
+                }
+            }
+            let ca = RealTime(&rig.ca, rig.clock.now() + TimeDelta::days(30));
+            for _ in 0..3 {
+                let cache = rig.start();
+                cache.get_or_issue(NAME, None, &ca).await.unwrap();
+                cache.get_or_issue(NAME, None, &ca).await.unwrap();
+            }
+            rig.clock.advance(TimeDelta::days(31));
+            rig.start().get_or_issue(NAME, None, &ca).await.unwrap();
+            assert_eq!(rig.ca.calls(), 1);
+        }
+
+        /// No order while the file cannot be used safely.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_file_that_cannot_be_read_stops_the_order() {
+            let rig = Rig::new("link");
+            rig.get(&rig.start()).await.unwrap();
+            let elsewhere = rig.dir.join("elsewhere");
+            std::fs::rename(rig.file(), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, rig.file()).unwrap();
+            for _ in 0..3 {
+                let err = rig.get(&rig.start()).await.unwrap_err();
+                assert!(matches!(err, CertError::Io(_)), "{err}");
+            }
+            assert_eq!(rig.ca.calls(), 1);
+        }
+
+        /// Two nodes of one process with the same folder, and two callers of each, place one order.
+        #[tokio::test]
+        async fn callers_at_once_place_one_order() {
+            let rig = Rig::new("at-once");
+            let (a, b) = (rig.start(), rig.start());
+            let got = tokio::join!(rig.get(&a), rig.get(&a), rig.get(&b), rig.get(&b));
+            let chain = got.0.unwrap().cert_chain_pem;
+            for other in [got.1, got.2, got.3] {
+                assert_eq!(other.unwrap().cert_chain_pem, chain);
+            }
+            assert_eq!(rig.ca.calls(), 1);
+        }
+
+        /// A certificate that cannot be stored is used all the same.
+        #[tokio::test]
+        async fn a_certificate_that_cannot_be_stored_is_used() {
+            let rig = Rig::new("full");
+            std::fs::create_dir_all(rig.dir.parent().unwrap()).unwrap();
+            let cache = rig.start();
+            // The folder can be read when the order starts, and is a file when it ends.
+            struct Breaks<'a>(&'a Rig);
+            impl CertIssuer for Breaks<'_> {
+                fn issue(
+                    &self,
+                    domain: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    std::fs::write(&self.0.dir, "not a folder").unwrap();
+                    self.0.ca.issue(domain)
+                }
+            }
+            let ca = Breaks(&rig);
+            let first = cache.get_or_issue(NAME, None, &ca).await.unwrap();
+            let again = cache.get_or_issue(NAME, None, &ca).await.unwrap();
+            assert_eq!(again.cert_chain_pem, first.cert_chain_pem);
+            assert_eq!(rig.ca.calls(), 1);
+        }
+
+        /// A cache without a folder has one account key for all its orders too.
+        #[tokio::test]
+        async fn a_cache_without_a_folder_keeps_one_account_key() {
+            let cache = CertCache::new();
+            let first = cache.account_key().await.unwrap().public_xy();
+            assert_eq!(cache.account_key().await.unwrap().public_xy(), first);
+        }
+
+        /// A key never gets into an error or a log line.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn no_error_or_log_line_has_a_part_of_a_key() {
+            let rig = Rig::new("secret");
+            let bundle = rig.get(&rig.start()).await.unwrap();
+            // A header in the middle of the base64 is what a parser likes to quote.
+            let secret = bundle.key_pem.lines().nth(1).unwrap().to_owned();
+            let account = rig.dir.join("acme-account.key.pem");
+            let broken = format!(
+                "-----BEGIN PRIVATE KEY----{secret}\n{}",
+                bundle.cert_chain_pem
+            );
+            std::fs::write(rig.file(), &broken).unwrap();
+            std::fs::write(&account, &broken).unwrap();
+            rig.ca.set_fail(true);
+            let cache = rig.start();
+            let err = rig.get(&cache).await.unwrap_err();
+            cache.account_key().await.unwrap();
+            assert!(!format!("{err} {err:?} {cache:?}").contains(&secret));
+            assert!(logs_contain("cannot be used"), "the stored certificate");
+            assert!(logs_contain("is damaged"), "the account key");
+            assert!(!logs_contain(&secret));
+        }
     }
 
     /// An issuer whose CA refuses the first order with a rate limit.

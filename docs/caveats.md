@@ -20,9 +20,6 @@ important considerations:
   Disco, with `CallMeMaybe` hole-punching over DERP), and traffic falls back to DERP relays when no
   direct path is available. Symmetric-NAT birthday-paradox hole-punching is not yet implemented,
   so behind some NATs a flow stays relayed through DERP, which caps its throughput.
-- TLS certificates from Let's Encrypt are kept in memory only, so each new start that needs one orders a
-  new one. Let's Encrypt gives
-  [5 certificates per 7 days](https://letsencrypt.org/docs/rate-limits/) for the same names.
 - The `TS_RS_EXPERIMENT` environment variable is required to be set to `this_is_unstable_software`
   for all code linked against `tailscale-rs`; this includes Rust, C, Elixir, and Python code. I'll
   remove this requirement after a third-party code/cryptography audit and any necessary fixes.

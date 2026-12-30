@@ -471,6 +471,27 @@ pub struct Config {
     #[serde(default)]
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 
+    /// Folder for the TLS certificates and the ACME account key of this node (`acme` feature), or `None`
+    /// (the default) to keep them in memory only. Go uses `<state root>/certs`.
+    ///
+    /// Without it, each new start that needs a certificate orders a new one, and Let's Encrypt gives
+    /// [5 per 7 days](https://letsencrypt.org/docs/rate-limits/) for the same names. The start that is over
+    /// the limit gets none, for up to 34 hours.
+    ///
+    /// The folder is made with the first certificate, mode `0700` on Unix. Each name has one file
+    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. Both
+    /// have mode `0600`. On Windows only the current user and Administrators can reach them. A file that
+    /// others can reach is made private and used. A link, or a file of another user, is an error, and no
+    /// certificate is ordered then.
+    ///
+    /// Nothing deletes these files. If the node gets another name, the private key of the old name stays on
+    /// disk. Several nodes can share a folder. Two processes that need the same new certificate at the same
+    /// time can both order one.
+    ///
+    /// A [`cert_cache`](Self::cert_cache) that is set already keeps its own folder.
+    #[serde(default)]
+    pub cert_dir: Option<std::path::PathBuf>,
+
     /// Optional receive-only TCP buffer size in bytes for the application and forwarding
     /// netstacks. A positive value overrides the receive half of [`Self::tcp_buffer_size`]
     /// up to 8 MiB. `None` and zero inherit the shared size.
@@ -1223,6 +1244,7 @@ impl Default for Config {
             peerapi_port: None,
             taildrop_dir: None,
             netmap_cache_dir: None,
+            cert_dir: None,
             tcp_receive_buffer_size: None,
             tcp_buffer_size: None,
             forward_memory: None,

@@ -31,6 +31,8 @@ pub mod acme;
 mod cert;
 #[cfg(feature = "async_tokio")]
 mod cert_cache;
+#[cfg(feature = "acme")]
+mod cert_store;
 mod client_version;
 mod config;
 #[cfg(feature = "async_tokio")]
@@ -45,6 +47,10 @@ mod map_request_builder;
 mod net_facets;
 mod node;
 mod pinger;
+// For the key file in the `tailscale` crate too.
+#[cfg(feature = "async_tokio")]
+#[doc(hidden)]
+pub mod private_file;
 mod rate_limit;
 #[cfg(feature = "async_tokio")]
 mod serve;

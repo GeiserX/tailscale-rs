@@ -7,7 +7,7 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ### What you change in your code
 
-- `Config` has the new fields `tailnet` and `program`, in `tailscale` and in `ts_control`. Add
+- `Config` has the new fields `tailnet`, `program` and `cert_dir`, in `tailscale` and in `ts_control`. Add
   `..Default::default()` where you build one with all its fields.
 - A program that sets `auto_update_apply` must also set `ProgramInfo::can_update` in `Config::program`, or
   control no longer hears that the node allows updates. Set it only if your program can update itself.
@@ -17,6 +17,10 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   Windows, and `distro` can name a system such as `synology` or, on Windows, `Server`.
 - `tsnet::Server` has the new field `tailnet`, and `tsnet::Error` the new variants `WrongTailnet` and
   `UnknownTailnet`. If your own `StateStore` encrypts what it writes, implement `is_encrypted`.
+- With the `acme` feature, set `Config::cert_dir` to a folder that stays. Otherwise each new start that needs a
+  TLS certificate still orders a new one, and Let's Encrypt gives 5 per 7 days for the same names.
+  `tsnet::Server` sets it to `<dir>/certs` if `Server::dir` is set. The first start with the folder orders one
+  more certificate. Private keys of old names stay in the folder.
 
 ### Data that the node sends to the control server
 

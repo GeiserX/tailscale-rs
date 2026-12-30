@@ -302,7 +302,13 @@ impl kameo::Actor for ControlRunner {
         let cert_cache = params
             .config
             .cert_cache
-            .get_or_insert_with(|| Arc::new(ts_control::CertCache::new()))
+            .get_or_insert_with(|| {
+                let cache = ts_control::CertCache::new();
+                Arc::new(match &params.config.cert_dir {
+                    Some(dir) => cache.with_dir(dir),
+                    None => cache,
+                })
+            })
             .clone();
         // The Tailnet-Lock chain is opened and verified on its own, before the cached netmap is
         // replayed and before control answers, as Go opens a profile's authority apart from its
@@ -1952,11 +1958,9 @@ mod msg_impl {
         /// publishing the DNS-01 challenge TXT through the node's `POST /machine/set-dns` RPC.
         ///
         /// The account key is loaded from [`ts_keys::NodeState::acme_account_key`] (PKCS#8 DER) when
-        /// present, so the same ACME account persists across renewals; otherwise an ephemeral key is
-        /// generated for this call only (a fresh ACME account each issuance — acceptable for v1; LE
-        /// allows it). Persisting a generated key back into the key file is the embedder's job (no
-        /// write-back path here). SaaS-only: against a self-hosted control plane the set-dns
-        /// publish 501s.
+        /// present, so the same ACME account persists across renewals; otherwise it is the key of the
+        /// certificate cache, which stays on disk in [`ts_control::Config::cert_dir`]. SaaS-only:
+        /// against a self-hosted control plane the set-dns publish 501s.
         #[message(ctx)]
         pub fn get_certificate(
             &self,
@@ -2211,8 +2215,9 @@ impl ts_control::CertIssuer for AcmeSetDnsIssuer {
 /// ACME order, two consumers).
 ///
 /// Reuses the persisted [`ts_keys::NodeState::acme_account_key`] (PKCS#8 DER) when present so the
-/// same Let's Encrypt account survives renewals; otherwise generates an ephemeral per-call key
-/// (logged at debug — a new ACME account each issuance, with no write-back). Always targets Let's
+/// same Let's Encrypt account survives renewals; otherwise takes the key of the certificate cache
+/// ([`ts_control::CertCache::account_key`]), which is in [`ts_control::Config::cert_dir`] if that is
+/// set. It is not copied from one place to the other. Always targets Let's
 /// Encrypt production ([`ts_control::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY`]). Never logs the leaf
 /// private key.
 #[cfg(feature = "acme")]
@@ -2221,15 +2226,11 @@ async fn issue_cert_pair_inner(
     keys: &ts_keys::NodeState,
     name: &str,
 ) -> Result<ts_control::acme::IssuedCert, ts_control::CertError> {
-    let account_key = match keys.acme_account_key.as_deref() {
-        Some(der) => ts_control::acme::AcmeAccountKey::from_pkcs8(der)?,
-        None => {
-            tracing::debug!(
-                "no persisted ACME account key in key state; generating an ephemeral per-call key \
-                 (a new ACME account this issuance — not persisted back)"
-            );
-            ts_control::acme::AcmeAccountKey::generate()?.0
-        }
+    let account_key = match (keys.acme_account_key.as_deref(), &config.cert_cache) {
+        (Some(der), _) => ts_control::acme::AcmeAccountKey::from_pkcs8(der)?,
+        (None, Some(cache)) => cache.account_key().await?,
+        // Not in a running node: its control runner sets the cache.
+        (None, None) => ts_control::acme::AcmeAccountKey::generate()?.0,
     };
     let directory = ts_control::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
         .parse()

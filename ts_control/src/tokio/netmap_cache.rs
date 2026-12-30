@@ -760,9 +760,7 @@ fn ensure_private(path: &Path, meta: &std::fs::Metadata, kind: Entry) -> std::io
     {
         use std::os::unix::fs::MetadataExt as _;
 
-        // SAFETY: `geteuid` cannot fail, takes no arguments and touches no memory.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
+        if meta.uid() != crate::private_file::effective_uid() {
             return Err(refused(path, "owned by another user"));
         }
         if meta.mode() & 0o077 != 0 {
