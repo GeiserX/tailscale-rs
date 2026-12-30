@@ -25,7 +25,8 @@ release-please ── creates the GitHub Release + pushes tag vX.Y.Z
 release.yml ── publishes all 43 geiserx_* crates to crates.io via OIDC
                 trusted publishing (no stored token), driving
                 scripts/publish-crates.sh (leaf-first order, resumes past
-                already-published crates, self-heals through the 429 rate limit).
+                already-published crates, waits out the 429 rate limit, and tries an
+                upload again after a server error or a broken connection).
                 release-binaries.yml separately attaches the C-library artifacts.
 ```
 

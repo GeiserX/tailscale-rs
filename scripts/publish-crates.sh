@@ -146,6 +146,12 @@ i=0
 # (each attempt waits INDEX_WAIT seconds). 12 × 20s = 4 min, comfortably longer than any observed lag.
 INDEX_MAX_RETRIES=12
 INDEX_WAIT=20
+# Waits in seconds before each new try of a crate after a 5xx answer from crates.io or a broken
+# connection. 0.72.0 stopped at crate 32 of 46 because one upload got a 500.
+SERVER_WAITS=(10 20 40 80)
+# How cargo reports them: a status, or the number of a curl error for DNS, connect, timeout, TLS,
+# send, receive, an empty or cut answer, or HTTP/2.
+SERVER_ERROR='\(status 5[0-9][0-9]|got 5[0-9][0-9]$|^ *\[(5|6|7|16|18|28|35|52|55|56|92)\] '
 
 # A crate that is not on crates.io yet cannot be created through trusted publishing, which only
 # covers crates that already exist. NEW_CRATE_TOKEN (repo secret CRATES_IO_NEW_CRATE_TOKEN, scopes
@@ -156,12 +162,13 @@ INDEX_WAIT=20
 CRATES_API=https://crates.io/api/v1
 UA="geiserx tailscale-rs release (github.com/GeiserX/tailscale-rs)"
 REPO_SLUG="${GITHUB_REPOSITORY:-GeiserX/tailscale-rs}"
-crate_exists() { [ "$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" "$CRATES_API/crates/$1")" = 200 ]; }
+# The HTTP status of an API path, or 000 without an answer.
+api_status() { curl -s -o /dev/null -w '%{http_code}' -A "$UA" "$CRATES_API/$1" || true; }
 ensure_trusted_publisher() {
   local crate=$1 n body
   [ -n "$DRY" ] && return 0
   [ -z "${NEW_CRATE_TOKEN:-}" ] && return 0
-  n=$(curl -s -A "$UA" -H "Authorization: $NEW_CRATE_TOKEN" \
+  n=$(curl -s --retry 5 --retry-all-errors -A "$UA" -H "Authorization: $NEW_CRATE_TOKEN" \
     "$CRATES_API/trusted_publishing/github_configs?crate=$crate" | jq '.github_configs | length')
   [ "${n:-0}" -gt 0 ] && return 0
   body=$(jq -n --arg c "$crate" --arg o "${REPO_SLUG%%/*}" --arg r "${REPO_SLUG#*/}" \
@@ -180,8 +187,10 @@ for crate in "${CRATES[@]}"; do
   echo ""
   echo "==== [$i/$total] $crate ===="
   index_retries=0
+  server_retries=0
   token="${CARGO_REGISTRY_TOKEN:-}"
-  if [ -z "$DRY" ] && ! crate_exists "$crate"; then
+  # Only a 404 means a new crate: a 5xx says nothing about it.
+  if [ -z "$DRY" ] && [ "$(api_status "crates/$crate")" = 404 ]; then
     if [ -z "${NEW_CRATE_TOKEN:-}" ]; then
       echo "ERROR: $crate is not on crates.io yet; its first upload needs NEW_CRATE_TOKEN." >&2
       exit 1
@@ -190,6 +199,13 @@ for crate in "${CRATES[@]}"; do
     token="$NEW_CRATE_TOKEN"
   fi
   while :; do
+    # After a 5xx the upload may have worked all the same.
+    if [ -z "$DRY" ] && { [ "${SKIP_PUBLISHED:-}" = "1" ] || [ "$server_retries" -gt 0 ]; } \
+      && [ "$(api_status "crates/$crate/$WS_VERSION")" = 200 ]; then
+      echo "   already on crates.io, skipping."
+      ensure_trusted_publisher "$crate"
+      break
+    fi
     # Capture the single publish attempt's combined output so we can branch on the failure reason.
     # `--allow-dirty`: publishing crate N updates `Cargo.lock` (recording each just-published dep's
     # version), which dirties the working tree and would make crate N+1's publish-verify abort with
@@ -204,7 +220,7 @@ for crate in "${CRATES[@]}"; do
       echo "   published; settling before next crate ..."
       sleep 15
       break
-    elif [ "${SKIP_PUBLISHED:-}" = "1" ] && printf '%s' "$out" | grep -qiE "already (exists|uploaded)"; then
+    elif { [ "${SKIP_PUBLISHED:-}" = "1" ] || [ "$server_retries" -gt 0 ]; } && printf '%s' "$out" | grep -qiE "already (exists|uploaded)"; then
       echo "   already on crates.io, skipping."
       ensure_trusted_publisher "$crate"
       break
@@ -236,6 +252,12 @@ for crate in "${CRATES[@]}"; do
       echo "   a just-published workspace dep isn't on the crates.io index yet (propagation lag); refreshing index, waiting ${INDEX_WAIT}s, then retrying $crate (attempt ${index_retries}/${INDEX_MAX_RETRIES}) ..."
       cargo update -p "$crate" >/dev/null 2>&1 || true
       sleep "$INDEX_WAIT"
+      # loop retries the same crate
+    elif [ "$server_retries" -lt "${#SERVER_WAITS[@]}" ] && grep -qE "$SERVER_ERROR" <<<"$out"; then
+      wait_s=${SERVER_WAITS[$server_retries]}
+      server_retries=$((server_retries + 1))
+      echo "   crates.io gave a server error or the connection broke. Waiting ${wait_s}s, then trying $crate again (${server_retries}/${#SERVER_WAITS[@]}) ..."
+      sleep "$wait_s"
       # loop retries the same crate
     else
       echo "ERROR: publishing $crate failed (rc=$rc). Stopping. Fix and re-run." >&2
