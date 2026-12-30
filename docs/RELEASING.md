@@ -46,6 +46,11 @@ from `main` and removes the consumed files in the same PR. The historical `## Un
 log stays above the version sections. To correct a fragment, change it on `main` through
 a PR and let the workflow refresh the release branch. Wait for that final head before merging.
 
+After a PR that landed as a merge commit, compare the summaries with
+`git log --no-merges <last tag>..main`. Such commits keep their old dates, and release-please skips those
+that are older than the last release commit. Their entries are then missing. If a skipped commit is marked
+as breaking, the version can be wrong too.
+
 Release-please uses its PR description to detect new commits. Leave that description
 alone. After the tag is created and publishing is dispatched, the workflow copies the
 tagged version section to the GitHub Release when it includes fragments. A release
