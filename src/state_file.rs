@@ -1,10 +1,11 @@
 //! Crash-safe, owner-only files for persisted node state: the analog of Go's
 //! `atomicfile.WriteFile` and `paths.MkStateDir`.
 
-use std::{
-    io::{self, Write as _},
-    path::{Path, PathBuf},
-};
+use std::{io, path::Path};
+
+pub(crate) use ts_control::private_file::write_atomic;
+#[cfg(windows)]
+use ts_control::private_file::{first_warning, parent_dir};
 
 /// Create the state directory `dir`, and any missing parent, with mode `0700` on Unix (Go
 /// `paths.MkStateDir`).
@@ -16,20 +17,7 @@ use std::{
 /// A directory that this creates on Windows gets that access list whatever its name is. In Go it does
 /// not.
 pub(crate) fn mk_state_dir(dir: &Path) -> io::Result<()> {
-    // A drive can refuse access lists. Then the folder is made without one, and `create_temp` warns.
-    #[cfg(windows)]
-    ts_control::windows_acl::create_dir_all(dir).or_else(|_| std::fs::create_dir_all(dir))?;
-    #[cfg(not(windows))]
-    {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder.create(dir)?;
-    }
+    ts_control::private_file::create_dir_all(dir)?;
 
     #[cfg(any(unix, windows))]
     ensure_state_dir_perms(dir)?;
@@ -99,7 +87,11 @@ pub(crate) fn restrict_existing_key_file(path: &Path) {
         );
     }
 
-    let warn = |why: &dyn std::fmt::Display| warn_not_private(path, why);
+    let warn = |why: &dyn std::fmt::Display| {
+        if first_warning(path) {
+            tracing::warn!(path = %path.display(), error = %why, "cannot keep the key file from other users");
+        }
+    };
     let file = match acl::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
@@ -125,122 +117,10 @@ pub(crate) fn restrict_existing_key_file(path: &Path) {
     }
 }
 
-/// Warn, once for each path, that others can perhaps reach the key file at `path`.
-#[cfg(windows)]
-fn warn_not_private(path: &Path, why: &dyn std::fmt::Display) {
-    if ts_control::windows_acl::first_time(path, "key file") {
-        tracing::warn!(path = %path.display(), error = %why, "cannot keep the key file from other users");
-    }
-}
-
-/// Replace the file at `path` with `data` so that a crash at any point leaves either the old file or
-/// the new one, never a truncated mix (Go `atomicfile.WriteFile`).
-///
-/// The data goes to a temporary file in the same directory, made owner-only (`0600` on Unix, a private
-/// access list on Windows, which the rename keeps) before any byte is written, synced to disk, then
-/// renamed over `path`. A `path` that exists but is not a regular file is refused. On Unix we sync the
-/// directory after renaming. If that sync fails, the replacement is already visible but its
-/// durability is uncertain.
-pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Ok(meta) = std::fs::metadata(path)
-        && !meta.is_file()
-    {
-        return Err(io::Error::other(format!(
-            "{} already exists and is not a regular file",
-            path.display()
-        )));
-    }
-
-    #[cfg(unix)]
-    let dir = std::fs::File::open(parent_dir(path))?;
-    let (tmp, file) = create_temp(path)?;
-    if let Err(err) = fill_and_rename(file, &tmp, path, data) {
-        drop(std::fs::remove_file(&tmp));
-        return Err(err);
-    }
-    // Syncing the data alone does not persist the new directory entry.
-    #[cfg(unix)]
-    dir.sync_all()?;
-    Ok(())
-}
-
-fn fill_and_rename(
-    mut file: std::fs::File,
-    tmp: &Path,
-    path: &Path,
-    data: &[u8],
-) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, path)
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
-/// Create a new, empty temporary file next to `path`, named `<name>.tmp<random>` like Go's
-/// `os.CreateTemp(dir, name+".tmp")`. Exclusive creation, so it can never open a file or symlink
-/// that is already there.
-fn create_temp(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
-    let name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} has no file name", path.display()),
-        )
-    })?;
-    let dir = parent_dir(path);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-
-    // Go gives up after 10000 name collisions; so do we.
-    for _ in 0..10_000 {
-        let mut tmp_name = name.to_os_string();
-        tmp_name.push(format!(".tmp{}", rand::random::<u32>()));
-        let tmp = dir.join(tmp_name);
-        #[cfg(windows)]
-        let made = ts_control::windows_acl::create_new_file(&tmp).or_else(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound => Err(e),
-            // For example a network share that takes no access list.
-            _ => opts.open(&tmp),
-        });
-        // A drive without access lists can ignore the list and make the file all the same.
-        #[cfg(windows)]
-        if let Ok(file) = &made
-            && let Err(e) = ts_control::windows_acl::ensure_private(file)
-        {
-            warn_not_private(path, &e);
-        }
-        #[cfg(not(windows))]
-        let made = opts.open(&tmp);
-        match made {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("no free temporary file name next to {}", path.display()),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -421,7 +301,7 @@ mod tests {
         std::fs::write(&neighbour, b"shared").unwrap();
 
         // The temporary file already, while it is empty.
-        let (tmp, file) = create_temp(&key).unwrap();
+        let (tmp, file) = ts_control::private_file::create_temp(&key).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 0);
         drop(file);
         assert_private(&tmp);

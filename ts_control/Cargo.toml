@@ -87,6 +87,8 @@ rand = { workspace = true, optional = true }
 # builds the finalize CSR.
 base64 = { workspace = true, optional = true }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"], optional = true }
+# Wipes the stored keys from memory. Already in the graph through `ts_keys`.
+zeroize = { workspace = true, features = ["alloc"], optional = true }
 
 # Unix-only: `uname(2)` for the `Hostinfo` OS-version + machine fields (Go fills these from
 # `unameMachine` / the kernel release). `std` does not expose `uname`, so it comes from `libc`.
@@ -164,7 +166,7 @@ identity-federation = []
 # publishes the DNS-01 challenge TXT. Off by default and SaaS-only: a self-hosted control plane typically returns HTTP 501
 # for `set-dns`, so issuance is non-functional there (built for full tsnet parity, like WIF). Pulls
 # `ring`/`base64`/`rcgen` (all ring-only — no aws-lc-rs). Requires `async_tokio` for the Noise RPC.
-acme = ["async_tokio", "dep:base64", "dep:rcgen"]
+acme = ["async_tokio", "dep:base64", "dep:rcgen", "dep:zeroize"]
 
 [lints]
 workspace = true

@@ -577,6 +577,25 @@ pub struct Config {
     /// `tsnet::Server::dir` fills this in as `<dir>/netmap-cache`.
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 
+    /// Folder for the TLS certificates and the ACME account key of this node (`acme` feature), or `None`
+    /// (the default) to keep them in memory only. Go uses `<state root>/certs`.
+    ///
+    /// Without it, each new start that needs a certificate orders a new one, and Let's Encrypt gives
+    /// [5 per 7 days](https://letsencrypt.org/docs/rate-limits/) for the same names. The start that is over
+    /// the limit gets none, for up to 34 hours.
+    ///
+    /// The folder is made with the first certificate, mode `0700` on Unix. Each name has one file
+    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. Both
+    /// have mode `0600`. On Windows only the current user and Administrators can reach them. A file that
+    /// others can reach is made private and used. A link, or a file of another user, is an error, and no
+    /// certificate is ordered then.
+    ///
+    /// Nothing deletes these files. If the node gets another name, the private key of the old name stays on
+    /// disk. Several nodes can share a folder. Two processes that need the same new certificate at the same
+    /// time can both order one.
+    /// `tsnet::Server::dir` fills this in as `<dir>/certs`.
+    pub cert_dir: Option<std::path::PathBuf>,
+
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
     /// the registration auth key. If it is an OAuth client secret (prefix `tskey-client-`) and the
     /// `identity-federation` feature is enabled, it is exchanged for an auth key before registration.
@@ -847,6 +866,7 @@ impl From<&Config> for ts_control::Config {
             peerapi_port: value.peerapi_port,
             taildrop_dir: value.taildrop_dir.clone(),
             netmap_cache_dir: value.netmap_cache_dir.clone(),
+            cert_dir: value.cert_dir.clone(),
             enable_ipv6: value.enable_ipv6,
             network_monitor: value.network_monitor,
             wireguard_listen_port: value.wireguard_listen_port,
@@ -936,6 +956,7 @@ impl Default for Config {
             c2n_local_api: None,
             taildrop_dir: None,
             netmap_cache_dir: None,
+            cert_dir: None,
             auth_key: None,
             client_id: None,
             client_secret: None,

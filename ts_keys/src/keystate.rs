@@ -40,8 +40,8 @@ pub struct PersistState {
 
     /// The persisted ACME account key (PKCS#8 DER of an ECDSA P-256 key), or `None` if no ACME
     /// account has been provisioned for this node. The `acme` cert-issuance path loads this to keep
-    /// the same Let's Encrypt account identity across renewals; absent, the runtime generates an
-    /// ephemeral per-call key (a new ACME account each issuance). `#[serde(default)]` so key files
+    /// the same Let's Encrypt account identity across renewals; absent, the runtime makes one and
+    /// keeps it in the certificate folder, or in memory without one. `#[serde(default)]` so key files
     /// written before this field load as `None` (mirrors [`old_node_key`](PersistState::old_node_key)).
     ///
     /// Wrapped in [`Zeroizing`](zeroize::Zeroizing) so the DER private-key bytes are wiped from

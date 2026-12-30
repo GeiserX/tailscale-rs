@@ -166,7 +166,7 @@ impl AcmeAccountKey {
 
     /// The uncompressed SEC1 public point (`0x04 || X || Y`, 65 bytes), split into the JWK `x`/`y`
     /// base64url-unpadded coordinates.
-    fn public_xy(&self) -> (String, String) {
+    pub(crate) fn public_xy(&self) -> (String, String) {
         let pubkey = self.key_pair.public_key().as_ref();
         // SEC1 uncompressed: byte 0 is 0x04, then 32-byte X, then 32-byte Y.
         let x = b64u(&pubkey[1..33]);

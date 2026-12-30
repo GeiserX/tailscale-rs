@@ -135,6 +135,10 @@ pub const STATE_KEY: &str = "_tailscale-rs/persist";
 /// dropping the cache — which control can ask for at any time — cannot reach the node's keys.
 pub const NETMAP_CACHE_DIR: &str = "netmap-cache";
 
+/// Subdirectory of [`Server::dir`] for the TLS certificates and the ACME account key, as in Go
+/// ([`Config::cert_dir`](crate::Config::cert_dir)).
+pub const CERT_DIR: &str = "certs";
+
 /// A pluggable key/value state store — the Rust analog of Go's `ipn.StateStore`
 /// ([`Server::store`]).
 ///
@@ -1342,6 +1346,10 @@ impl Server {
             config.netmap_cache_dir = Some(match &dest {
                 Some(KeyDest::File(path, _)) => path.with_file_name(NETMAP_CACHE_DIR),
                 _ => std::path::absolute(dir.join(NETMAP_CACHE_DIR)).map_err(Error::Store)?,
+            });
+            config.cert_dir = Some(match &dest {
+                Some(KeyDest::File(path, _)) => path.with_file_name(CERT_DIR),
+                _ => std::path::absolute(dir.join(CERT_DIR)).map_err(Error::Store)?,
             });
         }
 
@@ -3735,8 +3743,14 @@ mod tests {
             "configuring the cache must not create it: nothing is written until control grants \
              the attribute"
         );
+        assert_eq!(cfg.cert_dir, Some(dir.join(CERT_DIR)));
+        assert!(
+            !dir.join(CERT_DIR).exists(),
+            "made with the first certificate"
+        );
 
         let cfg = Server::new().build_config().await.unwrap();
+        assert_eq!(cfg.cert_dir, None);
         assert_eq!(
             cfg.netmap_cache_dir, None,
             "with no Dir there is no storage, so no netmap is ever cached"
@@ -5843,6 +5857,7 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                 cfg.netmap_cache_dir,
                 Some(root.join("profile").join(NETMAP_CACHE_DIR))
             );
+            assert_eq!(cfg.cert_dir, Some(root.join("profile").join(CERT_DIR)));
             assert!(root.join("profile").join(STATE_FILE).exists());
             std::env::set_current_dir(&root).unwrap();
 
@@ -5853,6 +5868,7 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                 cfg.netmap_cache_dir,
                 Some(root.join("separate").join(NETMAP_CACHE_DIR))
             );
+            assert_eq!(cfg.cert_dir, Some(root.join("separate").join(CERT_DIR)));
             let boot = cfg.key_state;
             let (tx, rx) = watch::channel(boot.clone());
             let writer = srv
