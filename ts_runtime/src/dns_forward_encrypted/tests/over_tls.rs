@@ -34,6 +34,9 @@ use super::{
 
 const DIR: &str = "TS_RS_TEST_DOH_DIR";
 
+/// Where a proxy of a test finds the server, which has a certificate for this address too.
+const BEHIND_PROXY: &str = "203.0.113.7";
+
 /// Whether this is the process with the test's root. If not, run the test `name` in one.
 fn in_child(name: &str) -> bool {
     if std::env::var_os(DIR).is_some() {
@@ -44,7 +47,8 @@ fn in_child(name: &str) -> bool {
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca = ca.self_signed(&ca_key).unwrap();
     let key = rcgen::KeyPair::generate().unwrap();
-    let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    let names = ["127.0.0.1", BEHIND_PROXY].map(str::to_owned);
+    let leaf = rcgen::CertificateParams::new(names).unwrap();
     let leaf = leaf.signed_by(&key, &ca, &ca_key).unwrap();
 
     let dir = std::env::temp_dir().join(format!("ts-doh-{}-{name}", std::process::id()));
@@ -258,7 +262,10 @@ async fn respond(req: Request<Incoming>, reply: Reply) -> Response<Full<Bytes>> 
     if req.version() == Version::HTTP_2 {
         assert_eq!(req.uri().scheme_str(), Some("https"));
         let authority = req.uri().authority().unwrap();
-        assert!(authority.as_str().starts_with("127.0.0.1:"), "{authority}");
+        assert!(
+            ["127.0.0.1", BEHIND_PROXY].contains(&authority.host()),
+            "{authority}"
+        );
         assert!(!req.headers().contains_key("host"));
     }
     let query = req.into_body().collect().await.unwrap().to_bytes();
@@ -286,6 +293,55 @@ async fn respond(req: Request<Incoming>, reply: Reply) -> Response<Full<Bytes>> 
 async fn ask(up: &EncryptedUpstream, plan: &LivePlan) -> Result<Vec<u8>, EncryptedAttemptError> {
     let (answer, _) = ask_encrypted_upstream_with(None, up, &a_query(), plan).await?;
     Ok(answer)
+}
+
+/// A peer's question gets its answer through the exit proxy, and the next one uses the same tunnel.
+#[tokio::test]
+async fn an_exit_proxy_carries_the_questions_of_peers() {
+    if !in_child("an_exit_proxy_carries_the_questions_of_peers") {
+        return;
+    }
+    let server = Server::start(&["h2"]).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dialer = super::proxy_at(proxy.local_addr().unwrap());
+    let mut tasks = JoinSet::new();
+    let to = server.addr;
+    tasks.spawn(async move {
+        loop {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.unwrap());
+            }
+            let connect = format!("CONNECT {BEHIND_PROXY}:443 HTTP/1.1\r\n");
+            assert!(head.starts_with(connect.as_bytes()));
+            client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+            tokio::spawn(async move {
+                drop(tokio::io::copy_bidirectional(&mut client, &mut server).await);
+            });
+        }
+    });
+    let resolver = super::doh_resolver(&format!("https://{BEHIND_PROXY}/dns-query"), Vec::new());
+    let own = Arc::new(DnsView {
+        accept_dns: true,
+        ..DnsView::default()
+    });
+    let view = own.for_peers(Some(&dialer));
+    let (scheduled, _) = plan_scheduled_upstreams(Some(&view), std::slice::from_ref(&resolver));
+    let UpstreamTarget::Encrypted(up) = &scheduled[0].target else {
+        panic!("{scheduled:?}");
+    };
+    // What the actors publish knows nothing of the proxy.
+    let live = watch::channel(own).1;
+    let plan = LivePlan::replanned_by(view, live, move |now| {
+        let (scheduled, _) = plan_scheduled_upstreams(Some(now), std::slice::from_ref(&resolver));
+        (RecursivePlan::Udp(Vec::new()), scheduled)
+    });
+    for _ in 0..2 {
+        assert_eq!(ask(up, &plan).await.unwrap(), an_answer());
+    }
+    assert_eq!((server.requests().len(), server.connections()), (2, 1));
 }
 
 /// Quad9 and CIRA refuse HTTP/1.1, so a query has to go over HTTP/2.

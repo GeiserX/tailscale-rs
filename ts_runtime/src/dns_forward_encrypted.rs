@@ -19,7 +19,8 @@
 //!   dial through the overlay (`channel.tcp_connect`); public/unrouted `https://` targets
 //!   dial through the host dialer (`tokio::net::TcpStream::connect`), keeping usable IPv6 targets.
 //!   `http://` never uses the host dialer. Nothing does while an exit node is selected, except for a
-//!   server on an attached subnet with LAN access on.
+//!   server on an attached subnet with LAN access on. The questions of peers go through the exit proxy
+//!   instead of the host dialer if there is one.
 //! - **Scheduling, delays, and deadlines** ([`plan_scheduled_upstreams`],
 //!   [`forward_scheduled`], Go `forwarder.go:403-453, 1438-1464`, `tsdns.go:426-446`):
 //!   - Each planned resolver races independently under a [`DNS_QUERY_TIMEOUT`] (10 s) total
@@ -53,6 +54,7 @@ use tokio::{
 };
 use ts_bart::RoutingTable as _;
 use ts_control::{DnsResolver, ResolverTransport, is_tailscale_ip};
+use ts_forwarder::{FlowClass, RealDialer as _};
 use ts_overlay_router::outbound::RouteAction;
 use ts_tls_util::ServerName;
 use ts_transport::PeerId;
@@ -425,6 +427,8 @@ pub(crate) enum DialTransport {
     /// Target is not covered by any tailnet route (e.g. public DoH like `1.1.1.1` / `8.8.8.8` /
     /// IPv6 public or bootstrap resolver): dial through the host TCP stack (`SystemDial`).
     Host,
+    /// As [`Self::Host`], but for a question of a peer behind an exit proxy: dial through that proxy.
+    Proxy,
 }
 
 /// A resolved socket address paired with the transport that reaches it.
@@ -545,10 +549,13 @@ impl LivePlan {
 
     /// Whether the question still goes to this server, over this network and through this peer.
     fn holds(&self, attempt: &Attempt<'_>) -> bool {
-        let now = self.live.borrow().clone();
+        let now = self
+            .live
+            .borrow()
+            .for_peers(self.planned.exit_proxy.as_ref());
         let ip = attempt.to.addr.ip();
         attempt.is_in(&(self.replan)(&now), &now)
-            && (attempt.to.transport == DialTransport::Host
+            && (attempt.to.transport != DialTransport::Overlay
                 || overlay_peer(&now, ip) == overlay_peer(&self.planned, ip))
     }
 
@@ -592,7 +599,7 @@ impl LivePlan {
         let Some(installed) = &self.planned.installed_routes else {
             return true;
         };
-        if attempt.to.transport == DialTransport::Host {
+        if attempt.to.transport != DialTransport::Overlay {
             return true;
         }
         let ip = attempt.to.addr.ip();
@@ -759,7 +766,21 @@ fn overlay_carries(view: &DnsView, ip: IpAddr) -> bool {
 
 /// How this node reaches `ip` now, `None` if it must not or cannot. Not for `http://`, which only the
 /// overlay may carry.
+///
+/// Every question goes by this, so it keeps those of peers behind an exit proxy off the host's sockets.
+/// The proxy carries only IPv4, and no traffic of this node while that uses an exit node.
 pub(crate) fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
+    let transport = select_own_transport(view, ip)?;
+    match view.filter(|view| view.exit_proxy.is_some()) {
+        Some(view) if transport == DialTransport::Host => {
+            (ip.is_ipv4() && !view.exit_node_is_selected()).then_some(DialTransport::Proxy)
+        }
+        _ => Some(transport),
+    }
+}
+
+/// The same without the exit proxy.
+fn select_own_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
     #[cfg(test)]
     if let Some(subnets) = view.and_then(|view| view.attached_subnets.clone()) {
         return select_dial_transport_with(view, ip, || subnets.lock().unwrap().clone());
@@ -1256,7 +1277,7 @@ async fn dial_one_tcp(
     attempt: Attempt<'_>,
     plan: &LivePlan,
 ) -> Result<(Box<dyn OverlayStream>, DialTarget), EncryptedAttemptError> {
-    plan.run(attempt, connect_one_tcp(channel, attempt.to))
+    plan.run(attempt, connect_one_tcp(channel, attempt.to, plan.view()))
         .await
         .unwrap_or(Err(EncryptedAttemptError::Other))
 }
@@ -1264,8 +1285,16 @@ async fn dial_one_tcp(
 async fn connect_one_tcp(
     channel: Option<&OverlayDialer>,
     target: DialTarget,
+    view: &DnsView,
 ) -> Result<(Box<dyn OverlayStream>, DialTarget), EncryptedAttemptError> {
     match target.transport {
+        DialTransport::Proxy => {
+            let proxy = view.exit_proxy.as_ref();
+            let proxy = proxy.ok_or(EncryptedAttemptError::Other)?;
+            let tcp = (proxy.dial_tcp(FlowClass::ExitNode, target.addr).await)
+                .map_err(|_| EncryptedAttemptError::Other)?;
+            Ok((Box::new(tcp), target))
+        }
         DialTransport::Overlay => {
             let channel = channel.ok_or(EncryptedAttemptError::Other)?;
             let tcp = channel
@@ -3041,6 +3070,93 @@ mod tests {
     fn some_exit_node() -> Option<ts_control::ExitNodeSelector> {
         let id = ts_control::StableNodeId("gone".into());
         Some(ts_control::ExitNodeSelector::StableId(id))
+    }
+
+    fn proxy_at(addr: SocketAddr) -> Arc<ts_forwarder::ProxyExitDialer> {
+        let config = ts_forwarder::ProxyConfig {
+            addr,
+            scheme: ts_forwarder::ProxyScheme::HttpConnect,
+            auth: None,
+        };
+        Arc::new(ts_forwarder::ProxyExitDialer::new(config))
+    }
+
+    /// No question of a peer gets the transport of the host behind an exit proxy, whatever the resolver
+    /// and the exit node of this node are. Those of the node itself do as before.
+    #[test]
+    fn the_way_of_a_question_behind_an_exit_proxy() {
+        use DialTransport::{Host, Overlay, Proxy};
+
+        let lan: IpAddr = "192.0.2.53".parse().unwrap();
+        let mut peers = crate::peer_tracker::PeerDb::default();
+        peers.upsert(&peer(9, "router", "100.64.0.9", &["10.1.0.0/16"], false));
+        let own = Arc::new(DnsView {
+            accept_dns: true,
+            accept_routes: true,
+            enable_ipv6: true,
+            exit_node_allow_lan_access: true,
+            peers: Some(Arc::new(peers)),
+            attached_subnets: Some(Arc::new(std::sync::Mutex::new(vec![
+                "192.0.2.0/24".parse().unwrap(),
+            ]))),
+            ..DnsView::default()
+        });
+        let behind_exit = Arc::new(DnsView {
+            exit_selector: some_exit_node(),
+            ..(*own).clone()
+        });
+        let proxy = proxy_at("127.0.0.1:9".parse().unwrap());
+        for (view, ip, for_node, for_peers) in [
+            (&own, "8.8.8.8", Some(Host), Some(Proxy)),
+            (&own, "2001:4860:4860::8888", Some(Host), None),
+            (&own, "10.1.0.53", Some(Overlay), Some(Overlay)),
+            (&own, "192.0.2.53", Some(Host), Some(Proxy)),
+            (&behind_exit, "8.8.8.8", None, None),
+            (&behind_exit, "192.0.2.53", Some(Host), None),
+        ] {
+            let ip = ip.parse().unwrap();
+            assert_eq!(select_dial_transport(Some(view), ip), for_node, "{ip}");
+            let peers = view.for_peers(Some(&proxy));
+            assert_eq!(select_dial_transport(Some(&peers), ip), for_peers, "{ip}");
+            assert_eq!(
+                select_dial_transport(Some(&view.for_peers(None)), ip),
+                for_node
+            );
+            assert_eq!(udp_transport(&peers, ip), Overlay, "plain DNS to {ip}");
+        }
+        assert_eq!(udp_transport(&behind_exit, lan), Host);
+
+        // The two do not share a connection either.
+        let peers = own.for_peers(Some(&proxy));
+        for resolver in [
+            udp_resolver("8.8.8.8:53"),
+            doh_resolver(
+                "https://dns.example/q",
+                vec!["203.0.113.7".parse().unwrap()],
+            ),
+        ] {
+            let upstream = |view: &DnsView| {
+                let (scheduled, _) =
+                    plan_scheduled_upstreams(Some(view), std::slice::from_ref(&resolver));
+                let up = scheduled.into_iter().find_map(|one| match one.target {
+                    UpstreamTarget::Encrypted(up) => Some(up),
+                    UpstreamTarget::Udp(_) => None,
+                });
+                up.unwrap()
+            };
+            let (node, peer) = (upstream(&own), upstream(&peers));
+            assert!(node.dial_addrs.iter().all(|to| to.transport == Host));
+            assert!(peer.dial_addrs.iter().all(|to| to.transport == Proxy));
+            let connections = &own.doh_connections;
+            assert!(Arc::ptr_eq(
+                &connections.server(&own, &node),
+                &connections.server(&own, &node)
+            ));
+            assert!(!Arc::ptr_eq(
+                &connections.server(&own, &node),
+                &connections.server(&peers, &peer)
+            ));
+        }
     }
 
     fn a_query() -> Vec<u8> {

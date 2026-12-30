@@ -5,12 +5,6 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## 0.73.0
 
-### Data that the node sends to the control server
-
-- `WorkingICMPv4` is new. It says whether a DERP server answered an ICMP ping in the last netcheck, as in Go.
-  `false` can also mean that the node sent no ping, because UDP works or because the program may not open a
-  raw socket.
-
 ### DNS on Linux
 
 - In TUN mode on a host without systemd-resolved, a node now replaces `/etc/resolv.conf` while it runs.
@@ -22,6 +16,20 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   contacts the control server. To repair the host without a start, call `tailscale::clean_up_dns`.
 - In TUN mode with NetworkManager 1.26.0 to 1.26.5 and systemd-resolved, setting DNS now needs `nmcli`,
   which comes with NetworkManager.
+
+## 0.72.1
+
+### Data that the node sends to the control server
+
+- `WorkingICMPv4` is new. It says whether a DERP server answered an ICMP ping in the last netcheck, as in Go.
+  `false` can also mean that the node sent no ping, because UDP works or because the program may not open a
+  raw socket.
+
+### DNS for exit-node clients behind `exit_proxy`
+
+- A node with `Config::exit_proxy` now sends the DNS-over-HTTPS questions of its exit-node clients through the
+  proxy, like their other traffic. The proxy must allow connections to these DNS servers, usually on port
+  443. It carries only IPv4. If it does not reach a server, there is no other way for these questions.
 
 ## 0.72.0
 

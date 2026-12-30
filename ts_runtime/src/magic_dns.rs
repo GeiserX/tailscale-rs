@@ -263,6 +263,9 @@ pub(crate) struct DnsView {
     /// The tailnet routes of this view ([`dial_routes`](crate::dns_forward_encrypted::dial_routes)),
     /// kept so that a query does not walk all peers.
     pub(crate) dial_routes: Option<Arc<[crate::dns_forward_encrypted::DialRoute]>>,
+    /// The way out for the questions of peers behind an exit proxy ([`Self::for_peers`]). They then never
+    /// use a socket of the host to a DNS server.
+    pub(crate) exit_proxy: Option<Arc<ts_forwarder::ProxyExitDialer>>,
     /// The open connections to DNS-over-HTTPS servers. All views of one actor share them.
     pub(crate) doh_connections: crate::dns_forward_encrypted::Connections,
     /// The subnets of this host's interfaces, in place of the real ones.
@@ -283,6 +286,21 @@ impl DnsView {
             ..Self::default()
         };
         view.update(env, None, None);
+        view
+    }
+
+    /// This view for the questions of peers, which leave this node as their other traffic does. Behind a
+    /// proxy they do not go to the resolvers of the host.
+    pub(crate) fn for_peers(
+        self: &Arc<Self>,
+        exit_proxy: Option<&Arc<ts_forwarder::ProxyExitDialer>>,
+    ) -> Arc<Self> {
+        let mut view = self.clone();
+        if let Some(proxy) = exit_proxy {
+            let view = Arc::make_mut(&mut view);
+            view.exit_proxy = Some(proxy.clone());
+            view.base_resolvers.clear();
+        }
         view
     }
 
