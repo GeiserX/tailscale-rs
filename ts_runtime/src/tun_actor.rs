@@ -3152,12 +3152,20 @@ impl TunActor {
                 };
                 actor.ask(CheckDns).await.is_ok()
             });
+            let actor = ctx.actor_ref().downgrade();
+            let check_servers = crate::netmon::watch_resolvconf(async move || {
+                let Some(actor) = actor.upgrade() else {
+                    return false;
+                };
+                actor.ask(CheckDns).await.is_ok()
+            });
             spawn_watches(
                 &mut self.joinset,
                 [
                     Box::pin(restore_rules),
                     Box::pin(check_dns),
                     Box::pin(check_file),
+                    Box::pin(check_servers),
                 ],
             );
         }
@@ -3289,7 +3297,7 @@ impl Message<CheckDns> for TunActor {
             }
             return;
         }
-        tracing::info!("the DNS settings of the host can be gone; setting them again");
+        tracing::info!("the DNS settings of the host can be gone or old; setting them again");
         self.reapply_host_dns();
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }

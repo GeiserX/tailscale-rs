@@ -1208,13 +1208,38 @@ async fn keep_watching<W: Future<Output = std::io::Result<()>>>(
 /// also at other times. Ends when `check` returns `false`.
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) async fn watch_resolved(check: impl AsyncFnMut() -> bool) {
-    const DIR: &str = "/run/systemd/resolve";
     // It writes `.#resolv.conf<random>` first, and since version 249 only that if nothing changed.
     let written_to = |name: &[u8]| name.starts_with(b".#resolv.conf");
-    let watch = async |written| {
-        while let Err(error) = system::changed_file(DIR, written_to, &written).await {
-            // The directory is there once systemd-resolved has run.
-            tracing::debug!(%error, "cannot see whether systemd-resolved starts again");
+    watch_program("/run/systemd/resolve", written_to, check).await;
+}
+
+/// Call `check` after `resolvconf` can have got other DNS servers, as from a new lease. Ends when `check`
+/// returns `false`.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) async fn watch_resolvconf(check: impl AsyncFnMut() -> bool) {
+    watch_program("/run/resolvconf", is_resolvconf_lock, check).await;
+}
+
+/// Whether a file in `/run/resolvconf` with this name is a lock that is there during each change: the
+/// first is the one of openresolv, the other that of Debian's `resolvconf`. To read the servers, as a
+/// check does, nobody takes it.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+fn is_resolvconf_lock(name: &[u8]) -> bool {
+    name == b"lock" || name == b"run-lock"
+}
+
+/// Call `check` after a program that sets DNS can have changed a file in `dir` with a `wanted` name. Ends
+/// when `check` returns `false`.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+async fn watch_program(
+    dir: &str,
+    wanted: impl Fn(&[u8]) -> bool,
+    check: impl AsyncFnMut() -> bool,
+) {
+    let watch = async |changed| {
+        while let Err(error) = system::changed_file(dir, &wanted, &changed).await {
+            // The directory is there once the program has run.
+            tracing::debug!(dir, %error, "cannot see whether another program changes the DNS settings");
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     };

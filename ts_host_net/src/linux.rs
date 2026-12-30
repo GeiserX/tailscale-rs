@@ -843,6 +843,9 @@ mod imp {
         /// What sets the DNS of this host, once that is known.
         #[cfg(any(target_os = "linux", all(test, unix)))]
         pub(super) dns: Option<crate::linux_dns::Backend>,
+        /// The last answer of [`HostNet::base_dns`], which MagicDNS uses.
+        #[cfg(target_os = "linux")]
+        base_dns: Option<crate::BaseDns>,
         /// The IPv6 routes are gone from the interface, whatever `installed_routes` says.
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         v6_routes_lost: bool,
@@ -878,6 +881,8 @@ mod imp {
                 dns_stays: None,
                 #[cfg(any(target_os = "linux", all(test, unix)))]
                 dns: None,
+                #[cfg(target_os = "linux")]
+                base_dns: None,
                 v6_routes_lost: false,
             }
         }
@@ -2834,7 +2839,7 @@ mod imp {
             if let Some(backend) = &mut self.dns
                 && !matches!(backend, Backend::Resolved { .. })
             {
-                return backend.overwritten();
+                return backend.overwritten(&mut self.base_dns, dns_end());
             }
             self.dns_lost(|| resolved_owner(dns_end()))
         }
@@ -2856,6 +2861,7 @@ mod imp {
                 // The caller changes nothing then, so the next change is another one.
                 self.dns_left = None;
             }
+            self.base_dns = Some(base.clone());
             Ok(base)
         }
 

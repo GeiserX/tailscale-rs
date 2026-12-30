@@ -853,12 +853,33 @@ impl Backend {
         })
     }
 
-    /// Whether another program replaced our settings and they must go in again.
-    pub(crate) fn overwritten(&mut self) -> bool {
+    /// Whether another program replaced our settings, or gave the host other servers than those that
+    /// MagicDNS has in `used`. Our settings must then go in again, with the servers that are in `used`
+    /// afterwards.
+    ///
+    /// Go reads the servers again only after a change of the network, which its monitor always reports.
+    /// Here that monitor is off by default, and a lease can also bring new servers for the same address.
+    pub(crate) fn overwritten(&mut self, used: &mut Option<BaseDns>, end: Instant) -> bool {
         match self {
             Self::Direct(direct) => direct.overwritten(Instant::now()),
-            // Those programs know the settings of all others.
-            _ => false,
+            Self::Debian(_) | Self::Openresolv(_) => {
+                let Some(used) = used else {
+                    return false;
+                };
+                match self.base(end) {
+                    // Without a server, the old lease is gone and the new one is not there yet.
+                    Ok(base) if base.nameservers.is_empty() || base == *used => false,
+                    Ok(base) => {
+                        *used = base;
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot see whether this host has new DNS servers");
+                        false
+                    }
+                }
+            }
+            Self::Resolved { .. } | Self::NetworkManager(_) => false,
         }
     }
 
@@ -2715,6 +2736,38 @@ mod tests {
             assert_eq!(got.ok(), base, "{name}");
             assert_eq!(take(&calls), want, "{name}");
         }
+    }
+
+    /// A new lease counts once. Our own settings and the time between two leases do not count.
+    #[test]
+    fn the_servers_of_a_new_lease_are_noticed_once() {
+        let lease = std::sync::Arc::new(std::sync::Mutex::new(Some("192.0.2.1")));
+        let current = lease.clone();
+        let (run, _) = fake(move |args| {
+            let server = *current.lock().unwrap();
+            match (args, server) {
+                ("-i", Some(_)) => (0, "eth0 tailscale".to_owned(), ""),
+                ("-i", None) => (0, "tailscale".to_owned(), ""),
+                (_, server) => (0, format!("nameserver {}\n", server.unwrap()), ""),
+            }
+        });
+        let mut backend = Backend::Openresolv(Openresolv { run });
+        let mut used = None;
+        assert!(!backend.overwritten(&mut used, end()), "nobody uses them");
+        used = Some(backend.base(end()).unwrap());
+        for (server, new) in [
+            (Some("192.0.2.1"), false),
+            (None, false),
+            (Some("192.0.2.2"), true),
+            (Some("192.0.2.2"), false),
+            (Some("not an address"), false),
+            (Some("192.0.2.1"), true),
+        ] {
+            *lease.lock().unwrap() = server;
+            assert_eq!(backend.overwritten(&mut used, end()), new, "{server:?}");
+        }
+        let servers = used.unwrap().nameservers;
+        assert_eq!(servers, [IpAddr::from([192, 0, 2, 1])]);
     }
 
     #[test]
