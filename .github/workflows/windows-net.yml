@@ -18,6 +18,8 @@ on:
       - 'ts_transport_tun/**'
       - 'src/config.rs'
       - 'src/state_file.rs'
+      - 'ts_control/src/hostinfo.rs'
+      - 'ts_control/src/hostinfo/**'
       - 'ts_control/src/tokio/netmap_cache.rs'
       - 'ts_control/src/windows_acl.rs'
       - 'ts_control/src/windows_cache_dir.rs'
@@ -38,6 +40,8 @@ on:
       - 'ts_transport_tun/**'
       - 'src/config.rs'
       - 'src/state_file.rs'
+      - 'ts_control/src/hostinfo.rs'
+      - 'ts_control/src/hostinfo/**'
       - 'ts_control/src/tokio/netmap_cache.rs'
       - 'ts_control/src/windows_acl.rs'
       - 'ts_control/src/windows_cache_dir.rs'
@@ -144,6 +148,17 @@ jobs:
           check 1 -p geiserx_ts_runtime --lib -- no_peer_is_trusted_from_a_folder_that_others_could_write
           check 10 -p geiserx_ts_runtime --lib -- tka_chain::tests
           check 5 -p geiserx_tailscale --lib -- state_file::tests
+
+      # What the node tells control about a Windows host: the version from the registry, and no machine.
+      - name: Run the tests of the host facts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          cargo test -p geiserx_ts_control --lib -- hostinfo::windows::tests hostinfo::tests | tee "$out"
+          # Both filters have to find their tests.
+          grep -q '^test hostinfo::windows::tests::this_windows_has_a_version \.\.\. ok' "$out"
+          grep -q '^test hostinfo::tests::every_field_goes_into_the_hostinfo \.\.\. ok' "$out"
 
       - name: Write files in a folder that everybody can use
         shell: pwsh
