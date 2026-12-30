@@ -89,6 +89,9 @@ jobs:
           python -I scripts/changelog.py preview > /dev/null
           python -I scripts/test_changelog.py
 
+      - name: Test how publishing handles errors of crates.io
+        run: python -I scripts/test_publish_crates.py
+
       - name: Install dependencies
         run: pip install -r docs/requirements-docs.txt
 

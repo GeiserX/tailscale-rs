@@ -22,10 +22,13 @@ release-please ── creates the GitHub Release + pushes tag vX.Y.Z
         │           does NOT trigger `on: push: tags` — GitHub's recursion guard —
         │           so the publish is invoked explicitly)
         ▼
-release.yml ── publishes all 43 geiserx_* crates to crates.io via OIDC
+release.yml ── publishes all geiserx_* crates to crates.io via OIDC
                 trusted publishing (no stored token), driving
                 scripts/publish-crates.sh (leaf-first order, resumes past
-                already-published crates, self-heals through the 429 rate limit).
+                already-published crates, waits out the 429 rate limit, and tries an
+                upload again after a server error or a broken connection). The upload
+                token lives 30 minutes. If the script fails, the job gets a new token
+                and runs the script once more. The job is red if that fails too.
                 release-binaries.yml separately attaches the C-library artifacts.
 ```
 
