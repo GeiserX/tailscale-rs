@@ -706,11 +706,13 @@ impl Env {
     /// [`exit_proxy`](Env::exit_proxy) there is no host resolver, for the reason that
     /// [`exit_host_resolver`](Env::exit_host_resolver) gives.
     pub(crate) fn peer_dns_resolver(&self, app_connector: bool) -> PeerDnsResolver {
-        if app_connector && self.exit_proxy.is_none() {
+        let mut resolver = if app_connector && self.exit_proxy.is_none() {
             PeerDnsResolver::with_system(self.exit_node_dns_rx.clone(), RESOLV_CONF.into())
         } else {
             self.exit_host_resolver().into()
-        }
+        };
+        resolver.behind_proxy = self.exit_proxy.is_some();
+        resolver
     }
 
     /// Build an [`Env`] and the runtime-mutable preference [`watch::Sender`]s separately, so each
@@ -1047,6 +1049,7 @@ mod tests {
                 system.then(|| RESOLV_CONF.as_ref()),
                 "{case}"
             );
+            assert_eq!(resolver.behind_proxy, proxied, "{case}");
             prefs.exit_node_dns.send_replace(Some(dns));
             assert_eq!(resolver.current(), explicit.then_some(dns), "{case}");
         }

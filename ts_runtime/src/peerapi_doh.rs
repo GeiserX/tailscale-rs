@@ -378,13 +378,16 @@ pub(crate) async fn handle_conn(
 
     // Sample the host resolver per request (after headers/body arrive and right before resolving),
     // so that a change takes effect for requests sent on already-accepted connections.
+    let behind_proxy = host_resolver.behind_proxy;
     let host_resolver = host_resolver.current();
     // An App Connector also answers recursive DNS for authorized peers (Go
     // `ipn/ipnlocal/peerapi.go:827`, `OfferingExitNode() || OfferingAppConnector()`).
     let allow_recursive = forward_exit_egress || app_connector.is_some();
     let asked = query.clone();
+    let view = Arc::new(view_for_peers(&view, behind_proxy).into_owned());
     let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
-        server_plan(now, &asked, allow_recursive, host_resolver)
+        let now = view_for_peers(now, behind_proxy);
+        server_plan(&now, &asked, allow_recursive, host_resolver)
     });
     let response = resolve(&plan, &query, dialer, allow_recursive, host_resolver).await;
     // Go `ipn/ipnlocal/peerapi.go:914-920`: the peer gets the answer also when we cannot read it.
@@ -406,6 +409,8 @@ pub(crate) struct PeerDnsResolver {
     explicit: watch::Receiver<Option<SocketAddr>>,
     /// The `resolv.conf` to use while `explicit` is unset.
     system: Option<Arc<std::path::Path>>,
+    /// Whether the traffic of peers leaves through an [`exit_proxy`](crate::Env::exit_proxy).
+    pub(crate) behind_proxy: bool,
 }
 
 impl From<watch::Receiver<Option<SocketAddr>>> for PeerDnsResolver {
@@ -413,6 +418,7 @@ impl From<watch::Receiver<Option<SocketAddr>>> for PeerDnsResolver {
         Self {
             explicit,
             system: None,
+            behind_proxy: false,
         }
     }
 }
@@ -425,6 +431,7 @@ impl PeerDnsResolver {
         Self {
             explicit,
             system: Some(resolv_conf.into()),
+            behind_proxy: false,
         }
     }
 
@@ -699,6 +706,16 @@ enum ServerDecision {
 
 /// What this node does now with a peer's question: the resolvers it asks. A withdrawn tunnel has
 /// none. The exit node that this node uses itself does not count for its host's resolver.
+/// `view` for the questions of peers. A question to the resolvers of this host leaves from its real
+/// address, which a proxy for the traffic of peers must hide.
+fn view_for_peers(view: &DnsView, behind_proxy: bool) -> std::borrow::Cow<'_, DnsView> {
+    let mut view = std::borrow::Cow::Borrowed(view);
+    if behind_proxy && !view.base_resolvers.is_empty() {
+        view.to_mut().base_resolvers.clear();
+    }
+    view
+}
+
 fn server_plan(
     view: &DnsView,
     query: &[u8],
@@ -2247,6 +2264,16 @@ mod tests {
             resolver: SocketAddr,
             connector: Option<&crate::app_connector::AppConnector>,
         ) -> Vec<u8> {
+            let resolver = watch::channel(Some(resolver)).1.into();
+            self.ask_with(src, &resolver, connector).await
+        }
+
+        async fn ask_with(
+            &self,
+            src: Ipv4Addr,
+            resolver: &PeerDnsResolver,
+            connector: Option<&crate::app_connector::AppConnector>,
+        ) -> Vec<u8> {
             let ask = self.post(src, DOH_ADDR.parse().unwrap());
             let serve = async {
                 let mut stream = self.listener.accept().await.unwrap();
@@ -2260,7 +2287,6 @@ mod tests {
                         break end;
                     }
                 };
-                let resolver = watch::channel(Some(resolver)).1.into();
                 let view_rx = self.view_tx.subscribe();
                 let newest = view_rx.borrow().clone();
                 let judged = self.judged.clone().unwrap_or(Some(newest));
@@ -2278,7 +2304,7 @@ mod tests {
                     &view_rx,
                     &self.filter,
                     false,
-                    &resolver,
+                    resolver,
                     connector,
                 )
                 .await
@@ -2358,6 +2384,37 @@ mod tests {
             dns.judged = Some(judged);
             let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
             assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        }
+    }
+
+    /// On a host that cannot split DNS, MagicDNS knows the resolvers of the host. A peer's question gets
+    /// there only if the traffic of peers leaves from the host itself.
+    #[tokio::test]
+    async fn behind_an_exit_proxy_no_resolver_of_the_host_sees_a_peers_question() {
+        let dns = PeerDns::start().await;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let (server, _task) = host_resolver(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        dns.view_tx.send_modify(|view| {
+            Arc::make_mut(view).base_resolvers = vec![ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Udp(server),
+                use_with_exit_node: false,
+            }];
+        });
+        let connector = crate::app_connector::tests::connector(&["app.example.com"], &[]);
+        let mut resolver = PeerDnsResolver::from(watch::channel(None).1);
+        for (behind_proxy, rcode, questions) in [(true, RCODE_SERVFAIL, 0), (false, 0, 1)] {
+            resolver.behind_proxy = behind_proxy;
+            let response = dns.ask_with(DOH_PEER, &resolver, Some(&connector)).await;
+            assert_eq!(
+                asked.load(std::sync::atomic::Ordering::SeqCst),
+                questions,
+                "behind a proxy: {behind_proxy}"
+            );
+            assert_eq!(doh_rcode(&response), rcode);
         }
     }
 
