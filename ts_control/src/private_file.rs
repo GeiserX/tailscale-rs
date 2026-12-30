@@ -135,7 +135,7 @@ pub fn first_warning(path: &Path) -> bool {
 #[cfg(any(windows, all(unix, feature = "acme")))]
 fn warn_not_private(path: &Path, why: &dyn std::fmt::Display) {
     if first_warning(path) {
-        tracing::warn!(path = %path.display(), error = %why, "cannot keep the key file from other users");
+        tracing::warn!(path = %path.display(), error = %why, "cannot keep this file from other users");
     }
 }
 

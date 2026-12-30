@@ -23,6 +23,10 @@
 //! ./scripts/pebble-down.sh
 //! ```
 //!
+//! Pebble can take over the valid authorization of an earlier order. With `PEBBLE_AUTHZREUSE=100` or
+//! `PEBBLE_AUTHZREUSE=0` set for both `pebble-up.sh` and the test, it always or never does, and the test
+//! checks that this path ran.
+//!
 //! Without `TS_RS_TEST_PEBBLE` (and the CA/directory env) the test is a no-op
 //! early-return, so it stays green in CI where no ACME server is running.
 //!
@@ -64,12 +68,18 @@
 use std::{
     io::{Read, Write},
     net::TcpStream,
+    path::Path,
     pin::Pin,
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+use serde_json::{Value, json};
 use ts_control::{
-    CertError, PublishTxt,
-    acme::{AcmeAccountKey, issue_certificate},
+    CertCache, CertError, PublishTxt,
+    acme::{AcmeAccountKey, IssuedCert, issue_certificate},
     certified_key_from_pem,
 };
 
@@ -90,6 +100,8 @@ const DEFAULT_DIRECTORY_URL: &str = "https://localhost:14000/dir";
 struct ChalltestsrvPublisher {
     /// `host:port` of the challtestsrv management API (parsed from its URL).
     authority: String,
+    /// How many records the engine published.
+    published: AtomicUsize,
 }
 
 impl ChalltestsrvPublisher {
@@ -101,12 +113,15 @@ impl ChalltestsrvPublisher {
             .strip_prefix("http://")
             .unwrap_or(mgmt_url)
             .to_string();
-        Self { authority }
+        Self {
+            authority,
+            published: AtomicUsize::new(0),
+        }
     }
 
     /// Blocking, zero-dep HTTP/1.1 `POST /set-txt` to challtestsrv. Returns the
     /// status line so the caller can assert a 2xx.
-    fn post_set_txt(&self, record_name: &str, value: &str) -> Result<String, String> {
+    fn post_set_txt(authority: &str, record_name: &str, value: &str) -> Result<String, String> {
         // CRITICAL host-key normalization (root cause of the historical "No TXT
         // records found" validation failure):
         //
@@ -144,13 +159,13 @@ impl ChalltestsrvPublisher {
              Connection: close\r\n\
              \r\n\
              {body}",
-            host = self.authority,
+            host = authority,
             len = body.len(),
             body = body,
         );
 
-        let mut stream = TcpStream::connect(&self.authority)
-            .map_err(|e| format!("connect {} failed: {e}", self.authority))?;
+        let mut stream = TcpStream::connect(authority)
+            .map_err(|e| format!("connect {authority} failed: {e}"))?;
         stream
             .write_all(request.as_bytes())
             .map_err(|e| format!("write set-txt failed: {e}"))?;
@@ -180,13 +195,12 @@ impl PublishTxt for ChalltestsrvPublisher {
         let name = name.to_string();
         let value = value.to_string();
         let authority = self.authority.clone();
+        self.published.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                ChalltestsrvPublisher { authority }.post_set_txt(&name, &value)
-            })
-            .await
-            .map_err(|e| CertError::Acme(format!("publish_txt join error: {e}")))?
-            .map_err(CertError::Acme)?;
+            tokio::task::spawn_blocking(move || Self::post_set_txt(&authority, &name, &value))
+                .await
+                .map_err(|e| CertError::Acme(format!("publish_txt join error: {e}")))?
+                .map_err(CertError::Acme)?;
             Ok(())
         })
     }
@@ -222,15 +236,26 @@ async fn pebble_issues_a_wildcard_certificate() {
     issue_from_pebble("*.wildcard-host.example.com").await;
 }
 
-/// Issue a certificate for `name` from Pebble and check it. Does nothing if Pebble is not set up.
-async fn issue_from_pebble(name: &str) {
+/// Renewals use one account, whose key is in the certificate folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pebble_renews_with_the_stored_account() {
+    renew_from_pebble("renewed-host.example.com", "second-host.example.com", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pebble_renews_a_wildcard_with_the_stored_account() {
+    renew_from_pebble("*.renewed-wild.example.com", "*.second-wild.example.com", 2).await;
+}
+
+/// The ACME directory of Pebble and a publisher for its resolver. `None` if Pebble is not set up.
+fn pebble() -> Option<(url::Url, ChalltestsrvPublisher)> {
     // --- Runtime guard: no-op unless explicitly enabled with a CA + directory ---
     if !env_truthy("TS_RS_TEST_PEBBLE") {
         eprintln!(
             "skipping pebble integration test: set TS_RS_TEST_PEBBLE=1 (and run \
              scripts/pebble-up.sh) to enable"
         );
-        return;
+        return None;
     }
     let ca_pem = std::env::var("TS_RS_EXTRA_CA_PEM").unwrap_or_default();
     if ca_pem.is_empty() {
@@ -238,7 +263,7 @@ async fn issue_from_pebble(name: &str) {
             "skipping pebble integration test: TS_RS_EXTRA_CA_PEM unset (point it at \
              scripts/.pebble/pebble-root.pem)"
         );
-        return;
+        return None;
     }
     // ts_tls_util reads TS_RS_EXTRA_CA_PEM once into a LazyLock root store, so it
     // must already be set before the first TLS connect. It is read from env here
@@ -259,14 +284,176 @@ async fn issue_from_pebble(name: &str) {
     let publisher = ChalltestsrvPublisher::new(&challtestsrv_url);
 
     // Fail fast with a clear message if challtestsrv's mgmt API is unreachable.
-    publisher
-        .post_set_txt("_acme-challenge.preflight.example.com", "preflight-probe")
-        .unwrap_or_else(|e| {
-            panic!(
-                "challtestsrv mgmt API at {challtestsrv_url} unreachable (run \
-                 scripts/pebble-up.sh): {e}"
-            )
-        });
+    ChalltestsrvPublisher::post_set_txt(
+        &publisher.authority,
+        "_acme-challenge.preflight.example.com",
+        "preflight-probe",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "challtestsrv mgmt API at {challtestsrv_url} unreachable (run \
+             scripts/pebble-up.sh): {e}"
+        )
+    });
+    Some((directory_url, publisher))
+}
+
+/// Order `name` twice and then `second`, with the account key read back from the folder for each order.
+/// `records` is the number of TXT records for one of these names.
+async fn renew_from_pebble(name: &str, second: &str, records: usize) {
+    let Some((directory, publisher)) = pebble() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("ts-pebble-{records}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    let order = async |name: &str| {
+        // A new cache each time, as after a restart.
+        let account = CertCache::new().with_dir(&dir).account_key().await.unwrap();
+        let before = publisher.published.load(Ordering::SeqCst);
+        let issued = issue_certificate(name, &directory, &account, &publisher)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        check_issued(name, &issued);
+        (issued, publisher.published.load(Ordering::SeqCst) - before)
+    };
+
+    let (first, published) = order(name).await;
+    assert_eq!(published, records, "the first order proves the name");
+    let account = Account::of(&dir, &directory);
+    assert_eq!(account.orders().len(), 1);
+
+    let (renewed, published) = order(name).await;
+    let leaf = |issued: &IssuedCert| issued.certified.cert[0].clone();
+    assert_ne!(leaf(&renewed), leaf(&first), "a new certificate");
+    assert_ne!(renewed.key_pem, first.key_pem, "with a new key");
+    let reuse = std::env::var("PEBBLE_AUTHZREUSE").unwrap_or_default();
+    match reuse.as_str() {
+        "100" => assert_eq!(published, 0, "every authorization is reused"),
+        "0" => assert_eq!(published, records, "no authorization is reused"),
+        _ => assert!(published <= records),
+    }
+
+    let (_, published_second) = order(second).await;
+    assert_eq!(published_second, records, "the account is new to this name");
+
+    let after = Account::of(&dir, &directory);
+    assert_eq!(after.kid, account.kid);
+    assert_eq!(after.orders().len(), 3, "all orders are of one account");
+    eprintln!(
+        "PASS: 3 orders of one account; reuse {reuse:?}: the renewal of {name} published {published} \
+         of {records} records"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What the CA itself says about the account whose key is in a folder. It has its own small client, so that
+/// it does not depend on the engine.
+struct Account {
+    key: EcdsaKeyPair,
+    new_nonce: String,
+    kid: String,
+    orders: String,
+}
+
+impl Account {
+    /// Look the account up. `onlyReturnExisting` never makes a new one (RFC 8555 section 7.3.1).
+    fn of(dir: &Path, directory: &url::Url) -> Self {
+        let pem = std::fs::read(dir.join("acme-account.key.pem")).unwrap();
+        let der = rustls_pemfile::private_key(&mut pem.as_slice())
+            .unwrap()
+            .unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der.secret_der(), &rng);
+        let urls: Value = serde_json::from_str(&curl(&[directory.as_str()])).unwrap();
+        let url = |name: &str| urls[name].as_str().unwrap().to_owned();
+        let mut account = Self {
+            key: key.unwrap(),
+            new_nonce: url("newNonce"),
+            kid: String::new(),
+            orders: String::new(),
+        };
+        let look_up = json!({"onlyReturnExisting": true}).to_string();
+        let (head, body) = account.post(&url("newAccount"), &look_up);
+        assert!(
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/2 200"),
+            "{head}"
+        );
+        account.kid = header(&head, "location").unwrap();
+        account.orders = body["orders"].as_str().unwrap().to_owned();
+        account
+    }
+
+    /// The URLs of its orders.
+    fn orders(&self) -> Vec<Value> {
+        let (head, body) = self.post(&self.orders, "");
+        assert!(
+            header(&head, "link").is_none_or(|l| !l.contains("next")),
+            "one page"
+        );
+        body["orders"].as_array().unwrap().clone()
+    }
+
+    fn post(&self, url: &str, payload: &str) -> (String, Value) {
+        let b64 = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        for _ in 0..100 {
+            let nonce = header(&curl(&["-I", &self.new_nonce]), "replay-nonce").unwrap();
+            let mut protected = json!({"alg": "ES256", "nonce": nonce, "url": url});
+            if self.kid.is_empty() {
+                let (x, y) = self.key.public_key().as_ref()[1..].split_at(32);
+                protected["jwk"] = json!({"kty": "EC", "crv": "P-256", "x": b64(x), "y": b64(y)});
+            } else {
+                protected["kid"] = json!(self.kid);
+            }
+            let (protected, payload) = (
+                b64(protected.to_string().as_bytes()),
+                b64(payload.as_bytes()),
+            );
+            let rng = ring::rand::SystemRandom::new();
+            let signature = self
+                .key
+                .sign(&rng, format!("{protected}.{payload}").as_bytes());
+            let signature = b64(signature.unwrap().as_ref());
+            let jws = json!({"protected": protected, "payload": payload, "signature": signature});
+            let kind = "Content-Type: application/jose+json";
+            let answer = curl(&["-i", "-H", kind, "-d", &jws.to_string(), url]);
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            let body: Value = serde_json::from_str(body).unwrap();
+            // Pebble refuses some good nonces on purpose.
+            if body["type"] != "urn:ietf:params:acme:error:badNonce" {
+                return (head.to_owned(), body);
+            }
+        }
+        panic!("Pebble took no nonce")
+    }
+}
+
+fn curl(args: &[&str]) -> String {
+    let ca = std::env::var("TS_RS_EXTRA_CA_PEM").unwrap();
+    let out = Command::new("curl")
+        .args(["-sS", "--max-time", "10", "--cacert", &ca])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn header(head: &str, name: &str) -> Option<String> {
+    let mut lines = head.lines().filter_map(|line| line.split_once(':'));
+    let (_, value) = lines.find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+    Some(value.trim().to_owned())
+}
+
+/// Issue a certificate for `name` from Pebble and check it. Does nothing if Pebble is not set up.
+async fn issue_from_pebble(name: &str) {
+    let Some((directory_url, publisher)) = pebble() else {
+        return;
+    };
 
     // --- Account key (generate + PKCS#8 round-trip, the documented usage) ---
     let (_account_key, der) =
@@ -281,10 +468,15 @@ async fn issue_from_pebble(name: &str) {
         .await
         .unwrap_or_else(|e| {
             panic!(
-                "issue_certificate({name}) against Pebble at {directory} FAILED: {e}\n\
+                "issue_certificate({name}) against Pebble at {directory_url} FAILED: {e}\n\
                  (directory reachable + CA trusted? account/order/challenge/finalize step?)"
             )
         });
+    check_issued(name, &issued);
+}
+
+/// Check that `issued` is a certificate chain with its key.
+fn check_issued(name: &str, issued: &IssuedCert) {
     let certified = &issued.certified;
 
     // --- Assert we got a usable, non-empty cert chain ---
