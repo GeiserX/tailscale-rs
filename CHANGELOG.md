@@ -90,6 +90,34 @@ Record breaking or significant changes here. All dates are UTC.
 * **linux:** stop without an error when something is mounted over our resolv.conf ([a3f9759](https://github.com/GeiserX/tailscale-rs/commit/a3f9759e0c6a104fe0a8bfa4d65a510e1250b656))
 * **linux:** take our resolv.conf away also after a try that failed ([4e10305](https://github.com/GeiserX/tailscale-rs/commit/4e10305183680bd5c311129af534d5de97a5fa9f))
 
+<!-- changelog.d -->
+### Change details
+
+* **linux:** In TUN mode, MagicDNS now works with NetworkManager 1.26.0 to 1.26.5 and systemd-resolved.
+  These versions overwrite what a node tells systemd-resolved, so the node now gives its settings to
+  NetworkManager, as Go's `tailscaled` does. This needs `nmcli`.
+* **linux:** In TUN mode, MagicDNS now works on hosts where openresolv manages `/etc/resolv.conf`. The
+  node registers its settings there as exclusive, as Go's `tailscaled` does. It passes names outside the
+  tailnet on to the DNS servers that openresolv has from others, also after a new DHCP lease.
+* **linux:** When another program replaces `/etc/resolv.conf`, for example after a new DHCP lease, a node in
+  TUN mode sets it again and passes names outside the tailnet on to the new DNS servers. If a program
+  replaces the file ten times in a row, the node leaves it alone and gives a health warning, as Go's
+  `tailscaled` does.
+* **linux:** In TUN mode, MagicDNS now works on hosts that do not use systemd-resolved, such as most
+  containers. The node writes `/etc/resolv.conf` and keeps the file from before in
+  `/etc/resolv.pre-tailscale-backup.conf`, as Go's `tailscaled` does. It passes names outside the tailnet
+  on to the DNS servers from that file, and puts the file back when it stops. After a crash, the next
+  start in TUN mode or a call to `tailscale::clean_up_dns` puts it back.
+* **linux:** In TUN mode, MagicDNS now works on hosts where Debian's `resolvconf` manages
+  `/etc/resolv.conf`. The node gives its settings to that program, as Go's `tailscaled` does. It passes
+  names outside the tailnet on to the DNS servers that the program has from others, also after a new DHCP
+  lease. The script that this needs in `/etc/resolvconf/update-libc.d` goes away when the node stops.
+* **linux:** With systemd-resolved, the node turns LLMNR, multicast DNS, DNSSEC and DNS over TLS off for
+  its own interface, and it empties the DNS cache after a change. Before, MagicDNS names could fail on a
+  host that requires DNSSEC or DNS over TLS, and old answers could stay for a while. It sets all of this
+  again when systemd-resolved restarts, because versions before 252 do not keep the setting for TLS.
+<!-- /changelog.d -->
+
 ## [0.72.1](https://github.com/GeiserX/tailscale-rs/compare/v0.72.0...v0.72.1) (2026-12-30)
 
 
