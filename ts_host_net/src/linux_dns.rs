@@ -1328,11 +1328,14 @@ impl<F: Files> Direct<F> {
         if backup == Kind::Nothing {
             let ours =
                 |want: &Vec<u8>| self.files.read(RESOLV_CONF).is_ok_and(|text| text == *want);
-            let remove = self.created && self.want.as_ref().is_some_and(ours);
-            if remove {
-                self.files.remove(RESOLV_CONF)?;
+            if !self.created || !self.want.as_ref().is_some_and(ours) {
+                return Ok(false);
             }
-            return Ok(remove);
+            return match self.files.remove(RESOLV_CONF) {
+                // Something is mounted there by now, so the file is not ours to remove.
+                Err(error) if error.kind() == io::ErrorKind::ResourceBusy => Ok(false),
+                removed => removed.map(|()| true),
+            };
         }
         if self.writer()? == Writer::Other {
             self.files.remove(BACKUP).ok();
@@ -2102,7 +2105,8 @@ mod tests {
                     assert_eq!(etc.names(), ["resolv.conf"]);
                 }
                 stop(&mut direct, end()).unwrap();
-                assert!(etc.names().is_empty(), "{:?}", etc.names());
+                // Only a mount stays.
+                assert_eq!(etc.names().is_empty(), !etc.no_remove, "{:?}", etc.names());
             }
             // Another program has written its own by then.
             direct.set(&ours(), end()).unwrap();
