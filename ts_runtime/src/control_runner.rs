@@ -509,13 +509,14 @@ impl kameo::Actor for ControlRunner {
         let cert_domains = watch::Sender::new(Vec::new());
         let self_node = watch::Sender::new(None);
         #[cfg(feature = "acme")]
-        let cert_scope = watch::Sender::new(CertScope::default());
+        let cert_scope = watch::Sender::new(replayed.cert_scope);
         #[cfg(feature = "acme")]
-        let cert_renewal = cert_cache.spawn_renewal_loop(Arc::new(AcmeSetDnsIssuer {
-            config: params.config.clone(),
-            keys: Arc::clone(&cert_keys),
-            scope: cert_scope.subscribe(),
-        }));
+        let cert_renewal =
+            cert_cache.spawn_renewal_loop(Arc::new(RenewalIssuer(AcmeSetDnsIssuer {
+                config: params.config.clone(),
+                keys: Arc::clone(&cert_keys),
+                scope: cert_scope.subscribe(),
+            })));
 
         let mut runner = Self {
             client,
@@ -2150,12 +2151,27 @@ struct AcmeSetDnsIssuer {
 #[cfg(feature = "acme")]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CertScope {
-    /// Whether a netmap has come.
+    /// Whether there is a netmap, from control or from the cache of the last run.
     netmap: bool,
+    /// Whether control sent it in this run.
+    live: bool,
     /// Control's `CertDomains`.
     domains: Vec<String>,
     /// Whether the self node has `dns-subdomain-resolve`, which a wildcard needs.
     wildcards: bool,
+}
+
+#[cfg(feature = "acme")]
+impl CertScope {
+    /// The scope of a netmap with this self node and these `CertDomains`.
+    fn new(self_node: Option<&Node>, domains: Vec<String>, live: bool) -> Self {
+        Self {
+            netmap: self_node.is_some(),
+            live,
+            domains,
+            wildcards: self_node.is_some_and(Node::resolves_subdomains),
+        }
+    }
 }
 
 #[cfg(feature = "acme")]
@@ -2185,6 +2201,11 @@ impl ts_control::CertIssuer for AcmeSetDnsIssuer {
     > {
         let domain = domain.to_string();
         Box::pin(async move {
+            // An order needs control for its TXT record. Before control has answered, it could only fail, and
+            // count for the limits of the CA. A stored certificate needs no order.
+            if !self.scope.borrow().live {
+                return Err(ts_control::CertError::NoNetmap);
+            }
             let keys = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
             let issued = issue_cert_pair_inner(&self.config, &keys, &domain).await?;
             Ok(ts_control::CertBundle::from(issued))
@@ -2209,6 +2230,40 @@ impl ts_control::CertIssuer for AcmeSetDnsIssuer {
     }
 }
 
+/// The issuer of the renewal loop. It owns no name before control has answered. A renewal could only
+/// fail until then, and the wait after that failure would still delay it once control is there.
+/// Lookups and handshakes use [`AcmeSetDnsIssuer`], so they get a stored certificate meanwhile.
+#[cfg(feature = "acme")]
+struct RenewalIssuer(AcmeSetDnsIssuer);
+
+#[cfg(feature = "acme")]
+impl ts_control::CertIssuer for RenewalIssuer {
+    fn issue(
+        &self,
+        domain: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn core::future::Future<Output = Result<ts_control::CertBundle, ts_control::CertError>>
+                + Send
+                + '_,
+        >,
+    > {
+        self.0.issue(domain)
+    }
+
+    fn owns(&self, domain: &str) -> bool {
+        self.0.scope.borrow().live && self.0.owns(domain)
+    }
+}
+
+/// The directory of the CA that this node orders from.
+#[cfg(all(feature = "acme", not(test)))]
+const ACME_DIRECTORY: &str = ts_control::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY;
+
+/// A closed port of this host, so that no test of this crate can reach a real CA, also by mistake.
+#[cfg(all(feature = "acme", test))]
+const ACME_DIRECTORY: &str = "https://127.0.0.1:1/directory";
+
 /// Shared issuance core for [`AcmeSetDnsIssuer`]: load (or generate) the
 /// ACME account key, target Let's Encrypt production, and run one DNS-01 issuance, returning the
 /// full [`IssuedCert`](ts_control::acme::IssuedCert) so each caller projects out what it needs (one
@@ -2232,11 +2287,9 @@ async fn issue_cert_pair_inner(
         // Not in a running node: its control runner sets the cache.
         (None, None) => ts_control::acme::AcmeAccountKey::generate()?.0,
     };
-    let directory = ts_control::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
-        .parse()
-        .map_err(|e| {
-            ts_control::CertError::Acme(format!("parsing Let's Encrypt directory URL: {e}"))
-        })?;
+    let directory = ACME_DIRECTORY.parse().map_err(|e| {
+        ts_control::CertError::Acme(format!("parsing Let's Encrypt directory URL: {e}"))
+    })?;
     ts_control::issue_cert_pair_via_setdns(config, keys, name, &account_key, &directory).await
 }
 
@@ -2305,6 +2358,9 @@ struct Replayed {
     /// The tracker holds a block for the cached self: it was already expired at replay, or
     /// start-up published the block for its deadline while it waited for registration.
     blocked: bool,
+    /// The certificate names of the cached map, if the replay found its self node live.
+    #[cfg(feature = "acme")]
+    cert_scope: CertScope,
 }
 
 /// The netmap half of [`open_stored_state`]: publish the cached netmap, filtered under `chain`,
@@ -2368,6 +2424,22 @@ async fn replay_netmap_cache(
     let blocked = current
         .as_deref()
         .is_some_and(|node| node.key_expired_at_unix(now.timestamp()));
+    // The certificate names count before control answers, as in Go, whose cached map goes through
+    // `setControlClientStatusLocked` (`ipn/ipnlocal/local.go:3424-3440`). Go also accepts the names
+    // of an expired self node. Here they wait for a live map, as the tunnel does.
+    #[cfg(feature = "acme")]
+    let cert_scope = match current.as_deref().filter(|_| !blocked) {
+        Some(node) => CertScope::new(
+            Some(node),
+            update
+                .dns_config
+                .as_ref()
+                .map(|dns| dns.cert_domains.clone())
+                .unwrap_or_default(),
+            false,
+        ),
+        None => CertScope::default(),
+    };
     let deadline = current.and_then(|node| expiry_deadline(node, now));
     if !publish_map(env, Arc::new(update), install, blocked).await {
         return Replayed::default();
@@ -2383,6 +2455,8 @@ async fn replay_netmap_cache(
         home,
         deadline,
         blocked,
+        #[cfg(feature = "acme")]
+        cert_scope,
     }
 }
 
@@ -3544,15 +3618,17 @@ impl ControlRunner {
             msg.dns_config.as_ref(),
         );
         #[cfg(feature = "acme")]
-        self.cert_scope.send_replace(CertScope {
-            netmap: self.self_node.borrow().is_some(),
-            domains: self.cert_domains.borrow().clone(),
-            wildcards: self
-                .self_node
-                .borrow()
-                .as_ref()
-                .is_some_and(Node::resolves_subdomains),
-        });
+        {
+            let before = self.cert_scope.send_replace(CertScope::new(
+                self.self_node.borrow().as_ref(),
+                self.cert_domains.borrow().clone(),
+                true,
+            ));
+            // The renewal loop owned no name until now, so it sleeps although a renewal can be due.
+            if !before.live {
+                self.cert_cache.wake_loops();
+            }
+        }
 
         // The client wrote this update's control time before it sent the update, so after this
         // copy the cell holds that sample or a later one when the peer tracker installs it.
@@ -4486,7 +4562,24 @@ mod cert_owner_tests {
     use tokio::sync::watch;
     use ts_control::CertIssuer as _;
 
-    use super::{AcmeSetDnsIssuer, CertScope};
+    use super::{ACME_DIRECTORY, AcmeSetDnsIssuer, CertScope, issue_cert_pair_inner};
+
+    /// An order that a test starts with a good account key ends on this host.
+    #[tokio::test]
+    async fn no_order_of_a_test_reaches_a_real_ca() {
+        // First, so that nothing leaves this host if the address is wrong.
+        let directory: url::Url = ACME_DIRECTORY.parse().unwrap();
+        assert_eq!(directory.host_str(), Some("127.0.0.1"));
+
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..Default::default()
+        };
+        let keys = ts_keys::NodeState::generate();
+        let order = issue_cert_pair_inner(&config, &keys, "self.example.ts.net");
+        let order = tokio::time::timeout(core::time::Duration::from_secs(5), order).await;
+        assert!(order.expect("it ends at once").is_err());
+    }
 
     /// The runtime's issuer owns its `CertDomains` and the wildcard over each (Go
     /// `resolveCertDomain`, `feature/acme/cert.go:736-774`), so its renewal loop leaves another
@@ -4508,6 +4601,7 @@ mod cert_owner_tests {
         );
         scope_tx.send_replace(CertScope {
             netmap: true,
+            live: true,
             domains: me(),
             wildcards: false,
         });
@@ -4520,6 +4614,7 @@ mod cert_owner_tests {
         assert!(!issuer.owns("*.me.tail.ts.net"), "capability missing");
         scope_tx.send_replace(CertScope {
             netmap: true,
+            live: true,
             domains: me(),
             wildcards: true,
         });
@@ -4529,6 +4624,7 @@ mod cert_owner_tests {
         // Control can withdraw the names again.
         scope_tx.send_replace(CertScope {
             netmap: true,
+            live: true,
             ..CertScope::default()
         });
         assert!(!issuer.owns("me.tail.ts.net"));
@@ -4541,6 +4637,7 @@ mod cert_owner_tests {
     async fn a_denied_wildcard_is_refused_before_issuance() {
         let (_scope_tx, scope) = watch::channel(CertScope {
             netmap: true,
+            live: true,
             domains: vec!["me.tail.ts.net".to_owned()],
             wildcards: false,
         });

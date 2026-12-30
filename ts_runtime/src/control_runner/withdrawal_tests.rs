@@ -244,6 +244,9 @@ struct Setup {
     )>,
     /// Run a real control client over these streams.
     connect: Option<Connect>,
+    /// The certificate cache of the node, where the test looks at it.
+    #[cfg(feature = "acme")]
+    cert_cache: Option<Arc<ts_control::CertCache>>,
 }
 
 type Connect =
@@ -328,6 +331,8 @@ impl Rig {
                 .reauth
                 .unwrap_or(ts_control::Config::default().reauth_on_expiry),
             allow_http_key_fetch: setup.expiry_dials,
+            #[cfg(feature = "acme")]
+            cert_cache: setup.cert_cache,
             ..ts_control::Config::default()
         };
         let unused = LoginGen::next();
@@ -1929,6 +1934,9 @@ async fn a_map_without_the_self_node_judges_it_after_a_forward_wall_step() {
 /// after start-up arms the timer, so with nothing but keep-alives after it the tunnel is withdrawn.
 #[cfg(unix)]
 mod replay {
+    #[cfg(feature = "acme")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     pub(super) fn cache_with(label: &str, node: &str, peers: &str) -> std::path::PathBuf {
@@ -1990,6 +1998,272 @@ mod replay {
         .await;
         assert!(rig.last().withdrawn);
         assert!(rig.down("p", 2).await);
+    }
+
+    /// The names of the cached map count while control cannot be reached after a restart, as in Go
+    /// (`ipn/ipnlocal/local.go:3424-3440`), until a live map or a logout replaces them. A cached map
+    /// of an expired self node, or of another node key, gives none.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn the_cached_map_gives_the_certificate_names_until_control_answers() {
+        use ts_control::{CertError, CertIssuer as _};
+
+        const NAME: &str = "self.example.ts.net";
+        const DNS: &str = r#""DNSConfig": { "CertDomains": ["self.example.ts.net"] },"#;
+        let _clock = test_clock::install(at(0));
+        let start = async |label: &'static str, expiry: i64, own_key: bool| {
+            let rig = Rig::with(Setup {
+                cache: Some(Box::new(move |key| {
+                    let key = if own_key { key } else { [7; 32].into() };
+                    let node = self_json(&rfc3339(expiry), key);
+                    cache_with(label, &format!("{node} {DNS}"), PEER)
+                })),
+                ..Setup::default()
+            })
+            .await;
+            let Issuer(listener) = rig.runner.ask(ListenerIssuer).await.unwrap();
+            (rig, listener)
+        };
+
+        for (label, expiry, own_key) in [
+            ("names-expired", -60, true),
+            ("names-other-key", 3600, false),
+        ] {
+            let (_rig, listener) = start(label, expiry, own_key).await;
+            let answer = listener.check_netmap();
+            assert!(matches!(answer, Err(CertError::NoNetmap)), "{label}");
+            assert!(!listener.owns(NAME), "{label}");
+        }
+
+        let (rig, listener) = start("names", 3600, true).await;
+        assert!(listener.check_netmap().is_ok(), "the cached map counts");
+        assert!(listener.owns(NAME));
+        assert!(!listener.owns("other.example.ts.net"));
+        assert!(!listener.owns("*.self.example.ts.net"), "no wildcard");
+        rig.status(rig.server_error()).await;
+        assert!(listener.owns(NAME), "control cannot be reached");
+        rig.names(E0, &[]).await;
+        assert!(!listener.owns(NAME), "control withdrew the name");
+
+        let (rig, listener) = start("names-logout", 3600, true).await;
+        assert!(listener.owns(NAME));
+        // The client of this rig has ended, so the logout reports an error. The names go all the same.
+        assert!(rig.runner.ask(Logout).await.is_err());
+        assert!(matches!(listener.check_netmap(), Err(CertError::NoNetmap)));
+    }
+
+    /// While only the cached map is known, a stored certificate is handed out and nothing goes to the CA. Go
+    /// would start an order that cannot succeed. The map of control ends that.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn no_order_starts_before_control_answers() {
+        use ts_control::{CertCache, CertError};
+
+        const NAME: &str = "self.example.ts.net";
+        const DNS: &str = r#""DNSConfig": { "CertDomains": ["self.example.ts.net"] },"#;
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                let node = self_json(&rfc3339(3600), key);
+                cache_with("no-order", &format!("{node} {DNS}"), PEER)
+            })),
+            ..Setup::default()
+        })
+        .await;
+        let Issuer(mut listener) = rig.runner.ask(ListenerIssuer).await.unwrap();
+        // An order reads this key before its first request and stops there, so the test never reaches a CA.
+        let mut keys = ts_keys::NodeState::generate();
+        keys.acme_account_key = Some(vec![0].into());
+        listener.keys = Arc::new(std::sync::RwLock::new(Arc::new(keys)));
+
+        let dir = std::env::temp_dir().join(format!("ts-no-order-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let call = async || {
+            let cache = CertCache::new().with_dir(&dir);
+            cache.get_or_issue(NAME, None, &listener).await
+        };
+        for _ in 0..2 {
+            assert!(matches!(call().await, Err(CertError::NoNetmap)));
+        }
+
+        let cert = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
+        let pem = format!("{}{}", cert.key_pair.serialize_pem(), cert.cert.pem());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{NAME}.pem")), pem).unwrap();
+        assert_eq!(call().await.unwrap().cert_chain_pem, cert.cert.pem());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        rig.names(E0, &[NAME]).await;
+        let Err(CertError::Acme(why)) = call().await else {
+            panic!("control has answered, so the order starts")
+        };
+        assert!(why.contains("account key"), "{why}");
+    }
+
+    /// A wall clock the test sets. It counts how often it is read, which the renewal loop does on each
+    /// pass.
+    #[cfg(feature = "acme")]
+    #[derive(Debug)]
+    struct CountingClock {
+        now: std::sync::Mutex<DateTime<Utc>>,
+        reads: AtomicUsize,
+    }
+
+    #[cfg(feature = "acme")]
+    impl ts_control::CertClock for CountingClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            *self.now.lock().unwrap()
+        }
+    }
+
+    /// Collects the warnings of the certificate cache on this thread.
+    #[cfg(feature = "acme")]
+    #[derive(Clone, Default)]
+    struct CertWarnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[cfg(feature = "acme")]
+    impl CertWarnings {
+        fn all(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(feature = "acme")]
+    impl tracing::Subscriber for CertWarnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::WARN && meta.target().ends_with("::cert_cache")
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn core::fmt::Debug| {
+                    text.push_str(&format!("{field}={value:?} "));
+                },
+            );
+            self.0.lock().unwrap().push(text);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The renewal loop waits while only the cached map is known, and the first map of control wakes it. A
+    /// renewal that fails before that would put off the next attempt by up to an hour.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn the_first_live_map_starts_a_due_renewal_and_nothing_does_before() {
+        use tokio_rustls::{TlsConnector, rustls};
+        use ts_control::CertCache;
+
+        const NAME: &str = "self.example.ts.net";
+        const DNS: &str = r#""DNSConfig": { "CertDomains": ["self.example.ts.net"] },"#;
+        const DAY: i64 = 24 * 60 * 60;
+
+        let warnings = CertWarnings::default();
+        let _subscriber = tracing::subscriber::set_default(warnings.clone());
+
+        // A certificate for 90 days that is 61 days old: valid, and due since a day. The handshake below
+        // checks it against the real time.
+        let now = Utc::now();
+        let day = |offset: i64| {
+            rcgen::date_time_ymd(1970, 1, 1)
+                + Duration::from_secs((now.timestamp() + offset * DAY) as u64)
+        };
+        let mut params = rcgen::CertificateParams::new([NAME.to_owned()]).unwrap();
+        (params.not_before, params.not_after) = (day(-61), day(29));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let dir = std::env::temp_dir().join(format!("ts-live-map-renewal-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem = format!("{}{}", key.serialize_pem(), cert.pem());
+        std::fs::write(dir.join(format!("{NAME}.pem")), pem).unwrap();
+
+        let clock = Arc::new(CountingClock {
+            now: std::sync::Mutex::new(now),
+            reads: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CertCache::with_clock(clock.clone()).with_dir(&dir));
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                let node = self_json(&rfc3339(3600), key);
+                cache_with("live-map-renewal", &format!("{node} {DNS}"), PEER)
+            })),
+            cert_cache: Some(cache.clone()),
+            ..Setup::default()
+        })
+        .await;
+        let Issuer(listener) = rig.runner.ask(ListenerIssuer).await.unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = TlsConnector::from(Arc::new(client));
+
+        let got = cache.get_or_issue(NAME, None, &listener).await.unwrap();
+        assert_eq!(got.cert_chain_pem, cert.pem(), "the stored one");
+        let resolver = cache.resolver_for(NAME, Arc::new(listener)).unwrap();
+        let acceptor = ts_control::tls_acceptor_with_resolver(resolver).unwrap();
+        for _ in 0..5 {
+            *clock.now.lock().unwrap() += TimeDelta::hours(1);
+            let (near, far) = tokio::io::duplex(16 * 1024);
+            let (server, client) = tokio::join!(
+                acceptor.accept(near),
+                client.connect(NAME.try_into().unwrap(), far)
+            );
+            server.unwrap();
+            client.unwrap();
+            // The handshake wakes the loop. It must go back to sleep.
+            clock.reads.store(0, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let reads = clock.reads.load(Ordering::SeqCst);
+            assert!(reads < 10, "the loop spins: {reads} reads of the clock");
+            assert_eq!(cache.consecutive_failures(NAME), 0, "nothing was tried");
+            assert_eq!(warnings.all(), [""; 0], "nothing to warn about");
+        }
+
+        // An order reads the account key before its first request. It cannot use this one, so it stops there.
+        let kind = "RSA PRIVATE KEY";
+        let key = format!("-----BEGIN {kind}-----\nMAMCAQA=\n-----END {kind}-----\n");
+        std::fs::write(dir.join("acme-account.key.pem"), key).unwrap();
+
+        // From here on there is no lookup and no handshake.
+        rig.names(E0, &[NAME]).await;
+        let tried = async {
+            while cache.consecutive_failures(NAME) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), tried)
+            .await
+            .expect("the first live map starts the renewal");
+        rig.names(E0, &[NAME]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(cache.consecutive_failures(NAME), 1, "one attempt");
+        let warnings = warnings.all();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("not a usable P-256 key"),
+            "it stopped before the CA: {warnings:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A logout during start-up withdraws the replayed peers before it waits for the node-key

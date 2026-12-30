@@ -2648,7 +2648,11 @@ impl Device {
     ///
     /// It does not wait for the node: with `acme`, it fails with
     /// [`ts_control::CertError::NoNetmap`] before the first network map, which
-    /// [`self_node`](Self::self_node) waits for. `tsnet::Server::listen_tls` waits by itself.
+    /// [`self_node`](Self::self_node) waits for. The map that the node restores from
+    /// [`ts_control::Config::netmap_cache_dir`] counts too, if the node key in it is the current one
+    /// and has not expired. With that map alone, only a certificate that is stored in
+    /// [`ts_control::Config::cert_dir`] is served, and no order starts.
+    /// `tsnet::Server::listen_tls` waits by itself.
     pub async fn listen_tls(
         &self,
         cfg: &ts_control::ServeConfig,

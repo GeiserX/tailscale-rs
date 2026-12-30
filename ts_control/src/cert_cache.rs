@@ -776,14 +776,18 @@ impl CertCache {
             .unwrap_or_else(|e| e.into_inner())
             .rate_limits
             .remove(domain);
+        let result = issuer.issue(domain).await;
         #[cfg(feature = "acme")]
-        if self.store.is_none() && !self.warned_no_store.swap(true, Ordering::Relaxed) {
+        if self.store.is_none()
+            // There was no order: control has not answered yet.
+            && !matches!(result, Err(CertError::NoNetmap))
+            && !self.warned_no_store.swap(true, Ordering::Relaxed)
+        {
             tracing::warn!(
                 "no folder for certificates is set, so each new start orders a new one; Let's Encrypt \
                  gives 5 per 7 days for the same names"
             );
         }
-        let result = issuer.issue(domain).await;
         // Whatever happens to it next: the order counts for the limits of the CA.
         #[cfg(feature = "acme")]
         if let (Ok(bundle), Some(store)) = (&result, &self.store)
@@ -1454,8 +1458,9 @@ impl CertCache {
         self.wake_loops();
     }
 
-    /// Wake every renewal loop sharing this cache (Go `refresh.go` re-checks all domains).
-    fn wake_loops(&self) {
+    /// Wake every renewal loop sharing this cache (Go `refresh.go` re-checks all domains). Call it when
+    /// an issuer begins to [own](CertIssuer::owns) a name, as a loop does not notice that by itself.
+    pub fn wake_loops(&self) {
         self.wake.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -3771,6 +3776,40 @@ mod tests {
             let again = cache.get_or_issue(NAME, None, &ca).await.unwrap();
             assert_eq!(again.cert_chain_pem, first.cert_chain_pem);
             assert_eq!(rig.ca.calls(), 1);
+        }
+
+        /// Without a folder there is one warning, with the first order. A call that stops before the order, because
+        /// control has not answered yet, gives none, and neither does a cache with a folder.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn a_missing_folder_gives_one_warning_with_the_first_order() {
+            struct NoControl;
+            impl CertIssuer for NoControl {
+                fn issue(
+                    &self,
+                    _: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    Box::pin(async { Err(CertError::NoNetmap) })
+                }
+            }
+            let rig = Rig::new("warning");
+            rig.get(&rig.start()).await.unwrap();
+            let cache = CertCache::with_clock(rig.clock.clone());
+            let err = cache.get_or_issue(NAME, None, &NoControl).await;
+            assert!(matches!(err, Err(CertError::NoNetmap)));
+            assert!(!logs_contain("no folder for certificates"));
+
+            rig.get(&cache).await.unwrap();
+            let wildcard = format!("*.{NAME}");
+            cache.get_or_issue(&wildcard, None, &rig.ca).await.unwrap();
+            logs_assert(|lines| {
+                let warned = |l: &&&str| l.contains("no folder for certificates");
+                match lines.iter().filter(warned).count() {
+                    1 => Ok(()),
+                    n => Err(format!("{n} warnings")),
+                }
+            });
         }
 
         /// A cache without a folder has one account key for all its orders too.
