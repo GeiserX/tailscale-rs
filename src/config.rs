@@ -139,8 +139,10 @@ pub struct Config {
     /// forwarder rejects IPv6 traffic (TCP RST / ICMPv6 prohibited) so clients fall back to IPv4
     /// immediately.
     ///
-    /// With [`forward_exit_egress`](Config::forward_exit_egress), DNS questions of those peers go to the
-    /// DNS server of this host, also for names that have a split-DNS server in the tailnet, as in Go.
+    /// With [`forward_exit_egress`](Config::forward_exit_egress) and
+    /// [`peerapi_port`](Config::peerapi_port), this node also answers the DNS questions of those peers.
+    /// They go to [`exit_node_dns`](Config::exit_node_dns) if that is set, also for names that have a
+    /// split-DNS server in the tailnet. `docs/caveats.md` names the other cases.
     pub advertise_exit_node: bool,
 
     /// TCP ports the inbound forwarder accepts and splices to real OS sockets, for every advertised

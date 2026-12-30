@@ -164,11 +164,20 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 
 ### Answering DNS for nodes that use this one as an exit node
 
-An exit node with `forward_exit_egress` also answers the DNS questions of the nodes that use it. It sends
-every name that it does not know itself to the DNS server of its own host, as in Go. This includes the
-names for which the tailnet sets another DNS server (split DNS). So the host's DNS server sees these
-private names, and they resolve only if it knows them. The node uses the DNS servers of the tailnet only
-if the host has none.
+An exit node with `forward_exit_egress` and `peerapi_port` also answers the DNS questions of the nodes that
+use it. With `accept_dns` off, it refuses them.
+
+`exit_node_dns` sets the DNS server for these questions. The node then sends every name that it does not
+know itself to that server, as a Go exit node does with the DNS server of its host. This includes the names
+for which the tailnet sets another DNS server (split DNS). So the server sees these private names, and they
+resolve only if it knows them.
+
+Without `exit_node_dns`, an App Connector uses the DNS server of its host in the same way. Any other exit
+node uses the DNS servers of the tailnet. If it can reach no default one of them, it can use the DNS servers
+of its host for the other names. That is so only in TUN mode on a Linux host that cannot split DNS.
+
+With `exit_proxy`, the node does not use `exit_node_dns` or the DNS servers of its host for these
+questions, because they would show the address that the proxy hides.
 
 ### Carrying IPv6 for other nodes
 
