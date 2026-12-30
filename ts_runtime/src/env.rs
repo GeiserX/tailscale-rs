@@ -704,13 +704,15 @@ impl Env {
     /// resolver of this host when no [`exit_node_dns`](ts_control::Config::exit_node_dns) is set,
     /// also when it is an exit node (Go v1.106.0 `net/dns/resolver/tsdns.go:522-553`). Behind an
     /// [`exit_proxy`](Env::exit_proxy) there is no host resolver, for the reason that
-    /// [`exit_host_resolver`](Env::exit_host_resolver) gives.
+    /// [`exit_host_resolver`](Env::exit_host_resolver) gives. The resolvers of the tailnet are then asked
+    /// through the proxy or the tailnet.
     pub(crate) fn peer_dns_resolver(&self, app_connector: bool) -> PeerDnsResolver {
-        if app_connector && self.exit_proxy.is_none() {
+        let resolver = if app_connector && self.exit_proxy.is_none() {
             PeerDnsResolver::with_system(self.exit_node_dns_rx.clone(), RESOLV_CONF.into())
         } else {
             self.exit_host_resolver().into()
-        }
+        };
+        resolver.behind(self.exit_proxy.clone())
     }
 
     /// Build an [`Env`] and the runtime-mutable preference [`watch::Sender`]s separately, so each

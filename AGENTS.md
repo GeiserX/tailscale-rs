@@ -28,6 +28,9 @@ host's real IP never appears upstream.
   rejects forbidden exit destinations (loopback / link-local / unspecified). Proxy credentials
   are redacted from `Debug`. The default `DirectDialer` structurally refuses exit egress, so the
   real origin IP can never leak by accident.
+- **DNS for exit-node clients** (peerAPI DoH) takes the same way. `DnsView::for_peers` gives the proxy to
+  `select_dial_transport`, which every question to a resolver goes by: a resolver without a route in the
+  tailnet is reached through the proxy or not at all. The node's own questions do not use the proxy.
 - **Deployer note — the SSRF guard is scoped to `ExitNode` flows by design.** The
   forbidden-destination check (`exit_dst_is_forbidden`) gates only the `0.0.0.0/0` and `::/0` exit class; a
   `Subnet` flow (a destination covered by a *narrower* advertised route) skips it, because a subnet

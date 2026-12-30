@@ -59,7 +59,8 @@
 //!   IP can't leak. A residential node that sets `forward_exit_egress = true` opts into serving
 //!   recursion. That recursion goes to the exit host's own resolver over a host socket when one is
 //!   configured and no exit proxy is (the same egress the node's exit traffic takes), and otherwise
-//!   out over the **overlay** (same as MagicDNS).
+//!   to the tailnet's resolvers (same as MagicDNS). With an exit proxy, those that are asked over HTTPS
+//!   and have no route in the tailnet are reached through it ([`DnsView::for_peers`]).
 //!
 //! ## Two paths for a forwarded client's DNS (tsr-c39)
 //!
@@ -378,11 +379,13 @@ pub(crate) async fn handle_conn(
 
     // Sample the host resolver per request (after headers/body arrive and right before resolving),
     // so that a change takes effect for requests sent on already-accepted connections.
+    let exit_proxy = host_resolver.exit_proxy.as_ref();
     let host_resolver = host_resolver.current();
     // An App Connector also answers recursive DNS for authorized peers (Go
     // `ipn/ipnlocal/peerapi.go:827`, `OfferingExitNode() || OfferingAppConnector()`).
     let allow_recursive = forward_exit_egress || app_connector.is_some();
     let asked = query.clone();
+    let view = view.for_peers(exit_proxy);
     let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
         server_plan(now, &asked, allow_recursive, host_resolver)
     });
@@ -406,6 +409,8 @@ pub(crate) struct PeerDnsResolver {
     explicit: watch::Receiver<Option<SocketAddr>>,
     /// The `resolv.conf` to use while `explicit` is unset.
     system: Option<Arc<std::path::Path>>,
+    /// The way out for the questions of peers, in place of the sockets of the host.
+    exit_proxy: Option<Arc<ts_forwarder::ProxyExitDialer>>,
 }
 
 impl From<watch::Receiver<Option<SocketAddr>>> for PeerDnsResolver {
@@ -413,6 +418,7 @@ impl From<watch::Receiver<Option<SocketAddr>>> for PeerDnsResolver {
         Self {
             explicit,
             system: None,
+            exit_proxy: None,
         }
     }
 }
@@ -425,7 +431,14 @@ impl PeerDnsResolver {
         Self {
             explicit,
             system: Some(resolv_conf.into()),
+            exit_proxy: None,
         }
+    }
+
+    /// Send the questions of peers through `proxy`, and none to a resolver of the host.
+    pub(crate) fn behind(self, proxy: Option<ts_forwarder::ProxyConfig>) -> Self {
+        let exit_proxy = proxy.map(ts_forwarder::ProxyExitDialer::new).map(Arc::new);
+        Self { exit_proxy, ..self }
     }
 
     #[cfg(test)]
@@ -435,6 +448,9 @@ impl PeerDnsResolver {
 
     /// The resolver to use now. `None` leaves the query to the tailnet's resolvers.
     pub(crate) fn current(&self) -> Option<SocketAddr> {
+        if self.exit_proxy.is_some() {
+            return None;
+        }
         let explicit = *self.explicit.borrow();
         explicit.or_else(|| {
             let contents = std::fs::read_to_string(self.system.as_deref()?).ok()?;
@@ -2247,6 +2263,17 @@ mod tests {
             resolver: SocketAddr,
             connector: Option<&crate::app_connector::AppConnector>,
         ) -> Vec<u8> {
+            let resolver = watch::channel(Some(resolver)).1.into();
+            self.ask_with(src, &resolver, false, connector).await
+        }
+
+        async fn ask_with(
+            &self,
+            src: Ipv4Addr,
+            resolver: &PeerDnsResolver,
+            forward_exit_egress: bool,
+            connector: Option<&crate::app_connector::AppConnector>,
+        ) -> Vec<u8> {
             let ask = self.post(src, DOH_ADDR.parse().unwrap());
             let serve = async {
                 let mut stream = self.listener.accept().await.unwrap();
@@ -2260,7 +2287,6 @@ mod tests {
                         break end;
                     }
                 };
-                let resolver = watch::channel(Some(resolver)).1.into();
                 let view_rx = self.view_tx.subscribe();
                 let newest = view_rx.borrow().clone();
                 let judged = self.judged.clone().unwrap_or(Some(newest));
@@ -2277,8 +2303,8 @@ mod tests {
                     || judged.clone(),
                     &view_rx,
                     &self.filter,
-                    false,
-                    &resolver,
+                    forward_exit_egress,
+                    resolver,
                     connector,
                 )
                 .await
@@ -2358,6 +2384,131 @@ mod tests {
             dns.judged = Some(judged);
             let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
             assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        }
+    }
+
+    /// A listener that closes each connection, and how many there were.
+    async fn closing_server() -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinSet<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = connections.clone();
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(async move {
+            while listener.accept().await.is_ok() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (addr, connections, task)
+    }
+
+    /// What [`crate::Env`] gives the DNS server for peers with these settings.
+    fn resolver_with(egress: bool, connector: bool, proxy: Option<SocketAddr>) -> PeerDnsResolver {
+        let config = ts_control::Config {
+            forward_exit_egress: egress,
+            exit_proxy: proxy.map(|addr| ts_control::ExitProxyConfig {
+                addr,
+                scheme: ts_control::ExitProxyScheme::HttpConnect,
+                auth: None,
+            }),
+            ..Default::default()
+        };
+        let (env, _prefs) = crate::Env::new_with_runtime_txs(
+            ts_keys::NodeState::generate(),
+            watch::channel(false).1,
+            crate::env::ForwarderConfig::from_control_config(&config),
+        );
+        env.peer_dns_resolver(connector)
+    }
+
+    /// Behind an exit proxy, a peer's question uses the proxy or the tailnet, also over HTTPS.
+    #[tokio::test]
+    async fn the_exit_proxy_applies_to_the_dns_of_peers() {
+        let dns = PeerDns::start().await;
+        let (server, connections, _task) = closing_server().await;
+        let (proxy, _, _proxy_task) = closing_server().await;
+        dns.view_tx.send_modify(|view| {
+            Arc::make_mut(view).cfg.resolvers = vec![ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Doh {
+                    url: format!("https://{server}/dns-query"),
+                    bootstrap_resolution: vec![],
+                },
+                use_with_exit_node: false,
+            }];
+        });
+        let app = crate::app_connector::tests::connector(&["app.example.com"], &[]);
+        let count = || connections.load(std::sync::atomic::Ordering::SeqCst);
+        let mut from_host = Vec::new();
+        // Whether the traffic of peers leaves here, this is an App Connector, and there is a proxy.
+        for (egress, connector, proxied) in [
+            (true, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let resolver = resolver_with(egress, connector, proxied.then_some(proxy));
+            let before = count();
+            let connector = connector.then_some(&app);
+            let response = dns.ask_with(DOH_PEER, &resolver, egress, connector).await;
+            assert_eq!(doh_rcode(&response), RCODE_SERVFAIL);
+            from_host.push(count() - before);
+        }
+        assert_eq!(from_host, [1, 0, 0, 0]);
+    }
+
+    /// The proxy gets the question for a public resolver. If it gives no connection, the peer gets an
+    /// error: there is no other way out.
+    #[tokio::test]
+    async fn a_peers_question_goes_through_the_exit_proxy_or_nowhere() {
+        let dns = PeerDns::start().await;
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            while let Ok((mut stream, _)) = proxy.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = stream.read_u8().await else {
+                        break;
+                    };
+                    head.push(byte);
+                }
+                let line = String::from_utf8(head)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                asked_tx.send(line).unwrap();
+                drop(stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await);
+            }
+        });
+        let resolver = |ip: &str| ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Doh {
+                url: "https://dns.example/dns-query".to_owned(),
+                bootstrap_resolution: vec![ip.parse().unwrap()],
+            },
+            use_with_exit_node: false,
+        };
+        let behind = resolver_with(true, false, Some(addr));
+        for (ip, through) in [
+            ("203.0.113.7", true),
+            // The proxy carries no IPv6, and gets no address of a private network.
+            ("2001:db8::7", false),
+            ("192.168.77.7", false),
+        ] {
+            dns.view_tx.send_modify(|view| {
+                Arc::make_mut(view).cfg.resolvers = vec![resolver(ip)];
+            });
+            let response = dns.ask_with(DOH_PEER, &behind, true, None).await;
+            assert_eq!(doh_rcode(&response), RCODE_SERVFAIL, "{ip}");
+            let expected = through.then(|| format!("CONNECT {ip}:443 HTTP/1.1"));
+            assert_eq!(asked.try_recv().ok(), expected, "{ip}");
         }
     }
 
