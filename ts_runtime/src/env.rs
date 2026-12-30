@@ -582,12 +582,35 @@ pub struct Env {
     pub shutdown: watch::Receiver<bool>,
 }
 
+/// Select the exit node `to`, for a `send_if_modified` on the cell of the selection. Returns whether that
+/// changes it: the same one again is no change, so control keeps the ID that it has.
+///
+/// A change drops the ID at once, under the lock of the selection. The route updater would do it too, but
+/// only later, and by then the same name can be selected again and get the ID from before.
+///
+/// Whoever holds both cells takes the selection first and the resolved ID second, as here. The other order
+/// can lock up.
+pub(crate) fn change_exit_node(
+    selected: &mut Option<ts_control::ExitNodeSelector>,
+    resolved: &watch::Sender<Option<ResolvedExitNode>>,
+    to: Option<ts_control::ExitNodeSelector>,
+) -> bool {
+    if *selected == to {
+        return false;
+    }
+    *selected = to;
+    resolved.send_if_modified(|resolved| resolved.take().is_some());
+    true
+}
+
 /// An exit node that a caller wants to select. The rest of the node does not see it until the host has
 /// its routes: the overlay router would already send traffic to an exit node that the host then refuses.
 #[cfg(feature = "tun")]
 pub(crate) struct ExitNodeCandidate {
     selector: ts_control::ExitNodeSelector,
     exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// [`Env::resolved_exit_node`].
+    resolved: Arc<watch::Sender<Option<ResolvedExitNode>>>,
     /// Changes only under the lock of `exit_node`, so that a late [`select`](Self::select) cannot
     /// follow a [`give_up`](Self::give_up).
     given_up: core::sync::atomic::AtomicBool,
@@ -598,10 +621,12 @@ impl ExitNodeCandidate {
     pub(crate) fn new(
         selector: ts_control::ExitNodeSelector,
         exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+        resolved: Arc<watch::Sender<Option<ResolvedExitNode>>>,
     ) -> Self {
         Self {
             selector,
             exit_node,
+            resolved,
             given_up: Default::default(),
         }
     }
@@ -614,11 +639,8 @@ impl ExitNodeCandidate {
     /// Make this the selected exit node, unless the caller has given it up.
     pub(crate) fn select(&self) {
         self.exit_node.send_if_modified(|selected| {
-            if self.is_given_up() || selected.as_ref() == Some(&self.selector) {
-                return false;
-            }
-            *selected = Some(self.selector.clone());
-            true
+            !self.is_given_up()
+                && change_exit_node(selected, &self.resolved, Some(self.selector.clone()))
         });
     }
 
@@ -627,9 +649,7 @@ impl ExitNodeCandidate {
         self.exit_node.send_if_modified(|selected| {
             self.given_up
                 .store(true, core::sync::atomic::Ordering::SeqCst);
-            let changed = *selected != previous;
-            *selected = previous;
-            changed
+            change_exit_node(selected, &self.resolved, previous)
         });
     }
 }
