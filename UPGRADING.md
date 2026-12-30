@@ -3,6 +3,20 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.73.0
+
+### DNS on Linux
+
+- In TUN mode on a host without systemd-resolved, a node now replaces `/etc/resolv.conf` while it runs.
+  Where Debian's `resolvconf` or openresolv manages that file, the node gives its settings to that program
+  instead. Before, it left DNS alone and gave a health warning. If you do not want that, set
+  `Config::accept_dns` to `false`, or call `Device::set_accept_dns(false)` on a running node.
+- If the node crashes on a host where it sets DNS in one of these three ways, names do not resolve on
+  that host until the node starts again in TUN mode. The start puts the old settings back before it
+  contacts the control server. To repair the host without a start, call `tailscale::clean_up_dns`.
+- In TUN mode with NetworkManager 1.26.0 to 1.26.5 and systemd-resolved, setting DNS now needs `nmcli`,
+  which comes with NetworkManager.
+
 ## 0.72.1
 
 ### Data that the node sends to the control server

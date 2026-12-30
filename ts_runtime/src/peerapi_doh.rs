@@ -2512,6 +2512,48 @@ mod tests {
         }
     }
 
+    /// On a host that cannot split DNS, MagicDNS knows the resolvers of the host. A peer's question gets
+    /// there only if the traffic of peers leaves from the host itself.
+    #[tokio::test]
+    async fn behind_an_exit_proxy_no_resolver_of_the_host_sees_a_peers_question() {
+        let dns = PeerDns::start().await;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let (server, _task) = host_resolver(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        let set_host_resolver = |addr| {
+            dns.view_tx.send_modify(|view| {
+                let view = Arc::make_mut(view);
+                view.cfg.resolvers.clear();
+                view.base_resolvers = vec![ts_control::DnsResolver {
+                    transport: ts_control::ResolverTransport::Udp(addr),
+                    use_with_exit_node: false,
+                }];
+            });
+        };
+        let (proxy, through_proxy, _proxy_task) = closing_server().await;
+        // One that is asked over HTTPS does not get it through the proxy either.
+        set_host_resolver("8.8.8.8:53".parse().unwrap());
+        let resolver = resolver_with(true, false, Some(proxy));
+        let response = dns.ask_with(DOH_PEER, &resolver, true, None).await;
+        assert_eq!(doh_rcode(&response), RCODE_SERVFAIL);
+        assert_eq!(through_proxy.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        set_host_resolver(server);
+        for (proxied, rcode, questions) in [(true, RCODE_SERVFAIL, 0), (false, 0, 1)] {
+            let resolver = resolver_with(true, false, proxied.then_some(proxy));
+            let response = dns.ask_with(DOH_PEER, &resolver, true, None).await;
+            assert_eq!(
+                asked.load(std::sync::atomic::Ordering::SeqCst),
+                questions,
+                "behind a proxy: {proxied}"
+            );
+            assert_eq!(doh_rcode(&response), rcode);
+        }
+    }
+
     /// In TUN mode the questions of peers go out through the interface, not through the netstack that
     /// serves them: that one gets no replies. Without the interface they go nowhere.
     #[cfg(all(feature = "tun", any(target_os = "macos", target_os = "linux")))]

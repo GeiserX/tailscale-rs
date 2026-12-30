@@ -138,6 +138,12 @@ pub struct Config {
     /// peers' traffic egresses via our IP, it is strictly opt-in. On a host without IPv6, the
     /// forwarder rejects IPv6 traffic (TCP RST / ICMPv6 prohibited) so clients fall back to IPv4
     /// immediately.
+    ///
+    /// With [`forward_exit_egress`](Config::forward_exit_egress) and
+    /// [`peerapi_port`](Config::peerapi_port), this node also answers the DNS questions of those peers.
+    /// They go to [`exit_node_dns`](Config::exit_node_dns) if that is set and there is no
+    /// [`exit_proxy`](Config::exit_proxy), also for names that have a split-DNS server in the tailnet.
+    /// `docs/caveats.md` names the other cases.
     pub advertise_exit_node: bool,
 
     /// TCP ports the inbound forwarder accepts and splices to real OS sockets, for every advertised
@@ -217,7 +223,8 @@ pub struct Config {
     /// their DNS to its peerAPI DoH endpoint (`/dns-query`); they assume any node of this
     /// capability version can do that, so an exit node needs it for its users' DNS to work.
     /// Recursive answers require [`forward_exit_egress`](Config::forward_exit_egress) and go to
-    /// [`exit_node_dns`](Config::exit_node_dns) when set.
+    /// [`exit_node_dns`](Config::exit_node_dns) if that is set and there is no
+    /// [`exit_proxy`](Config::exit_proxy).
     pub peerapi_port: Option<u16>,
 
     /// Optional receive-only TCP buffer size in bytes for the application and forwarding

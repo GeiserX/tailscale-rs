@@ -30,6 +30,8 @@ const FROM_PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const FROM_BEHIND: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
 const FROM_EXIT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const FROM_SELF: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 4);
+const FROM_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
+const FROM_DHCP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 6);
 
 #[derive(Clone, Copy, Debug)]
 enum Over {
@@ -207,6 +209,126 @@ async fn dials_by_name(tun: &Device, peer: &Device, name: &str) {
     })
     .await;
     round_trip(&mut client.unwrap(), &mut server.unwrap(), b"by name").await;
+}
+
+/// A host where programs read their name servers from `/etc/resolv.conf`, as in most containers. Its
+/// programs get the names of the tailnet and all others, also after another program replaces the file,
+/// and the file is back at the end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_sets_dns_without_systemd_resolved() {
+    if !in_new_netns("tun_dns::root_a_tun_device_sets_dns_without_systemd_resolved") {
+        return;
+    }
+    // Nothing in here may reach the services of the machine.
+    for hidden in ["/run/dbus", "/run/systemd"] {
+        if std::path::Path::new(hidden).exists() {
+            sh(&format!("mount -t tmpfs tmpfs {hidden}"));
+        }
+    }
+    // A bus that does not answer yet. The node asks again, and then there is none.
+    let busctl = "#!/bin/sh\n[ -e /etc/asked ] && exit 1\n: > /etc/asked\nexec sleep 1000\n";
+    std::fs::write("/etc/busctl", busctl).unwrap();
+    sh("chmod +x /etc/busctl");
+    sh(&format!("mount --bind /etc/busctl {}", sh("which busctl")));
+    sh("ip link set lo up");
+    const RESOLV_CONF: &str = "/etc/resolv.conf";
+    const BACKUP: &str = "/etc/resolv.pre-tailscale-backup.conf";
+    let read = || std::fs::read_to_string(RESOLV_CONF).unwrap();
+    std::fs::write("/etc/nsswitch.conf", "hosts: files dns\n").unwrap();
+    std::fs::remove_file(RESOLV_CONF).ok();
+    std::fs::write(RESOLV_CONF, "nameserver 127.0.0.2\n").unwrap();
+    serve_on_host((Ipv4Addr::new(127, 0, 0, 2), 53).into(), FROM_HOST).await;
+    serve_on_host((Ipv4Addr::new(127, 0, 0, 3), 53).into(), FROM_DHCP).await;
+
+    let net = Net::start().await;
+    let peer = net.join("peer").await;
+    let peer_v4 = peer.ipv4_addr().await.unwrap().to_string();
+    let tun = net.join_with(tun_config(&net)).await;
+    let looks_up = |name: &str| format!("getent ahostsv4 {name}");
+    prints(&looks_up("peer.example.ts.net"), &peer_v4).await;
+    prints(&looks_up("a.example.org"), &FROM_HOST.to_string()).await;
+    assert!(read().contains("nameserver 100.100.100.100\n"));
+
+    let from_dhcp = "nameserver 127.0.0.3\n";
+    std::fs::write(RESOLV_CONF, from_dhcp).unwrap();
+    prints(&looks_up("peer.example.ts.net"), &peer_v4).await;
+    prints(&looks_up("a.example.org"), &FROM_DHCP.to_string()).await;
+    prints(
+        &format!("cat {RESOLV_CONF}"),
+        "nameserver 100.100.100.100\n",
+    )
+    .await;
+
+    let ours = read();
+    assert!(tun.shutdown(None).await);
+    assert_eq!(read(), from_dhcp);
+    assert!(!std::path::Path::new(BACKUP).exists());
+
+    // What a killed process leaves.
+    std::fs::rename(RESOLV_CONF, BACKUP).unwrap();
+    std::fs::write(RESOLV_CONF, ours).unwrap();
+    tailscale::clean_up_dns().unwrap();
+    assert_eq!(read(), from_dhcp);
+    assert!(!std::path::Path::new(BACKUP).exists());
+}
+
+/// A service manager can give a program a read-only `/etc`. The node then works without the DNS settings
+/// of the host, which stay as they are, and says why in its health.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_works_with_a_read_only_etc() {
+    if !in_new_netns("tun_dns::root_a_tun_device_works_with_a_read_only_etc") {
+        return;
+    }
+    for hidden in ["/run/dbus", "/run/systemd"] {
+        if std::path::Path::new(hidden).exists() {
+            sh(&format!("mount -t tmpfs tmpfs {hidden}"));
+        }
+    }
+    sh(&format!("mount --bind /bin/false {}", sh("which busctl")));
+    sh("ip link set lo up");
+    const RESOLV_CONF: &str = "/etc/resolv.conf";
+    let of_host = "nameserver 127.0.0.2\n";
+    std::fs::write("/etc/nsswitch.conf", "hosts: files dns\n").unwrap();
+    std::fs::remove_file(RESOLV_CONF).ok();
+    std::fs::write(RESOLV_CONF, of_host).unwrap();
+    serve_on_host((Ipv4Addr::new(127, 0, 0, 2), 53).into(), FROM_HOST).await;
+    let names = || {
+        let names = std::fs::read_dir("/etc").unwrap();
+        let mut names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    sh("mount -o remount,bind,ro /etc");
+    let refused = std::fs::write(RESOLV_CONF, "").unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+    let net = Net::start().await;
+    let peer = net.join("peer").await;
+    let tun = net.join_with(tun_config(&net)).await;
+    let is_told = || {
+        let health = tun.health();
+        (health.iter()).any(|warning| warning.contains("Read-only file system"))
+    };
+    within("the health warning", async {
+        while !is_told() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    dials_by_name(&tun, &peer, "peer.example.ts.net").await;
+    // The node tries again after one second and after two more.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(is_told(), "{:?}", tun.health());
+    let answer = ask(MAGIC_DNS.parse().unwrap(), "peer.example.ts.net", Over::Udp).await;
+    assert_eq!(answer, Ok(peer.ipv4_addr().await.unwrap()));
+    prints("getent ahostsv4 a.example.org", &FROM_HOST.to_string()).await;
+
+    assert!(tun.shutdown(None).await);
+    assert_eq!(std::fs::read_to_string(RESOLV_CONF).unwrap(), of_host);
+    assert_eq!(names(), before);
 }
 
 /// In namespaces of its own: an exit node takes the traffic of the whole machine, and the settings

@@ -32,6 +32,8 @@ mod tun_dns;
 mod tun_listen;
 #[cfg(all(feature = "tun", target_os = "linux"))]
 mod tun_peerapi;
+#[cfg(all(feature = "tun", target_os = "linux"))]
+mod tun_resolvconf;
 
 use core::{future::Future, time::Duration};
 
