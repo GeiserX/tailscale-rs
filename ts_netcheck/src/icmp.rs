@@ -42,7 +42,12 @@ pub(crate) type OpenEcho = fn() -> io::Result<Arc<dyn EchoSocket>>;
 /// socket that some systems give to every process, and neither does this.
 struct RawEcho(tokio::net::UdpSocket);
 
-/// Open a raw ICMP socket. If its packets could go into the tunnel, there is none.
+/// Open a raw ICMP socket that goes around the tunnel, or none if that gives an error.
+///
+/// The bypass can be missing without an error. On Linux that is so if the process may not set the
+/// mark. Go then binds the socket to the interface of the default route
+/// (`net/netns/netns_linux.go`), and this crate does not yet. On macOS and Windows it is so without a
+/// default route, as in Go (`net/netns/netns_darwin.go`, `net/netns/netns_windows.go`).
 pub(crate) fn open_raw() -> io::Result<Arc<dyn EchoSocket>> {
     Ok(Arc::new(RawEcho(raw_socket()?)))
 }
