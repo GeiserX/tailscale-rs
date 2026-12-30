@@ -508,10 +508,14 @@ fn parse_directory(body: &[u8]) -> Result<Directory, CertError> {
 ///
 /// `start` is the start of the order. The request has no nonce that the CA could refuse, so such an
 /// answer gets no time beyond the first tries.
+///
+/// `end` is when the caller stops waiting, if it does. A rate limit that lasts until then is returned
+/// at once, because the caller could not tell it from a slow answer.
 async fn acme_get_retrying(
     url: &Url,
     what: &str,
     start: tokio::time::Instant,
+    end: Option<tokio::time::Instant>,
 ) -> Result<Parts, CertError> {
     let mut tries = 0;
     loop {
@@ -528,6 +532,10 @@ async fn acme_get_retrying(
         let Some(delay) = parts.retry_delay(tries, elapsed) else {
             return Err(status_err(what, &parts));
         };
+        let too_late = end.is_some_and(|end| tokio::time::Instant::now() + delay >= end);
+        if too_late && parts.is_rate_limit() {
+            return Err(status_err(what, &parts));
+        }
         tokio::time::sleep(delay).await;
     }
 }
@@ -550,11 +558,12 @@ struct Session<'a> {
 impl Session<'_> {
     /// The nonce for the next request. It is used only once: without a fresh one from the last
     /// answer, the CA is asked for one (Go `popNonce`, `tempfork/acme/acme.go:692-717`).
-    async fn next_nonce(&mut self) -> Result<String, CertError> {
+    /// `end` is that of [`acme_get_retrying`].
+    async fn next_nonce(&mut self, end: Option<tokio::time::Instant>) -> Result<String, CertError> {
         if let Some(nonce) = self.nonce.take() {
             return Ok(nonce);
         }
-        acme_get_retrying(&self.directory.new_nonce, "newNonce", self.start)
+        acme_get_retrying(&self.directory.new_nonce, "newNonce", self.start, end)
             .await?
             .header("replay-nonce")
             .ok_or_else(|| CertError::Acme("newNonce response missing Replay-Nonce".into()))
@@ -568,7 +577,7 @@ impl Session<'_> {
     async fn post(&mut self, what: &str, url: &Url, payload: &[u8]) -> Result<Parts, CertError> {
         let mut tries = 0;
         loop {
-            let nonce = self.next_nonce().await?;
+            let nonce = self.next_nonce(None).await?;
             let key = self.kid.as_deref().map_or(JwsKey::Jwk, JwsKey::Kid);
             let jws = build_jws(self.account_key, url.as_str(), &nonce, key, payload)?;
             let parts = acme_post(url, jws).await?;
@@ -593,7 +602,8 @@ impl Session<'_> {
             }
             if tries >= MAX_REQUEST_TRIES {
                 let end = self.start + MAX_RETRY_TIME;
-                let Ok(nonce) = tokio::time::timeout_at(end, self.next_nonce()).await else {
+                let Ok(nonce) = tokio::time::timeout_at(end, self.next_nonce(Some(end))).await
+                else {
                     return Err(status_err(what, &parts));
                 };
                 self.nonce = Some(nonce?);
@@ -669,7 +679,7 @@ pub async fn issue_certificate(
 ) -> Result<IssuedCert, CertError> {
     let start = tokio::time::Instant::now();
     // 1. Directory.
-    let dir = acme_get_retrying(directory_url, "directory", start).await?;
+    let dir = acme_get_retrying(directory_url, "directory", start, None).await?;
     // 2. The first request asks for a nonce.
     let mut session = Session {
         account_key,
@@ -1961,7 +1971,7 @@ mod tests {
         })
         .await;
         let url = ca.directory.join("/nonce").unwrap();
-        let err = acme_get_retrying(&url, "newNonce", tokio::time::Instant::now())
+        let err = acme_get_retrying(&url, "newNonce", tokio::time::Instant::now(), None)
             .await
             .err()
             .unwrap();
@@ -1995,6 +2005,45 @@ mod tests {
         assert!(err.to_string().contains("badNonce"), "{err}");
         assert_eq!(ca.requests("/acct"), tries);
         assert_eq!(ca.requests("/nonce"), tries + 1, "the last one was cut off");
+    }
+
+    /// A rate limit on the new nonce is waited out while the order has time. One that lasts longer
+    /// than that is the error, with its wait, so that nobody asks the CA before it is over.
+    #[tokio::test]
+    async fn a_rate_limit_on_a_new_nonce_is_not_lost_at_the_end_of_the_time() {
+        let tries = MAX_REQUEST_TRIES as usize;
+        for (left, wait) in [(Duration::from_secs(60), 1), (Duration::from_secs(8), 9)] {
+            let mut scripted = repeated("/acct", "400 Bad Request", "badNonce", tries);
+            scripted.extend(vec![
+                ("/nonce", ("200 OK", String::new(), String::new()));
+                tries
+            ]);
+            let (status, _, body) = problem("429 Too Many Requests", "rateLimited");
+            scripted.push(("/nonce", (status, format!("Retry-After: {wait}\r\n"), body)));
+            let ca = FakeCa::start(CaState {
+                scripted,
+                ..CaState::default()
+            })
+            .await;
+            let key = fresh_key();
+            // The waits before the last nonce take at most a second each.
+            let mut session = session_of_age(&ca, &key, MAX_RETRY_TIME - left).await;
+            let url = session.directory.new_account.clone();
+            let answer = session.post("newAccount", &url, b"{}").await;
+            if wait == 1 {
+                answer.unwrap();
+                assert_eq!(ca.requests("/acct"), tries + 1);
+                assert_eq!(ca.requests("/nonce"), tries + 2);
+                continue;
+            }
+            let err = answer.err().unwrap();
+            let CertError::RateLimited { retry_after, .. } = &err else {
+                panic!("the rate limit was lost: {err}");
+            };
+            assert_eq!(*retry_after, Some(Duration::from_secs(wait)));
+            assert_eq!(ca.requests("/acct"), tries);
+            assert_eq!(ca.requests("/nonce"), tries + 1);
+        }
     }
 
     /// The CA is not asked again before the time that it named, also not after a short rate limit.
