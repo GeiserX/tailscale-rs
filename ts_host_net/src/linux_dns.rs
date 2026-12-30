@@ -1118,6 +1118,8 @@ pub(crate) struct Direct<F = Disk> {
     want: Option<Vec<u8>>,
     /// Whether the host had no file before ours.
     created: bool,
+    /// The last text that this process put there. Unlike `want`, it stays when a later change fails.
+    last: Option<Vec<u8>>,
     /// The file could not be labelled for SELinux.
     not_relabeled: bool,
     /// Another program replaces the file too: how often in a row, and when it did last.
@@ -1152,6 +1154,7 @@ impl<F: Files> Direct<F> {
             files,
             want: None,
             created: false,
+            last: None,
             not_relabeled: false,
             overwrites: 0,
             last_overwrite: None,
@@ -1175,6 +1178,7 @@ impl<F: Files> Direct<F> {
             return Err(failed("writing", e));
         }
         self.want = Some(text.into());
+        self.last = self.want.clone();
         self.files.restart_resolved(end);
         Ok(())
     }
@@ -1187,11 +1191,13 @@ impl<F: Files> Direct<F> {
     fn clear_locked(&mut self, end: Instant) -> Result<(), HostNetError> {
         let restored = self.restore(end);
         self.want = None;
-        self.created = false;
         self.lost_to = None;
+        // After an error, the next try must still know which file is ours.
         if restored.map_err(|e| failed("restoring", e))? {
             self.files.restart_resolved(end);
         }
+        self.created = false;
+        self.last = None;
         Ok(())
     }
 
@@ -1327,8 +1333,8 @@ impl<F: Files> Direct<F> {
         let backup = self.files.kind(BACKUP)?;
         if backup == Kind::Nothing {
             let ours =
-                |want: &Vec<u8>| self.files.read(RESOLV_CONF).is_ok_and(|text| text == *want);
-            if !self.created || !self.want.as_ref().is_some_and(ours) {
+                |last: &Vec<u8>| self.files.read(RESOLV_CONF).is_ok_and(|text| text == *last);
+            if !self.created || !self.last.as_ref().is_some_and(ours) {
                 return Ok(false);
             }
             return match self.files.remove(RESOLV_CONF) {
@@ -2113,6 +2119,34 @@ mod tests {
             etc.disk.write(RESOLV_CONF, ORIGINAL.as_bytes()).unwrap();
             direct.close(end()).unwrap();
             assert_eq!(etc.has(RESOLV_CONF).unwrap(), ORIGINAL);
+        }
+        // A stop that fails once can be tried again.
+        for etc in &sandboxes() {
+            for stop in [Direct::clear, Direct::close] {
+                let mut direct = Direct::new(etc);
+                direct.set(&ours(), end()).unwrap();
+                etc.steps.set(0);
+                stop(&mut direct, end()).unwrap_err();
+                assert_eq!(etc.has(RESOLV_CONF).unwrap(), OURS);
+                etc.repair();
+                stop(&mut direct, end()).unwrap();
+                assert_eq!(etc.names().is_empty(), !etc.no_remove, "{:?}", etc.names());
+                etc.disk.remove(RESOLV_CONF).ok();
+            }
+        }
+        // A change that fails does not make our file one of the host, also if nothing works after it.
+        for after in [After::All, After::Nothing] {
+            for mut etc in sandboxes() {
+                etc.after = after;
+                let etc = &etc;
+                let mut direct = Direct::new(etc);
+                direct.set(&ours(), end()).unwrap();
+                etc.steps.set(0);
+                direct.set("other", end()).unwrap_err();
+                etc.repair();
+                direct.close(end()).unwrap();
+                assert_eq!(etc.names().is_empty(), !etc.no_remove, "{:?}", etc.names());
+            }
         }
         // The same text without a backup is not from this process: a container can have a copy.
         for etc in &sandboxes() {
