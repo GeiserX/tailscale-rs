@@ -11,6 +11,12 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   `false` can also mean that the node sent no ping, because UDP works or because the program may not open a
   raw socket.
 
+### DNS for exit-node clients behind `exit_proxy`
+
+- A node with `Config::exit_proxy` now sends the DNS-over-HTTPS questions of its exit-node clients through the
+  proxy, like their other traffic. The proxy must allow connections to these DNS servers, usually on port
+  443. It carries only IPv4. If it does not reach a server, there is no other way for these questions.
+
 ## 0.72.0
 
 ### A node whose key expires stays offline
