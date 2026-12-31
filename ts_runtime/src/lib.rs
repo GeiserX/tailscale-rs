@@ -7127,6 +7127,7 @@ mod tests {
     /// its ID is `n1` from before.
     async fn runtime_with_an_absent_exit_node() -> (Runtime, ts_control::ExitNodeSelector) {
         let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
             disable_port_mapper: true,
             ..Default::default()
         };
