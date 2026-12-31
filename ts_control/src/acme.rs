@@ -440,7 +440,7 @@ where
 
 /// Whether `url` targets a loopback address (`127.0.0.1`, `::1`, or `localhost`).
 ///
-/// Only compiled in unit tests for local fake ACME servers.
+/// Only compiled in unit tests and with the `test-util` feature, for local fake ACME servers.
 #[cfg(any(test, feature = "test-util"))]
 fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
@@ -654,6 +654,42 @@ impl Session<'_> {
             }
         }
     }
+
+    /// Order `payload` for `name`. The order names the certificate that it `replaces` as
+    /// [`renew_certificate`] says.
+    async fn new_order(
+        &mut self,
+        name: &str,
+        mut payload: Value,
+        replaces: Option<&str>,
+    ) -> Result<Parts, CertError> {
+        let url = self.directory.new_order.clone();
+        let plain = payload.to_string();
+        let replaces = replaces.filter(|_| self.directory.renewal_info.is_some());
+        if let Some(replaces) = replaces {
+            payload["replaces"] = replaces.into();
+        }
+        let mut answer = self
+            .send("newOrder", &url, payload.to_string().as_bytes())
+            .await?;
+        // A refused nonce says nothing about the old certificate.
+        if replaces.is_some()
+            && answer.status.is_client_error()
+            && !answer.is_rate_limit()
+            && !answer.is_problem("badNonce")
+        {
+            tracing::info!(
+                name,
+                error = %status_err("newOrder", &answer),
+                "the ACME CA does not take the order as a renewal; ordering without the old certificate"
+            );
+            answer = self.send("newOrder", &url, plain.as_bytes()).await?;
+        }
+        if !answer.status.is_success() {
+            return Err(status_err("newOrder", &answer));
+        }
+        Ok(answer)
+    }
 }
 
 /// The product of one successful ACME issuance: the ready-to-serve [`CertifiedKey`] **plus** the
@@ -781,7 +817,7 @@ fn parse_renewal_info(
 /// offers renewal information, so that the CA sees a renewal. Let's Encrypt has no rate limit for
 /// those. A CA can refuse such an order, for example because another account ordered the old certificate
 /// or because it was replaced before. Then there is one more try without the ID, except after a rate
-/// limit. Go `authorizeOrder` (`feature/acme/cert.go:635-665`).
+/// limit or a refused nonce. Go `authorizeOrder` (`feature/acme/cert.go:635-665`).
 pub async fn renew_certificate(
     name: &str,
     replaces: Option<&str>,
@@ -817,33 +853,8 @@ pub async fn renew_certificate(
         .iter()
         .map(|name| serde_json::json!({"type": "dns", "value": name}))
         .collect();
-    let mut order_payload = serde_json::json!({"identifiers": identifiers});
-    let plain_payload = order_payload.to_string();
-    let new_order_url = session.directory.new_order.clone();
-    let replaces = replaces.filter(|_| session.directory.renewal_info.is_some());
-    if let Some(replaces) = replaces {
-        order_payload["replaces"] = replaces.into();
-    }
-    let mut order_resp = session
-        .send(
-            "newOrder",
-            &new_order_url,
-            order_payload.to_string().as_bytes(),
-        )
-        .await?;
-    if replaces.is_some() && order_resp.status.is_client_error() && !order_resp.is_rate_limit() {
-        tracing::info!(
-            name,
-            error = %status_err("newOrder", &order_resp),
-            "the ACME CA does not take the order as a renewal; ordering without the old certificate"
-        );
-        order_resp = session
-            .send("newOrder", &new_order_url, plain_payload.as_bytes())
-            .await?;
-    }
-    if !order_resp.status.is_success() {
-        return Err(status_err("newOrder", &order_resp));
-    }
+    let order_payload = serde_json::json!({"identifiers": identifiers});
+    let order_resp = session.new_order(name, order_payload, replaces).await?;
     let order_url = order_resp
         .header("location")
         .ok_or_else(|| CertError::Acme("newOrder response missing Location (order URL)".into()))?;
@@ -2316,6 +2327,30 @@ mod tests {
         let (status, _, body) = problem(status, kind);
         let answer = (status, "Retry-After: 0\r\n".to_owned(), body);
         vec![(path, answer); count]
+    }
+
+    /// A CA that refuses each nonce does not refuse the renewal. So no order without the old certificate
+    /// follows, and the error comes back.
+    #[tokio::test]
+    async fn refused_nonces_do_not_make_a_renewal_an_ordinary_order() {
+        let tries = MAX_REQUEST_TRIES as usize;
+        let ca = ca_with_renewal_info(CaState {
+            scripted: repeated("/new-order", "400 Bad Request", "badNonce", tries),
+            ..CaState::default()
+        })
+        .await;
+        let key = fresh_key();
+        let mut session = session_of_age(&ca, &key, MAX_RETRY_TIME).await;
+        let name = "node.tailnet.ts.net";
+        let payload = serde_json::json!({"identifiers": [{"type": "dns", "value": name}]});
+        let answer = session.new_order(name, payload, Some(OLD)).await;
+        let orders: Vec<_> = {
+            let state = ca.state.lock().unwrap();
+            state.orders.iter().map(|o| o["replaces"].clone()).collect()
+        };
+        assert_eq!(orders, vec![Value::from(OLD); tries]);
+        let err = answer.err().unwrap();
+        assert!(err.to_string().contains("badNonce"), "{err}");
     }
 
     /// A CA that wrongly refuses the nonce of a plain GET gets the usual tries, not ten minutes.
