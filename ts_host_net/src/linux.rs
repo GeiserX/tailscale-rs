@@ -826,8 +826,9 @@ mod imp {
         /// Why the IPv6 rules are not in, as the log has it already.
         v6_rules_failure: Option<String>,
         /// IPv6 routes of a crashed run on the TUN that stay while the IPv6 rules are not all in
-        /// ([`Self::add_v6_rules`]). An apply does not touch them, but a stop takes them out.
-        left_v6: Vec<IpNet>,
+        /// ([`Self::add_v6_rules`]). An apply does not touch them, but a stop takes them out. `None`
+        /// until table 52 was inspected for IPv6.
+        left_v6: Option<Vec<IpNet>>,
         /// Families whose rules this instance installs. Chosen when no rule is installed.
         families: Vec<Family>,
         /// Track each successful add, per family, until its delete succeeds,
@@ -882,7 +883,7 @@ mod imp {
                 policy_routing: None,
                 policy_routing_v6: None,
                 v6_rules_failure: None,
-                left_v6: Vec::new(),
+                left_v6: None,
                 families: Vec::new(),
                 rules_installed: [[false; 4]; 2],
                 recheck_rules: false,
@@ -1054,6 +1055,7 @@ mod imp {
             // Another program can have deleted the others.
             let verified = &self.installed_routes.verified();
             let failed = result.as_ref().is_err_and(|e| !e.routes_in_place());
+            let leftovers = self.v6_leftovers(v6_usable);
             let reason = match self.ipv6_around_exit(routes, v6_usable) {
                 Some((reason, retry))
                     if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(verified) =>
@@ -1065,6 +1067,8 @@ mod imp {
                     crate::exit_routes_in_doubt(installed, verified, routes, v6_usable)
                         .map(|reason| (reason, true))
                 }
+                // Also without any IPv6 route to install: nobody else has the apply tried again.
+                _ if leftovers.is_some() => leftovers.map(|reason| (reason.to_owned(), true)),
                 // Without an exit node: nothing goes around it, but peers are out of reach over IPv6.
                 _ if !routes.routed_v6.is_empty()
                     && v6_usable
@@ -1085,6 +1089,30 @@ mod imp {
             }
         }
 
+        /// What to say while the IPv6 rules are not in and IPv6 routes of a crashed run stay in table 52,
+        /// or nobody could look for them yet. The rules of that run can be there too, so the traffic can
+        /// go either way.
+        fn v6_leftovers(&self, v6_usable: bool) -> Option<&'static str> {
+            let waits = v6_usable
+                && self.policy_routing == Some(true)
+                && self.policy_routing_v6 != Some(false)
+                && !self.families.contains(&Family::V6)
+                && self.v6_rules_failure.is_some();
+            match &self.left_v6 {
+                _ if !waits => None,
+                None => Some(
+                    "the IPv6 policy rules are not installed, and it is not known whether an earlier run \
+                     left IPv6 routes on the TUN interface, so IPv6 traffic may go into the tunnel or \
+                     around it",
+                ),
+                Some(left) if left.is_empty() => None,
+                Some(_) => Some(
+                    "IPv6 routes of an earlier run are still on the TUN interface, and the IPv6 policy \
+                     rules are not complete, so IPv6 traffic may go into the tunnel or around it",
+                ),
+            }
+        }
+
         /// Why the IPv6 routes of an exit node in `routes` stay out although the interface has IPv6,
         /// and whether to try again: there are no IPv6 policy rules, and IPv6 traffic goes around the
         /// exit node, or would go around one that is new.
@@ -1096,6 +1124,11 @@ mod imp {
             let exit = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
             if !exit || !v6_usable || self.v6_routed(v6_usable) {
                 return None;
+            }
+            if !routes.new_exit_node
+                && let Some(reason) = self.v6_leftovers(v6_usable)
+            {
+                return Some((reason, true));
             }
             let no_policy_routing = self.policy_routing_v6 == Some(false);
             let reason = match (no_policy_routing, routes.new_exit_node) {
@@ -1817,12 +1850,12 @@ mod imp {
                 Ok(left) => left,
                 Err(e) => return self.v6_rules_failed(&e),
             };
+            self.left_v6 = Some(left.tun.clone());
             let v6 = Family::V6.index();
             if !left.tun.is_empty() {
                 // As in [`Self::take_over`], only the missing rules are added. A stop takes out all four.
                 self.rules_installed[v6] = [true; 4];
             }
-            self.left_v6.clone_from(&left.tun);
             for net in &left.throws {
                 if let Err(e) = ops.throw_del(net) {
                     return self.v6_rules_failed(&e);
@@ -1847,7 +1880,7 @@ mod imp {
                 self.rules_installed[v6][idx] = true;
             }
             // Only now does the apply delete those that it does not want.
-            for net in std::mem::take(&mut self.left_v6) {
+            for net in self.left_v6.take().into_iter().flatten() {
                 self.installed_routes.record(if_name, net);
             }
             self.families.push(Family::V6);
@@ -1955,7 +1988,7 @@ mod imp {
             self.delete_rules(ops);
             let table = self.route_table();
             if let Some((iface, _)) = &self.own_v4 {
-                for net in std::mem::take(&mut self.left_v6) {
+                for net in self.left_v6.take().into_iter().flatten() {
                     self.installed_routes.record(iface, net);
                 }
             }
@@ -7214,6 +7247,78 @@ mod tests {
             }
             assert_eq!(host.left_behind(), [""; 0]);
         }
+    }
+
+    /// IPv6 comes up late, and its rules cannot go in. If a crashed run left IPv6 routes, or nobody could
+    /// look for them, an apply asks for another try, also for a node without any IPv6 route. The text must
+    /// not say which way the traffic goes: the rules of that run can be there or not.
+    #[test]
+    fn ipv6_leftovers_are_tried_again_without_an_ipv6_route() {
+        let left: &[u8] = b"::/1 dev tun0 proto 82 metric 1024 pref medium\n\
+                            8000::/1 dev tun0 proto 82 metric 1024 pref medium\n";
+        let other: &[u8] = b"2001:db8::/32 dev lan0 metric 1024 pref medium\n";
+        let mut v4_only = exit_routes();
+        v4_only.routed_v6.clear();
+        for (dump, known) in [(left, true), (other, false)] {
+            for wanted in [&v4_only, &exit_routes()] {
+                let mut host = LinuxHostNet::new();
+                let ok = FakeIp {
+                    policy_v6: true,
+                    ..FakeIp::default()
+                };
+                ok.policy.set(true);
+                host.apply_routes_with(wanted, false, &ok).unwrap();
+                let failing = FakeIp {
+                    policy_v6: true,
+                    fail_rule_pref: Some("5250"),
+                    table_dump: dump,
+                    ..FakeIp::default()
+                };
+                failing.policy.set(true);
+                for _ in 0..2 {
+                    let error = host.apply_routes_with(wanted, true, &failing).unwrap_err();
+                    assert!(error.routes_in_place() && error.should_retry(), "{error}");
+                    let error = error.to_string();
+                    let part = match known {
+                        true => "IPv6 routes of an earlier run are still on the TUN interface",
+                        false => "it is not known whether an earlier run left IPv6 routes",
+                    };
+                    assert!(error.contains(part), "{error}");
+                    assert!(!error.contains("goes around"), "{error}");
+                    assert!(!error.contains("does not go"), "{error}");
+                }
+                // The next try works. What the node does not want goes.
+                let works = FakeIp {
+                    policy_v6: true,
+                    table_dump: left,
+                    ..FakeIp::default()
+                };
+                works.policy.set(true);
+                host.apply_routes_with(wanted, true, &works).unwrap();
+                let gone = works
+                    .take()
+                    .contains(&"route-del tun0 ::/1 table 52".into());
+                assert_eq!(gone, wanted.routed_v6.is_empty());
+            }
+        }
+        // Without leftovers, a node without IPv6 routes has nothing to wait for.
+        let mut host = LinuxHostNet::new();
+        let failing = FakeIp {
+            policy_v6: true,
+            fail_rule_pref: Some("5250"),
+            ..FakeIp::default()
+        };
+        failing.policy.set(true);
+        host.apply_routes_with(
+            &v4_only,
+            false,
+            &FakeIp {
+                policy: true.into(),
+                ..FakeIp::default()
+            },
+        )
+        .unwrap();
+        host.apply_routes_with(&v4_only, true, &failing).unwrap();
     }
 
     /// A partial failure while adding late IPv6 rules rolls back only the IPv6 rules, keeps
