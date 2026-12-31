@@ -328,7 +328,8 @@ start on the same interface takes over the ones with the protocol number 82 ther
 route in `main`, and such a route does not stop the start. If one of them goes to the TUN interface, the log
 names it once, unless the node replaces it. The log also gives the command that removes only that route, if
 there is one, as for table 52. Such a route can come from an administrator, or from a crash of version 0.74 or
-older, because those versions did not set the number in `main`.
+older, because those versions did not set the number in `main`. The `ip` program of BusyBox does not show the
+number. With it, the node takes no route in `main` over and names none, so remove old ones by hand.
 
 A route in `main` with the same destination and metric as one that the node needs is replaced, as before, also
 if it goes to another interface. Over IPv4 that can be the route of the local network. The metric is 0 for
@@ -337,8 +338,9 @@ IPv4 and 1024 for IPv6. Nothing in the log says so, and a stop does not bring th
 If the node that crashed used an exit node on such a kernel, its routes in `main` still send all traffic of the
 host into the interface that nobody reads. The next node cannot reach its control server then, so it does not
 get as far as taking the routes over. The host stays off the network, and no traffic goes around the exit
-node. The start logs an error with the commands that remove these routes. After them, the traffic of the host
-leaves directly until the node uses the exit node again.
+node. The start logs an error with the commands that remove these routes. With BusyBox it names the routes
+without commands. After you remove them, the traffic of the host leaves directly until the node uses the exit
+node again.
 
 After a refusal because of table 52, the node still takes its own address off the interface. If that was the
 only IPv4 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit
