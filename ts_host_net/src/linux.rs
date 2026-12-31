@@ -2041,6 +2041,9 @@ mod imp {
                 && !self.any_rule_installed()
             {
                 self.policy_lease = None;
+                // Others can use `main` from here on, so a later apply looks again.
+                self.main_taken_over.clear();
+                self.main_failure = None;
             }
         }
 
@@ -2550,7 +2553,8 @@ mod imp {
     #[cfg(target_os = "linux")]
     pub(crate) fn old_exit_routes(if_name: &str) -> Result<(), HostNetError> {
         while_no_node_runs(|| {
-            let (text, result) = look_for_exit_routes(if_name, read_main_table);
+            let families = main_table_families(std::path::Path::new("/proc/net/if_inet6"));
+            let (text, result) = look_for_exit_routes(if_name, families, read_main_table);
             if let Some(text) = text {
                 tracing::error!("{text}");
             }
@@ -2558,15 +2562,25 @@ mod imp {
         })
     }
 
+    /// The families with a table `main`. A kernel without IPv6, for example with `ipv6.disable=1`, does not
+    /// have the file `if_inet6`, and `ip -6 route show` can fail there.
+    pub(super) fn main_table_families(if_inet6: &std::path::Path) -> &'static [Family] {
+        match if_inet6.try_exists() {
+            Ok(false) => &[Family::V4],
+            _ => &Family::ALL,
+        }
+    }
+
     /// What to say about old exit routes in `main`, and the first error of `read`. A table that cannot be
     /// read does not hide what is in the other one.
     pub(super) fn look_for_exit_routes(
         if_name: &str,
+        families: &[Family],
         read: impl Fn(Family) -> Result<String, HostNetError>,
     ) -> (Option<String>, Result<(), HostNetError>) {
         let mut found = Vec::new();
         let mut result = Ok(());
-        for family in Family::ALL {
+        for &family in families {
             match read(family) {
                 Ok(dump) => found.extend(exit_routes_in_main(family, if_name, &dump)),
                 Err(error) => result = result.and(Err(error)),
@@ -6289,6 +6303,10 @@ mod tests {
         assert!(named[1].contains("`2001:db8:7::/48 dev tun0 metric 1024"));
         fake.teardown(&mut host);
         assert_eq!(host.left_behind(), [""; 0]);
+        // The stop gave the claim back. Somebody else can have used the table since then.
+        fake.take();
+        fake.apply(&mut host, &wanted, false).unwrap();
+        assert_eq!(fake.take()[..2], ["claim", "main -4"]);
     }
 
     /// While another node has the claim, or the table cannot be read, nobody can tell whose routes these
@@ -6339,7 +6357,7 @@ mod tests {
                     0.0.0.0/1 dev vpn0 proto 82 scope link metric 3 \n";
         let v6 = "::/1 dev tun0 proto 82 metric 1024 linkdown pref medium\n";
         let commands = |read: &dyn Fn(Family) -> Result<String, HostNetError>| {
-            let (text, result) = imp::look_for_exit_routes("tun0", read);
+            let (text, result) = imp::look_for_exit_routes("tun0", &Family::ALL, read);
             let text = text.unwrap_or_default();
             let parts = text.split('`').filter(|part| part.starts_with("ip -"));
             (parts.map(str::to_owned).collect::<Vec<_>>(), result.is_ok())
@@ -6367,6 +6385,21 @@ mod tests {
         }
         let (found, ok) = commands(&|_| Ok("default via 192.0.2.1 dev lan0\n".to_owned()));
         assert!(found.is_empty() && ok);
+    }
+
+    /// `ip -6 route show` can fail on a kernel without IPv6. That is no reason for a warning at each start.
+    #[test]
+    fn a_kernel_without_ipv6_is_not_asked_for_ipv6_routes() {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |family| match family {
+            Family::V4 => Ok(String::new()),
+            Family::V6 => Err(HostNetError::Route("no answer".into())),
+        };
+        for (file, ok) in [("if_inet6-is-not-here", true), ("Cargo.toml", false)] {
+            let families = imp::main_table_families(&here.join(file));
+            let (text, result) = imp::look_for_exit_routes("tun0", families, read);
+            assert_eq!((text, result.is_ok()), (None, ok), "{file}");
+        }
     }
 
     /// A leftover throw that cannot be deleted must not stay behind an active table 52: the
