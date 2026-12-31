@@ -54,6 +54,8 @@ impl Way {
 
 impl LanPath {
     /// An error if the routes lead elsewhere: out of an interface that is not in the subnet of the server.
+    /// Also if two interfaces in it have the address, because it does not tell then which one the routes
+    /// lead to.
     fn find(
         to: SocketAddr,
         source: IpAddr,
@@ -70,20 +72,27 @@ impl LanPath {
             let mut subnets = interfaces.iter().filter(same).filter_map(subnet_of);
             subnets.any(|net| net.contains(&to.ip()))
         };
-        let iface = interfaces
+        let mut found = interfaces
             .iter()
             .filter(|i| i.ip() == source && in_subnet(i))
-            .find_map(|i| {
+            .filter_map(|i| {
                 Some(TunInterface {
                     name: i.name.clone(),
                     index: i.index?.try_into().ok()?,
                 })
             });
-        if iface.is_none() {
+        let Some(iface) = found.next() else {
             return Err(io::Error::other(format!(
                 "the way to the DNS server {to} does not stay on the local network"
             )));
+        };
+        if let Some(other) = found.find(|other| other.index != iface.index) {
+            return Err(io::Error::other(format!(
+                "{} and {} have the same address in the network of the DNS server {to}",
+                iface.name, other.name
+            )));
         }
+        let iface = Some(iface);
         Ok(Self { to, source, iface })
     }
 
@@ -260,6 +269,10 @@ mod tests {
             interface("lan2", 6, "2001:db8::6/64"),
             interface("lan3", 7, "2001:db8::7/128"),
             interface("lan3", 7, "2001:db8:1::7/64"),
+            interface("lan4", 8, "203.0.113.2/24"),
+            interface("lan4", 8, "203.0.113.2/25"),
+            interface("lan5", 9, "203.0.113.4/24"),
+            interface("lan6", 10, "203.0.113.4/24"),
         ];
         let found = |to: &str, source: &str| {
             LanPath::find(to.parse().unwrap(), source.parse().unwrap(), &host)
@@ -286,6 +299,9 @@ mod tests {
             ("192.0.2.53:53", "198.51.100.4", None),
             ("192.0.2.53:53", "192.0.2.5", None),
             ("192.0.2.53:53", "192.0.2.9", None),
+            // Twice on one interface, and on two.
+            ("203.0.113.53:53", "203.0.113.2", on("203.0.113.2", Some(8))),
+            ("203.0.113.53:53", "203.0.113.4", None),
             // Servers on this host.
             ("192.0.2.3:53", "192.0.2.3", on("192.0.2.3", None)),
             ("127.0.0.53:53", "127.0.0.1", on("127.0.0.1", None)),
@@ -591,6 +607,16 @@ mod tests {
                     drop(timeout(SHORT, path.tcp_connect()).await);
                     assert_eq!(went_out(net), ["lan0 tcp"], "from {source}");
                 }
+
+                // Two interfaces have the address and the subnet, and the routes lead to the second one.
+                links(net);
+                net.addr("add", net.own, net.len, "lan1");
+                net.answers(net.server, "lan1");
+                net.host_route("lan1");
+                if let Ok(Way::Lan(path)) = Way::to(net.to(), None).await {
+                    drop(timeout(SHORT, path.udp_exchange(b"query")).await);
+                }
+                assert_eq!(went_out(net), <[&str; 0]>::default(), "{}", net.family);
 
                 for (what, change) in changes {
                     links(net);
