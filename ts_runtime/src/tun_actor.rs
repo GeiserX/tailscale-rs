@@ -10374,9 +10374,7 @@ pub(crate) mod tests {
                     crate::dns_forward_encrypted::plan_scheduled_upstreams(Some(view), &[public]);
                 scheduled.iter().any(|entry| {
                     matches!(&entry.target, crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up)
-                        if up.dial_addrs.iter().any(|to| {
-                            to.transport == crate::dns_forward_encrypted::DialTransport::Host
-                        }))
+                        if up.dial_addrs.iter().any(|to| to.transport.is_outside()))
                 })
             };
             assert!(

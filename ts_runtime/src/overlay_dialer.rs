@@ -38,6 +38,14 @@ impl From<Channel> for OverlayDialer {
 }
 
 impl OverlayDialer {
+    /// The TUN interface, `None` in netstack mode and while there is none.
+    pub(crate) fn tun_interface(&self) -> Option<TunInterface> {
+        match self {
+            Self::Netstack(_) => None,
+            Self::Tun(tun) => tun.iface.borrow().clone(),
+        }
+    }
+
     /// Connect to `to`.
     pub(crate) async fn tcp_connect(&self, to: SocketAddr) -> io::Result<Box<dyn OverlayStream>> {
         match self {
@@ -153,7 +161,7 @@ enum Bound {
 }
 
 /// The unspecified address of the family of `to`, with a port that the system picks.
-fn any_port(to: SocketAddr) -> SocketAddr {
+pub(crate) fn any_port(to: SocketAddr) -> SocketAddr {
     match to {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -173,10 +181,10 @@ pub(crate) fn bind_to_interface(
         let c_name = std::ffi::CString::new(name.as_str())?;
         // SAFETY: `c_name` is a valid NUL-terminated C string.
         match unsafe { libc::if_nametoindex(c_name.as_ptr()) } {
-            0 => Err(io::Error::other(format!("TUN interface {name} not found"))),
+            0 => Err(io::Error::other(format!("interface {name} not found"))),
             found if found == index => Ok(()),
             found => Err(io::Error::other(format!(
-                "TUN interface {name} index mismatch: expected {index}, found {found}"
+                "interface {name} index mismatch: expected {index}, found {found}"
             ))),
         }
     };
@@ -254,12 +262,12 @@ fn bind_to_interface_with(
 ) -> io::Result<()> {
     let check = || match lookup(&iface.name) {
         None => Err(io::Error::other(format!(
-            "TUN interface {} not found",
+            "interface {} not found",
             iface.name
         ))),
         Some(found) if found == iface.index => Ok(()),
         Some(found) => Err(io::Error::other(format!(
-            "TUN interface {} index mismatch: expected {}, found {found}",
+            "interface {} index mismatch: expected {}, found {found}",
             iface.name, iface.index
         ))),
     };
@@ -281,7 +289,7 @@ pub(crate) fn bind_to_interface<S>(_: &S, iface: &TunInterface, _ipv6: bool) -> 
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "binding a socket to TUN interface {} (ifindex {}) is not supported on this platform",
+            "binding a socket to interface {} (ifindex {}) is not supported on this platform",
             iface.name, iface.index
         ),
     ))
@@ -334,7 +342,7 @@ pub(crate) mod tests {
     }
 
     /// Servers on `ip` that send back what they get, over UDP and TCP.
-    async fn echo(ip: IpAddr) -> SocketAddr {
+    pub(crate) async fn echo(ip: IpAddr) -> SocketAddr {
         let (tcp, udp) = ts_test_util::tcp_and_udp(ip).await;
         let addr = tcp.local_addr().unwrap();
         tokio::spawn(async move {
@@ -410,7 +418,7 @@ pub(crate) mod tests {
     }
 
     /// The interface that the kernel keeps for `socket`, 0 for none.
-    fn bound_interface(socket: &impl std::os::fd::AsRawFd, ipv6: bool) -> u32 {
+    pub(crate) fn bound_interface(socket: &impl std::os::fd::AsRawFd, ipv6: bool) -> u32 {
         #[cfg(target_os = "macos")]
         let (level, option) = if ipv6 {
             (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)

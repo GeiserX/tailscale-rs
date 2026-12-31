@@ -57,6 +57,7 @@ pub mod health;
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
 mod key_handoff;
+mod lan_dns;
 mod latest;
 mod magic_dns;
 pub use magic_dns::DnsQueryResult;

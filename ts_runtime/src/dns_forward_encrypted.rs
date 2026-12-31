@@ -427,8 +427,19 @@ pub(crate) enum DialTransport {
     /// Target is not covered by any tailnet route (e.g. public DoH like `1.1.1.1` / `8.8.8.8` /
     /// IPv6 public or bootstrap resolver): dial through the host TCP stack (`SystemDial`).
     Host,
+    /// Past a selected exit node, to a server on an attached subnet: a socket of the host that stays on
+    /// that network ([`crate::lan_dns`]). It is not [`Self::Host`], so that selecting an exit node ends
+    /// what is under way without one.
+    Lan,
     /// As [`Self::Host`], but for a question of a peer behind an exit proxy: dial through that proxy.
     Proxy,
+}
+
+impl DialTransport {
+    /// Whether this node asks with a socket of the host, outside the overlay.
+    pub(crate) fn is_outside(self) -> bool {
+        matches!(self, Self::Host | Self::Lan)
+    }
 }
 
 /// A resolved socket address paired with the transport that reaches it.
@@ -737,7 +748,8 @@ fn local_prefixes(interfaces: &[if_addrs::Interface]) -> Vec<IpNet> {
     [canonical(loopback), canonical(others)].concat()
 }
 
-fn subnet_of(interface: &if_addrs::Interface) -> Option<IpNet> {
+/// The subnet of `interface`, `None` if that is a single address or one of Tailscale.
+pub(crate) fn subnet_of(interface: &if_addrs::Interface) -> Option<IpNet> {
     let (ip, prefix_len) = match &interface.addr {
         if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
         if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
@@ -771,11 +783,13 @@ fn overlay_carries(view: &DnsView, ip: IpAddr) -> bool {
 /// The proxy carries only IPv4, and no traffic of this node while that uses an exit node.
 pub(crate) fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
     let transport = select_own_transport(view, ip)?;
-    match view.filter(|view| view.exit_proxy.is_some()) {
-        Some(view) if transport == DialTransport::Host => {
-            (ip.is_ipv4() && !view.exit_node_is_selected()).then_some(DialTransport::Proxy)
-        }
-        _ => Some(transport),
+    if view.is_none_or(|view| view.exit_proxy.is_none()) {
+        return Some(transport);
+    }
+    match transport {
+        DialTransport::Host => ip.is_ipv4().then_some(DialTransport::Proxy),
+        DialTransport::Lan => None,
+        DialTransport::Overlay | DialTransport::Proxy => Some(transport),
     }
 }
 
@@ -809,7 +823,7 @@ fn select_dial_transport_with(
         && (attached().iter())
             .any(|local| local.contains(&ip) && overlay.is_none_or(|len| local.prefix_len() >= len))
     {
-        return Some(DialTransport::Host);
+        return Some(DialTransport::Lan);
     }
     match overlay {
         Some(_) => overlay_transport(view, ip),
@@ -833,9 +847,8 @@ fn udp_transport(view: &DnsView, ip: IpAddr) -> DialTransport {
         base.any(|r| r.udp_addr().is_some_and(|addr| addr.ip() == ip))
     };
     match select_dial_transport(Some(view), ip) {
-        Some(DialTransport::Host) if view.exit_node_is_selected() || is_base() => {
-            DialTransport::Host
-        }
+        Some(DialTransport::Lan) => DialTransport::Lan,
+        Some(DialTransport::Host) if is_base() => DialTransport::Host,
         _ => DialTransport::Overlay,
     }
 }
@@ -1035,8 +1048,7 @@ pub(crate) fn plan_scheduled_upstreams(
                 }
                 // An IPv6 server on the local network does not need the overlay.
                 let udp_usable = view.is_none_or(|v| {
-                    overlay_carries(v, addr.ip())
-                        || udp_transport(v, addr.ip()) == DialTransport::Host
+                    overlay_carries(v, addr.ip()) || udp_transport(v, addr.ip()).is_outside()
                 });
                 if udp_usable {
                     if addr.is_ipv4() {
@@ -1301,6 +1313,15 @@ async fn connect_one_tcp(
                 .tcp_connect(target.addr)
                 .await
                 .map_err(|_| EncryptedAttemptError::Other)?;
+            Ok((tcp, target))
+        }
+        // The mark of the other host sockets would take it around the exit node on another network.
+        DialTransport::Lan => {
+            let tcp = crate::lan_dns::tcp_connect(channel, target.addr).await;
+            let tcp = tcp.map_err(|error| {
+                tracing::debug!(%error, server = %target.addr, "cannot connect to a local DNS server");
+                EncryptedAttemptError::Other
+            })?;
             Ok((tcp, target))
         }
         DialTransport::Host => {
@@ -2451,22 +2472,45 @@ mod tests {
         assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
     }
 
+    /// What happens after the first question of [`lan_query`].
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        Nothing,
+        HostLeaves,
+        /// There was none before, so the socket of the first question can follow any route.
+        ExitNodeSelected,
+    }
+
     /// A server on the local network that does not answer over UDP, or not in full, is asked over TCP
     /// too, but no longer once the host has left that network. Nothing reports that to a query under
     /// way.
     #[tokio::test]
     async fn a_lan_server_gets_no_tcp_retry_after_the_host_left_the_lan() {
+        use Then::{HostLeaves, Nothing};
         for truncated in [false, true] {
             tokio::join!(
-                lan_query("127.0.0.1", "127.0.0.0/8", truncated, false),
-                lan_query("127.0.0.1", "127.0.0.0/8", truncated, true),
-                lan_query("::1", "::/64", truncated, false),
-                lan_query("::1", "::/64", truncated, true),
+                lan_query("127.0.0.1", "127.0.0.0/8", truncated, Nothing),
+                lan_query("127.0.0.1", "127.0.0.0/8", truncated, HostLeaves),
+                lan_query("::1", "::/64", truncated, Nothing),
+                lan_query("::1", "::/64", truncated, HostLeaves),
             );
         }
     }
 
-    async fn lan_query(ip: &str, subnet: &str, truncated: bool, leaves: bool) {
+    /// The user selects an exit node, with LAN access, between the UDP and the TCP hop. The server may
+    /// still be asked then, but only by a question that is planned with the exit node.
+    #[tokio::test]
+    async fn selecting_an_exit_node_ends_a_question_to_a_lan_server() {
+        for truncated in [false, true] {
+            let then = Then::ExitNodeSelected;
+            tokio::join!(
+                lan_query("127.0.0.1", "127.0.0.0/8", truncated, then),
+                lan_query("::1", "::/64", truncated, then),
+            );
+        }
+    }
+
+    async fn lan_query(ip: &str, subnet: &str, truncated: bool, then: Then) {
         use netstack::HasChannel as _;
 
         let ip: IpAddr = ip.parse().unwrap();
@@ -2474,12 +2518,20 @@ mod tests {
         let lan = tcp.local_addr().unwrap();
         let udp = tokio::net::UdpSocket::bind(lan).await.unwrap();
         let subnets = Arc::new(Mutex::new(vec![subnet.parse().unwrap()]));
+        let selected = match then {
+            Then::ExitNodeSelected => None,
+            Then::Nothing | Then::HostLeaves => some_exit_node(),
+        };
+        let (select, exit_node) = watch::channel(selected.clone());
         let mut view = DnsView {
             accept_dns: true,
             tun: true,
-            exit_selector: some_exit_node(),
+            exit_selector: selected,
+            live_exit_node: Some(exit_node),
             live_exit_node_allow_lan_access: Some(watch::channel(true).1),
             attached_subnets: Some(subnets.clone()),
+            // Without an exit node, the host asks only its own resolvers outside the overlay.
+            base_resolvers: vec![udp_resolver(&lan.to_string())],
             ..DnsView::default()
         };
         view.cfg.resolvers = vec![udp_resolver(&lan.to_string())];
@@ -2490,14 +2542,25 @@ mod tests {
         cut_answer[2] |= 0x82;
         let (_, scheduled) = plan_question(&view, &query);
         let view = Arc::new(view);
-        let plan = LivePlan::new(view.clone(), watch::channel(view).1, query.clone());
+        let (views, live) = watch::channel(view.clone());
+        let plan = LivePlan::new(view.clone(), live, query.clone());
         let (client, servfail) = (ClientTransport::Udp, b"servfail".to_vec());
         let start = Instant::now();
         let ask = forward_scheduled(&channel, &scheduled, &[], &query, servfail, client, &plan);
         let server = async {
             let (_, from) = udp.recv_from(&mut [0; 512]).await.unwrap();
-            if leaves {
-                subnets.lock().unwrap().clear();
+            match then {
+                Then::Nothing => {}
+                Then::HostLeaves => subnets.lock().unwrap().clear(),
+                // The view for it is there before the question sees the selection. Without that view,
+                // nothing would be forwarded anyway.
+                Then::ExitNodeSelected => {
+                    select.send_replace(some_exit_node());
+                    views.send_replace(Arc::new(DnsView {
+                        exit_selector: some_exit_node(),
+                        ..(*view).clone()
+                    }));
+                }
             }
             if truncated {
                 udp.send_to(&cut_answer, from).await.unwrap();
@@ -2510,11 +2573,12 @@ mod tests {
             (response, _) = ask => Some(response),
         };
         // The host has no other way to the server, so the query fails, in time.
-        let failure = match truncated {
-            true => cut_answer.clone(),
-            false => b"servfail".to_vec(),
+        let expected = match then {
+            Then::Nothing => None,
+            Then::HostLeaves if truncated => Some(cut_answer.clone()),
+            Then::HostLeaves | Then::ExitNodeSelected => Some(b"servfail".to_vec()),
         };
-        assert_eq!(result, leaves.then_some(failure), "{ip}");
+        assert_eq!(result, expected, "{ip}");
         assert!(start.elapsed() < DNS_QUERY_TIMEOUT);
     }
 
@@ -2534,7 +2598,7 @@ mod tests {
         // For a client that asks over TCP the TCP hop starts at once.
         let ask = forward_query(
             &channel,
-            DialTransport::Host,
+            DialTransport::Lan,
             &lan,
             &query,
             Vec::new(),
@@ -3085,7 +3149,7 @@ mod tests {
     /// and the exit node of this node are. Those of the node itself do as before.
     #[test]
     fn the_way_of_a_question_behind_an_exit_proxy() {
-        use DialTransport::{Host, Overlay, Proxy};
+        use DialTransport::{Host, Lan, Overlay, Proxy};
 
         let lan: IpAddr = "192.0.2.53".parse().unwrap();
         let mut peers = crate::peer_tracker::PeerDb::default();
@@ -3112,7 +3176,7 @@ mod tests {
             (&own, "10.1.0.53", Some(Overlay), Some(Overlay)),
             (&own, "192.0.2.53", Some(Host), Some(Proxy)),
             (&behind_exit, "8.8.8.8", None, None),
-            (&behind_exit, "192.0.2.53", Some(Host), None),
+            (&behind_exit, "192.0.2.53", Some(Lan), None),
         ] {
             let ip = ip.parse().unwrap();
             assert_eq!(select_dial_transport(Some(view), ip), for_node, "{ip}");
@@ -3124,7 +3188,7 @@ mod tests {
             );
             assert_eq!(udp_transport(&peers, ip), Overlay, "plain DNS to {ip}");
         }
-        assert_eq!(udp_transport(&behind_exit, lan), Host);
+        assert_eq!(udp_transport(&behind_exit, lan), Lan);
 
         // The two do not share a connection either.
         let peers = own.for_peers(Some(&proxy));
@@ -3254,13 +3318,13 @@ mod tests {
     /// part of the larger prefix.
     #[test]
     fn nested_and_adjacent_local_subnets_count_as_the_prefix_that_covers_them() {
-        use DialTransport::{Host, Overlay};
+        use DialTransport::{Lan, Overlay};
         for (local, route, ip, expected) in [
             (
                 &[("192.168.1.7", 24)][..],
                 "192.168.1.0/24",
                 "192.168.1.53",
-                Host,
+                Lan,
             ),
             (
                 &[("192.168.0.7", 16), ("192.168.1.7", 24)],
@@ -3272,7 +3336,7 @@ mod tests {
                 &[("192.168.0.7", 16), ("192.168.1.7", 24)],
                 "192.168.0.0/16",
                 "192.168.1.53",
-                Host,
+                Lan,
             ),
             (
                 &[("192.168.0.7", 25), ("192.168.0.130", 25)],
@@ -3327,7 +3391,7 @@ mod tests {
             select_dial_transport_with(Some(&view), ip.parse().unwrap(), || subnets.clone())
         };
         for local in ["192.168.1.53", "203.0.113.1"] {
-            assert_eq!(dial(local), Some(DialTransport::Host), "{local}");
+            assert_eq!(dial(local), Some(DialTransport::Lan), "{local}");
         }
         for remote in [
             "10.213.77.53",
@@ -3368,14 +3432,14 @@ mod tests {
             [ScheduledUpstream {
                 target: UpstreamTarget::Encrypted(up),
                 ..
-            }] if up.dial_addrs.iter().any(|t| t.transport == DialTransport::Host)
+            }] if up.dial_addrs.iter().any(|t| t.transport == DialTransport::Lan)
         ));
         let (pub_sched, _) =
             plan_scheduled_upstreams(Some(&view_lan_on), std::slice::from_ref(&public_doh));
         assert!(
             pub_sched
                 .iter()
-                .all(|s| !matches!(&s.target, UpstreamTarget::Encrypted(up) if up.dial_addrs.iter().any(|t| t.transport == DialTransport::Host))),
+                .all(|s| !matches!(&s.target, UpstreamTarget::Encrypted(up) if up.dial_addrs.iter().any(|t| t.transport.is_outside()))),
             "public resolver must still fail closed even with LAN access on"
         );
 

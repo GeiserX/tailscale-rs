@@ -1824,7 +1824,7 @@ mod tests {
                     if enc
                         .dial_addrs
                         .iter()
-                        .any(|t| t.transport == crate::dns_forward_encrypted::DialTransport::Host)
+                        .any(|t| t.transport.is_outside())
             )
         });
         assert!(
@@ -1934,10 +1934,9 @@ mod tests {
 
         let any_host_dial = |sched: &[crate::dns_forward_encrypted::ScheduledUpstream]| {
             sched.iter().any(|s| match &s.target {
-                UpstreamTarget::Encrypted(up) => up
-                    .dial_addrs
-                    .iter()
-                    .any(|t| t.transport == DialTransport::Host),
+                UpstreamTarget::Encrypted(up) => {
+                    up.dial_addrs.iter().any(|t| t.transport.is_outside())
+                }
                 UpstreamTarget::Udp(_) => false,
             })
         };
