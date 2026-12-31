@@ -7,6 +7,7 @@
   * **Before you upgrade:** version 0.74 and older set no number in `main`. If such a version crashed, the
     first start of this one can log a warning for each route that is left. If one command removes only that
     route, the warning has it. The node starts all the same.
+  * The `ip` program of BusyBox does not show the number. With it, old routes in `main` stay as before.
   * If a crashed node used an exit node on such a kernel, the host stays off the network, and the next node
     cannot reach its control server. The start now logs an error that says so, with the commands that help.
   * `ts_host_net::check_old_exit_routes` is new. It does this check.

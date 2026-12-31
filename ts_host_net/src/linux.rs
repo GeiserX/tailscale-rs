@@ -2494,10 +2494,14 @@ mod imp {
     }
 
     /// Sort the routes to `if_name` in a dump of table `main`. The kernel's own ones, for the addresses of
-    /// the interface, are left out.
+    /// the interface, are left out. If `ip` shows no protocols, nobody can tell them apart, so all stay and
+    /// none is named.
     pub(super) fn check_main_table(family: Family, if_name: &str, dump: &str) -> MainRoutes {
         let routes = read_routes(dump);
         let mut found = MainRoutes::default();
+        if !shows_protocols(dump) {
+            return found;
+        }
         for route in &routes {
             if !route.goes_to(if_name) || route.value("proto") == Some("kernel") {
                 continue;
@@ -2527,6 +2531,13 @@ mod imp {
         found
     }
 
+    /// Whether the `ip` that printed `dump` of table `main` shows the protocol of a route. The one of BusyBox
+    /// never does. The routes that the kernel sets for the addresses of the host have one, so a dump of
+    /// iproute2 says `proto` somewhere.
+    fn shows_protocols(dump: &str) -> bool {
+        dump.split_whitespace().any(|word| word == "proto")
+    }
+
     /// The halves of the default route that a crashed node left in `main`, as in [`old_exit_routes`], in
     /// a dump of that table: what to say about them, with the commands that remove them.
     fn exit_routes_in_main(family: Family, if_name: &str, dump: &str) -> Vec<String> {
@@ -2537,11 +2548,11 @@ mod imp {
             half && route.kind.is_none() && (marked || route.goes_to(if_name))
         });
         old.map(|route| {
-            format!(
-                "`{}`: {}",
-                route.text.escape_debug(),
-                route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes)
-            )
+            let remove = match shows_protocols(dump) {
+                true => route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes),
+                false => by_hand(family, MAIN_ROUTE_TABLE),
+            };
+            format!("`{}`: {remove}", route.text.escape_debug())
         })
         .collect()
     }
@@ -2598,6 +2609,12 @@ mod imp {
              remove them: {}",
             found.join("; ")
         )
+    }
+
+    /// What to say about a route if there is no command that removes only that one.
+    fn by_hand(family: Family, table: &str) -> String {
+        let flag = family.flag();
+        format!("look at it with `ip {flag} route show table {table}` and remove it by hand")
     }
 
     /// One route of an `ip route show` dump.
@@ -2680,12 +2697,7 @@ mod imp {
             };
             match command {
                 Some(command) => format!("this command removes only that route: `{command}`"),
-                None => {
-                    let flag = family.flag();
-                    format!(
-                        "look at it with `ip {flag} route show table {table}` and remove it by hand"
-                    )
-                }
+                None => by_hand(family, table),
             }
         }
 
@@ -6385,6 +6397,32 @@ mod tests {
         }
         let (found, ok) = commands(&|_| Ok("default via 192.0.2.1 dev lan0\n".to_owned()));
         assert!(found.is_empty() && ok);
+    }
+
+    /// The `ip` of BusyBox shows no protocols, not even the one of the kernel's own routes. Nothing counts as
+    /// ours then, and no text says what nobody can know. The halves of the default route are still named, but
+    /// without a command: one with the wrong protocol would find nothing.
+    #[test]
+    fn an_ip_program_that_shows_no_protocols_gives_no_command() {
+        // From BusyBox 1.37.0. The node set the first route of each table with `proto 82`.
+        let v4 = "0.0.0.0/1 dev ts0 scope link \n\
+                  10.9.0.0/16 dev ts0 scope link  metric 50 \n\
+                  192.0.2.0/24 dev lan0 scope link  src 192.0.2.2 \n";
+        let v6 = "::/1 dev ts0  metric 1024 \nfe80::/64 dev ts0  metric 256 \n";
+        for (family, dump, half) in [
+            (Family::V4, v4, "`0.0.0.0/1 dev ts0 scope link`"),
+            (Family::V6, v6, "`::/1 dev ts0 metric 1024`"),
+        ] {
+            let found = imp::check_main_table(family, "ts0", dump);
+            assert_eq!((found.own, found.other), (vec![], vec![]));
+            let (text, result) =
+                imp::look_for_exit_routes("ts0", &[family], |_| Ok(dump.to_owned()));
+            result.unwrap();
+            let text = text.unwrap();
+            assert!(text.contains(half), "{text}");
+            assert!(text.contains("remove it by hand"), "{text}");
+            assert!(!text.contains("route del"), "{text}");
+        }
     }
 
     /// `ip -6 route show` can fail on a kernel without IPv6. That is no reason for a warning at each start.
