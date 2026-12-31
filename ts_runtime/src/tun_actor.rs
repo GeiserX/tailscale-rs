@@ -522,16 +522,19 @@ pub(crate) fn tun_config_from_control(
     prefix: ipnet::Ipv4Net,
 ) -> TunDeviceConfig {
     TunDeviceConfig {
-        name: cfg
-            .name
-            .clone()
-            .unwrap_or_else(|| default_tun_name(std::env::consts::OS).to_owned()),
+        name: tun_name(cfg),
         mtu: cfg
             .mtu
             .and_then(NonZeroU16::new)
             .unwrap_or(NonZeroU16::new(1280).unwrap()),
         prefix: ipnet::IpNet::V4(prefix),
     }
+}
+
+/// The name of the TUN interface to ask for.
+pub(crate) fn tun_name(cfg: &ts_control::TunConfig) -> String {
+    let name = cfg.name.clone();
+    name.unwrap_or_else(|| default_tun_name(std::env::consts::OS).to_owned())
 }
 
 /// The TUN interface name for `os` ([`std::env::consts::OS`]) when the config names none (Go

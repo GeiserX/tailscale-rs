@@ -938,6 +938,24 @@ pub fn clean_up_dns() -> Result<(), HostNetError> {
     Ok(())
 }
 
+/// Log an error if the routes of an exit node from a crashed run are in the main route table of Linux,
+/// with the commands that remove them. They can keep the next node from its control server. `if_name` is
+/// the TUN of that node. Nothing changes on the host. This does nothing on other systems, and nothing
+/// while a node runs in the same network namespace.
+///
+/// It can wait a few seconds for other processes, so do not call it on an async worker thread.
+///
+/// # Errors
+///
+/// If the table cannot be read.
+pub fn check_old_exit_routes(if_name: &str) -> Result<(), HostNetError> {
+    #[cfg(target_os = "linux")]
+    linux::old_exit_routes(if_name)?;
+    #[cfg(not(target_os = "linux"))]
+    let _: &str = if_name;
+    Ok(())
+}
+
 /// Construct the platform implementation. Returns a typed `Unsupported` error
 /// (NOT a silent success) on platforms without an implementation yet.
 pub fn host_net() -> Result<Box<dyn HostNet>, HostNetError> {

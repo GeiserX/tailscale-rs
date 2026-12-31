@@ -1,0 +1,11 @@
+* **linux:** On a kernel without policy routing, a node in TUN mode now takes over the routes that a crash
+  left in the table `main` on a persistent TUN interface. Before, they stayed until somebody removed them.
+  * The node marks its routes in `main` with the protocol number 82, as it does in table 52. A stop deletes
+    only routes with this number. A route of somebody else on the same interface stays, also with the same
+    destination.
+  * **Before you upgrade:** version 0.74 and older set no number in `main`. If such a version crashed, the
+    first start of this one can log a warning for each route that is left, with the command that removes it.
+    The node starts all the same.
+  * If a crashed node used an exit node on such a kernel, the host stays off the network, and the next node
+    cannot reach its control server. The start now logs an error that says so, with the commands that help.
+  * `ts_host_net::check_old_exit_routes` is new. It does this check.
