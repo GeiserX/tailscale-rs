@@ -2180,6 +2180,7 @@ mod system {
         #[test]
         fn darwin_default_and_noise() {
             assert!(!interesting(&[4, 0, 5, 7])); // RTM_MISS
+            assert!(!interesting(&[4, 0, 5, 4])); // RTM_GET, the lookups of ts_netns
             assert!(!interesting(&[1]));
             assert!(interesting(&[4, 0, 5, 0xc])); // RTM_NEWADDR
             let hdr = size_of::<libc::rt_msghdr2>();

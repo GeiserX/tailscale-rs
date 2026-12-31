@@ -3,6 +3,21 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## Next version
+
+Your code does not have to change for this version.
+
+This is about an exit node with LAN access, and a DNS server on the local network. The node now asks the
+system which interface its route to the server uses. Some hosts can get no answer from that server where they
+got one before: those with a routed bridge, a point-to-point link or two cards in one network. That is so if
+the route to the server leads through an interface with no address, with the address of another one, or
+outside the subnet of the server. On Windows it is so if two interfaces that are up have the address that the
+host uses for the server.
+
+The log names the server, the interface and the reason. For a server over HTTPS, it does so only at the level
+`debug`. To get answers again, let the route lead through the interface that has an address in the subnet of
+the server.
+
 ## 0.75.0
 
 Your code does not have to change for this version.

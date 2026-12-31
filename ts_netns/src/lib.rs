@@ -15,11 +15,24 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod route;
 #[cfg(any(windows, test))]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use route::interface_of_route;
 #[cfg(windows)]
 pub use windows::{bind_to_interface_index, interface_index_by_name, set_excluded_interface_luid};
+
+/// The protocol of the packets that a route is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteProtocol {
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+}
 
 /// Firewall mark set on Linux underlay sockets so policy routing rules send
 /// them to the host `main` table instead of Tailscale's table 52.

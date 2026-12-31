@@ -15,3 +15,6 @@ the tunnel:
 - **Windows**: binds the socket to the non-Tailscale default-route interface
   index with `IP_UNICAST_IF` (big-endian) and/or `IPV6_UNICAST_IF` (host order),
   binding both on dual-stack IPv6 sockets (Go `net/netns/netns_windows.go:33-208`).
+
+`interface_of_route` is for the other sockets of the node, those without a mark. It asks the kernel which
+interface the routes lead to for one address, on Linux and macOS.
