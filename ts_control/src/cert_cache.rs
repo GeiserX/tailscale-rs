@@ -456,6 +456,18 @@ impl Hold {
     }
 }
 
+/// Where a certificate that goes into the cache comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// [`CertCache::insert`].
+    Inserted,
+    /// A new order.
+    Ordered,
+    /// The folder of the cache.
+    #[cfg(feature = "acme")]
+    Stored,
+}
+
 /// Per-domain retry backoff state, stored independently of cached certificates so a watched domain
 /// whose first issuance fails still backs off.
 #[derive(Debug, Clone, Copy)]
@@ -767,7 +779,7 @@ impl CertCache {
         if !issuer.owns(domain) {
             return Err(CertError::NotCertDomain(domain.to_string()));
         }
-        self.store_bundle(domain, bundle.clone(), true)?;
+        self.store_bundle(domain, bundle.clone(), Origin::Ordered)?;
         Ok(bundle)
     }
 
@@ -845,7 +857,7 @@ impl CertCache {
                         entry.is_none_or(|entry| entry.validity.not_after < not_after)
                     };
                     if newer {
-                        self.store_bundle(domain, bundle, true)?;
+                        self.store_bundle(domain, bundle, Origin::Stored)?;
                     }
                     return Ok(newer);
                 }
@@ -1117,7 +1129,7 @@ impl CertCache {
         if !is_tailnet_name(domain) {
             return Err(CertError::NotTailnetName(domain.to_string()));
         }
-        self.store_bundle(domain, bundle, false)
+        self.store_bundle(domain, bundle, Origin::Inserted)
     }
 
     /// Number of consecutive renewal failures recorded for `domain` (0 if healthy or absent).
@@ -1275,7 +1287,7 @@ impl CertCache {
         let result = match self.issue(domain, issuer).await {
             // Control withdrew the name during the order. That is no failure to back off from.
             Ok(_) if !issuer.owns(domain) => return Ok(()),
-            Ok(bundle) => self.store_bundle(domain, bundle, true),
+            Ok(bundle) => self.store_bundle(domain, bundle, Origin::Ordered),
             Err(err) => Err(err),
         };
         match result {
@@ -1347,7 +1359,7 @@ impl CertCache {
         &self,
         domain: &str,
         bundle: CertBundle,
-        require_unexpired: bool,
+        origin: Origin,
     ) -> Result<(), CertError> {
         let leaf = bundle
             .certified
@@ -1357,7 +1369,7 @@ impl CertCache {
         let validity = parse_cert_validity(leaf.as_ref())?;
         let renew_at = validity.renewal_time()?;
         let now = self.clock.now();
-        if require_unexpired && validity.is_expired_at(now) {
+        if origin != Origin::Inserted && validity.is_expired_at(now) {
             return Err(CertError::Acme(format!(
                 "issued certificate for {domain} is already expired (notAfter {})",
                 validity.not_after
@@ -1374,19 +1386,29 @@ impl CertCache {
         let should_wake = {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             state.next_generation = state.next_generation.wrapping_add(1);
-            let generation = state.next_generation;
-            state.entries.insert(
-                domain.to_string(),
-                DomainEntry {
-                    bundle,
-                    validity,
-                    renew_at,
-                    generation,
-                },
+            let entry = DomainEntry {
+                bundle,
+                validity,
+                renew_at,
+                generation: state.next_generation,
+            };
+            // A stored one says nothing about the CA, so a rate limit stays. If it is due, the renewal
+            // is still needed, and so is the wait after one that failed.
+            #[cfg(feature = "acme")]
+            let (limit_over, renewed) = (
+                origin != Origin::Stored,
+                origin != Origin::Stored || !entry.is_due(now),
             );
-            state.retries.remove(domain);
-            state.rate_limits.remove(domain);
-            state.requested.remove(domain);
+            #[cfg(not(feature = "acme"))]
+            let (limit_over, renewed) = (true, true);
+            state.entries.insert(domain.to_string(), entry);
+            if limit_over {
+                state.rate_limits.remove(domain);
+            }
+            if renewed {
+                state.retries.remove(domain);
+                state.requested.remove(domain);
+            }
             state.watched.contains_key(domain)
         };
         if should_wake {
@@ -2571,7 +2593,9 @@ mod tests {
 
         // Background renewal replaces the cert and clears `requested`.
         let replacement = make_bundle(domain, clock.now(), clock.now() + TimeDelta::days(90), 2);
-        cache.store_bundle(domain, replacement, true).unwrap();
+        cache
+            .store_bundle(domain, replacement, Origin::Ordered)
+            .unwrap();
         assert_eq!(cache.next_wakeup_delay(), None);
 
         // Delayed request from the stale lookup must not re-queue renewal.
@@ -3881,6 +3905,56 @@ mod tests {
             let renewed = cache.renew_due_domains(&Withdrawn(&rig, &cache)).await;
             assert!(matches!(&renewed[..], [(_, Ok(()))]), "{renewed:?}");
             assert_eq!(rig.ca.calls(), 1, "only the first one");
+        }
+
+        /// A stored certificate says nothing about the CA. When one that is too short for the caller comes from
+        /// the folder, a rate limit goes on.
+        #[tokio::test]
+        async fn a_stored_certificate_does_not_end_a_rate_limit() {
+            let rig = Rig::new("limit-stored");
+            let day = 24 * 60 * 60;
+            let ca = LimitedOnce {
+                inner: FakeIssuer::new(rig.clock.clone(), TimeDelta::days(90)),
+                retry_after: Some(Duration::from_secs(day)),
+            };
+            let cache = rig.start();
+            cache.get_or_issue(NAME, None, &ca).await.unwrap_err();
+
+            // Another node with this folder gets one.
+            rig.get(&rig.start()).await.unwrap();
+            let long = Some(Duration::from_secs(100 * day));
+            match cache.get_or_issue(NAME, long, &ca).await {
+                Err(CertError::RateLimited { retry_after, .. }) => {
+                    assert_eq!(retry_after, Some(Duration::from_secs(day)));
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(ca.inner.calls(), 1, "the CA was left alone");
+            cache.get_or_issue(NAME, None, &ca).await.unwrap();
+        }
+
+        /// The wait after a failed renewal goes on when a certificate that is due itself comes from the folder.
+        /// One that is not due ends it.
+        #[tokio::test]
+        async fn a_stored_certificate_ends_the_wait_only_if_it_is_not_due() {
+            for (age, failures) in [(70, 1), (10, 0)] {
+                let rig = Rig::new(&format!("wait-{age}"));
+                let cache = Arc::new(rig.start());
+                let _watched = cache.resolver_for(NAME, any_name()).unwrap();
+                rig.ca.set_fail(true);
+                assert!(cache.renew_due_domains(&rig.ca).await[0].1.is_err());
+
+                let from = rig.clock.now() - TimeDelta::days(age);
+                let other = make_bundle(NAME, from, from + TimeDelta::days(90), 7);
+                let pem = format!("{}{}", other.key_pem, other.cert_chain_pem);
+                std::fs::create_dir_all(&rig.dir).unwrap();
+                std::fs::write(rig.file(), pem).unwrap();
+                let got = rig.get(&cache).await.unwrap();
+                assert_eq!(got.certified.cert, other.certified.cert);
+                assert_eq!(cache.consecutive_failures(NAME), failures, "{age} days old");
+                assert!(cache.renew_due_domains(&rig.ca).await.is_empty());
+                assert_eq!(rig.ca.calls(), 1);
+            }
         }
 
         /// Two nodes of one process with the same folder, and two callers of each, place one order.
