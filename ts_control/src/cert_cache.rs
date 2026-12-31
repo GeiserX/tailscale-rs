@@ -746,7 +746,12 @@ impl CertCache {
         }
 
         // Another node or an earlier run can have a certificate that this one does not know yet.
-        if self.load_stored(domain).await?
+        let loaded = self.load_stored(domain).await?;
+        // Control can withdraw the name while the file is read.
+        if !issuer.owns(domain) {
+            return Err(CertError::NotCertDomain(domain.to_string()));
+        }
+        if loaded
             && let Some((bundle, renewal_gen)) =
                 self.lookup_usable(domain, self.clock.now(), min_validity)?
         {
@@ -1258,6 +1263,8 @@ impl CertCache {
         }
         match self.load_stored(domain).await {
             Ok(true) if self.has_fresh(domain) => return Ok(()),
+            // Control withdrew the name while the file was read.
+            Ok(_) if !issuer.owns(domain) => return Ok(()),
             Ok(_) => {}
             Err(err) => {
                 self.log_renewal_failure(domain, &err);
@@ -3838,6 +3845,42 @@ mod tests {
             );
             rig.get(&rig.start()).await.unwrap();
             assert_eq!(rig.ca.calls(), 1, "the stored one");
+        }
+
+        /// Control withdraws the name while the stored certificate is read. The caller does not get it, and the
+        /// background loop orders no other one.
+        #[tokio::test]
+        async fn a_name_withdrawn_while_the_file_is_read_gets_no_certificate() {
+            /// The name is gone as soon as the cache has something for it.
+            struct Withdrawn<'a>(&'a Rig, &'a CertCache);
+            impl CertIssuer for Withdrawn<'_> {
+                fn issue(
+                    &self,
+                    domain: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    self.0.ca.issue(domain)
+                }
+                fn owns(&self, _: &str) -> bool {
+                    self.1.status(NAME) == CachedCertStatus::Missing
+                }
+            }
+            let rig = Rig::new("withdrawn-read");
+            rig.get(&rig.start()).await.unwrap();
+
+            let cache = rig.start();
+            let got = cache
+                .get_or_issue(NAME, None, &Withdrawn(&rig, &cache))
+                .await;
+            assert!(matches!(got, Err(CertError::NotCertDomain(_))), "{got:?}");
+
+            // The stored one is due, so an order would follow.
+            rig.clock.advance(TimeDelta::days(61));
+            let cache = Arc::new(rig.start());
+            let _watched = cache.resolver_for(NAME, any_name()).unwrap();
+            let renewed = cache.renew_due_domains(&Withdrawn(&rig, &cache)).await;
+            assert!(matches!(&renewed[..], [(_, Ok(()))]), "{renewed:?}");
+            assert_eq!(rig.ca.calls(), 1, "only the first one");
         }
 
         /// Two nodes of one process with the same folder, and two callers of each, place one order.
