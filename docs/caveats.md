@@ -325,10 +325,14 @@ again, because Linux can remove the route of the node instead. If another progra
 program instead.
 
 On a kernel without policy routing, the routes are in the table `main`, next to those of the host. The next
-start on the same interface takes over the ones with the protocol number 82 there too. Every other route in
-`main` stays, and does not stop the start. If one of them goes to the TUN interface, the log names it once,
-with the command that removes only that route. Such a route can come from an administrator, or from a crash of
-version 0.74 or older, because those versions did not set the number in `main`.
+start on the same interface takes over the ones with the protocol number 82 there too. It deletes no other
+route in `main`, and such a route does not stop the start. If one of them goes to the TUN interface, the log
+names it once, with the command that removes only that route. Such a route can come from an administrator, or
+from a crash of version 0.74 or older, because those versions did not set the number in `main`.
+
+A route in `main` with the same destination and metric as one that the node needs is replaced, as before, also
+if it goes to another interface. Over IPv4 that can be the route of the local network. The metric is 0 for
+IPv4 and 1024 for IPv6. Nothing in the log says so, and a stop does not bring the old route back.
 
 If the node that crashed used an exit node on such a kernel, its routes in `main` still send all traffic of the
 host into the interface that nobody reads. The next node cannot reach its control server then, so it does not
@@ -336,9 +340,9 @@ get as far as taking the routes over. The host stays off the network, and no tra
 node. The start logs an error with the commands that remove these routes. After them, the traffic of the host
 leaves directly until the node uses the exit node again.
 
-After such a refusal, the node still takes its own address off the interface. If that was the only IPv4
-address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit node.
-IPv4 traffic then leaves the host directly. The IPv6 routes stay.
+After a refusal because of table 52, the node still takes its own address off the interface. If that was the
+only IPv4 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit
+node. IPv4 traffic then leaves the host directly. The IPv6 routes stay.
 
 ### macOS: one node in TUN mode
 
