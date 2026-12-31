@@ -2000,7 +2000,7 @@ impl Device {
     /// before returning `Ok`, and adds those that another program deleted. If the host refuses to
     /// install them (and no exit node was in use before), the previous selection is restored
     /// and this returns
-    /// [`InternalErrorKind::HostRoutesFailed`](crate::InternalErrorKind::HostRoutesFailed). Before
+    /// [`InternalErrorKind::HostRoutesFailed`]. Before
     /// the first network map, and while the tunnel is withdrawn (for example, after the node key
     /// expires), selecting an exit node stores the preference and returns `Ok` with no exit routes
     /// installed until the tunnel is up. On macOS, a route of another program for the same

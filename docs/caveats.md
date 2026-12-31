@@ -331,9 +331,10 @@ route in `main`, and such a route does not stop the start. If one of them goes t
 names it once, unless the node replaces it. If several of them have the destination and the metric of a route
 that the node adds, it replaces only one, and the log does not name the others. The log also gives the command
 that removes only that route, if there is one, as for table 52. There is also none if the command would fit a
-route that the node can add later. Such a route can come from an administrator, or from a crash of version
-0.74 or older, because those versions did not set the number in `main`. The `ip` program of BusyBox does not
-show the number. With it, the node takes no route in `main` over and names none, so remove old ones by hand.
+route that the node can add later, unless the file `rt_protos` of the host gives the number 82 a name. An
+old route in `main` can come from an administrator, or from a crash of version 0.74 or older, because those
+versions did not set the number in `main`. The `ip` program of BusyBox does not show the number. With it, the
+node takes no route in `main` over and names none, so remove old ones by hand.
 
 A route in `main` with the same destination and metric as one that the node needs is replaced, as before, also
 if it goes to another interface. Over IPv4 that can be the route of the local network. The metric is 0 for
