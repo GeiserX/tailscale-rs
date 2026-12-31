@@ -2,15 +2,23 @@
 //!
 //! Mirrors upstream Go's certificate caching and renewal behaviour:
 //!
-//! - **Renewal threshold**: renew when more than 2/3 of the certificate's lifetime has elapsed
-//!   (`not_before + (not_after - not_before) * 2 / 3`), matching Go `domainRenewalTimeByExpiry`
-//!   (`feature/acme/cert.go:234-252`). When an explicit `min_validity` is requested (e.g.
-//!   `Device::cert_pair`), renew synchronously if `not_after - now < min_validity`
+//! - **Renewal time**: the CA names a window for each certificate (ACME Renewal Information, ARI,
+//!   [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.txt)), and the renewal is at a random time in
+//!   it (Go `domainRenewalTimeByARI`, `feature/acme/cert.go:307-341`). Without an answer, it is when
+//!   more than 2/3 of the lifetime has elapsed (`not_before + (not_after - not_before) * 2 / 3`), as in
+//!   Go `domainRenewalTimeByExpiry` (`feature/acme/cert.go:234-252`). When an explicit `min_validity` is
+//!   requested (e.g. `Device::cert_pair`), renew synchronously if `not_after - now < min_validity`
 //!   (`feature/acme/cert.go:175-181`).
-//! - **ACME Renewal Information (ARI)**: Go checks ARI first (`feature/acme/cert.go:188-196`,
-//!   `:307-341`) and falls back to the 2/3 lifetime rule when ARI is unavailable. Our ACME engine
-//!   ([`crate::acme`]) does not yet implement ARI (`FetchRenewalInfo`), so renewal currently uses
-//!   Go's expiry-based rule directly.
+//! - **Asking the CA for that window**: only the background loop asks, so no handshake and no call
+//!   waits for the answer. It asks as soon as it has a certificate, and again after the time that the CA
+//!   names, between 1 hour and 1 day later (RFC 9773 section 4.3.2). So a node that runs for
+//!   weeks hears of a revocation. Go asks once per certificate and process. The chosen place in the
+//!   window stays the same for one certificate. After an error, the last good answer stays.
+//! - **A limit for early renewals**: a time from the CA that is before 2/3 of the lifetime counts only
+//!   when the certificate is 24 hours old, or 1/10 of its lifetime if that is shorter. Go has no such
+//!   limit. The orders for these renewals have no rate limit at Let's Encrypt, so a CA that asks for the
+//!   renewal of each new certificate would otherwise make the node order without end. The price is that
+//!   a certificate that is revoked on its first day is replaced up to a day later.
 //! - **Background refresh**: a background task wakes at the earliest renewal or retry time (at
 //!   most [`CERT_REFRESH_INTERVAL`] = 1 hour, matching Go `feature/acme/refresh.go:24`) only while
 //!   at least one listener is watching a domain (no idle timer on nodes without TLS listeners,
@@ -86,6 +94,24 @@ pub const MAX_CONCURRENT_RENEWALS: usize = 4;
 /// after a fixed number of tries, a request is sent again only a fixed number of times or for a fixed
 /// time, and each `Retry-After` wait is capped.
 pub const RENEWAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long one question for the renewal information of a certificate may take. Go gives it 5 seconds too
+/// (`feature/acme/cert.go:307-341`).
+const RENEWAL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The shortest and the longest wait before the CA is asked for the renewal information again. RFC 9773
+/// section 4.3.2 leaves the limits to the client.
+const RENEWAL_INFO_WAIT: (Duration, Duration) = (
+    Duration::from_secs(60 * 60),
+    Duration::from_secs(24 * 60 * 60),
+);
+
+/// The wait before the next question if the CA names none, and after [`RENEWAL_INFO_TRIES`] errors in a
+/// row (RFC 9773 section 4.3.3).
+const RENEWAL_INFO_PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How many errors in a row are followed by a short wait, [`retry_backoff_delay`].
+const RENEWAL_INFO_TRIES: u32 = 3;
 
 /// Compute the exponential retry backoff for `consecutive_failures` (1-indexed).
 ///
@@ -168,6 +194,13 @@ impl CertValidity {
         Ok(self.not_before + renewal_offset)
     }
 
+    /// The earliest time that the CA can choose for the renewal: 24 hours after the start, or 1/10 of
+    /// the lifetime if that is shorter. See the limit for early renewals in the module docs.
+    fn earliest_renewal(&self) -> DateTime<Utc> {
+        let tenth = self.not_after.signed_duration_since(self.not_before) / 10;
+        self.not_before + tenth.min(TimeDelta::hours(24))
+    }
+
     /// Decide whether this certificate should be renewed at `now`.
     ///
     /// Matches Go `shouldStartDomainRenewal` (`feature/acme/cert.go:174-200`):
@@ -197,54 +230,7 @@ impl CertValidity {
 /// dependencies. Supports both `UTCTime` (`0x17`, RFC 5280 §4.1.2.5.1) and `GeneralizedTime`
 /// (`0x18`, RFC 5280 §4.1.2.5.2).
 pub fn parse_cert_validity(der: &[u8]) -> Result<CertValidity, CertError> {
-    let (cert_tag, cert_body, _) = read_tlv(der)?;
-    if cert_tag != 0x30 {
-        return Err(CertError::Acme(
-            "invalid X.509 certificate: outer element is not SEQUENCE".into(),
-        ));
-    }
-    let (tbs_tag, tbs_body, _) = read_tlv(cert_body)?;
-    if tbs_tag != 0x30 {
-        return Err(CertError::Acme(
-            "invalid X.509 certificate: TBSCertificate is not SEQUENCE".into(),
-        ));
-    }
-
-    let mut rest = tbs_body;
-    // Optional explicit [0] version (tag 0xA0).
-    let (tag, _, after) = read_tlv(rest)?;
-    if tag == 0xA0 {
-        rest = after;
-    }
-    // serialNumber (INTEGER, 0x02)
-    let (tag, _, after) = read_tlv(rest)?;
-    if tag != 0x02 {
-        return Err(CertError::Acme(
-            "invalid X.509 certificate: serialNumber is not INTEGER".into(),
-        ));
-    }
-    // signature (AlgorithmIdentifier SEQUENCE, 0x30)
-    let (tag, _, after) = read_tlv(after)?;
-    if tag != 0x30 {
-        return Err(CertError::Acme(
-            "invalid X.509 certificate: signature is not SEQUENCE".into(),
-        ));
-    }
-    // issuer (Name SEQUENCE, 0x30)
-    let (tag, _, after) = read_tlv(after)?;
-    if tag != 0x30 {
-        return Err(CertError::Acme(
-            "invalid X.509 certificate: issuer is not SEQUENCE".into(),
-        ));
-    }
-    // validity (Validity SEQUENCE, 0x30)
-    let (tag, validity_body, _) = read_tlv(after)?;
-    if tag != 0x30 {
-        return Err(CertError::Acme(
-            "invalid X.509 certificate: validity is not SEQUENCE".into(),
-        ));
-    }
-
+    let validity_body = tbs_fields(der)?.validity;
     let (nb_tag, nb_bytes, after_nb) = read_tlv(validity_body)?;
     let (na_tag, na_bytes, _) = read_tlv(after_nb)?;
     let not_before = parse_asn1_time(nb_tag, nb_bytes)?;
@@ -253,6 +239,100 @@ pub fn parse_cert_validity(der: &[u8]) -> Result<CertValidity, CertError> {
         not_before,
         not_after,
     })
+}
+
+/// The parts of a certificate that are used here.
+#[cfg_attr(not(feature = "acme"), expect(dead_code, reason = "only for the ID"))]
+struct TbsFields<'a> {
+    /// The value of `serialNumber`.
+    serial: &'a [u8],
+    /// The value of `validity`.
+    validity: &'a [u8],
+    /// What comes after `validity`.
+    rest: &'a [u8],
+}
+
+/// Walk the DER of a certificate up to its `validity`.
+fn tbs_fields(der: &[u8]) -> Result<TbsFields<'_>, CertError> {
+    /// The value of the element at the start of `input`, which must have `tag`, and what follows it.
+    fn field<'a>(input: &'a [u8], tag: u8, what: &str) -> Result<(&'a [u8], &'a [u8]), CertError> {
+        match read_tlv(input)? {
+            (found, value, rest) if found == tag => Ok((value, rest)),
+            _ => Err(CertError::Acme(format!(
+                "invalid X.509 certificate: {what}"
+            ))),
+        }
+    }
+    let (cert, _) = field(der, 0x30, "outer element is not SEQUENCE")?;
+    let (mut rest, _) = field(cert, 0x30, "TBSCertificate is not SEQUENCE")?;
+    // Optional explicit [0] version (tag 0xA0).
+    let (tag, _, after) = read_tlv(rest)?;
+    if tag == 0xA0 {
+        rest = after;
+    }
+    let (serial, rest) = field(rest, 0x02, "serialNumber is not INTEGER")?;
+    let (_, rest) = field(rest, 0x30, "signature is not SEQUENCE")?;
+    let (_, rest) = field(rest, 0x30, "issuer is not SEQUENCE")?;
+    let (validity, rest) = field(rest, 0x30, "validity is not SEQUENCE")?;
+    Ok(TbsFields {
+        serial,
+        validity,
+        rest,
+    })
+}
+
+/// The ID of the certificate `der` for ACME Renewal Information: the key ID of its issuer and its serial
+/// number, each in base64url, with a dot between (RFC 9773 section 4.1). `None` if the certificate does not
+/// name the key of its issuer.
+///
+/// The serial number has all bytes of its DER value, as the RFC says. Go drops a zero byte at the start.
+#[cfg(feature = "acme")]
+pub fn cert_renewal_id(der: &[u8]) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    /// `id-ce-authorityKeyIdentifier`, 2.5.29.35.
+    const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1D, 0x23];
+
+    let fields = tbs_fields(der).ok()?;
+    // subject, subjectPublicKeyInfo, the optional unique IDs [1] and [2], and extensions [3].
+    let mut rest = fields.rest;
+    let mut extensions = loop {
+        let (tag, value, after) = read_tlv(rest).ok()?;
+        if tag == 0xA3 {
+            break read_tlv(value).ok()?.1;
+        }
+        rest = after;
+    };
+    while !extensions.is_empty() {
+        let (_, extension, after) = read_tlv(extensions).ok()?;
+        extensions = after;
+        let (_, oid, value) = read_tlv(extension).ok()?;
+        if oid != AUTHORITY_KEY_ID {
+            continue;
+        }
+        // `critical` can come before the OCTET STRING.
+        let (mut tag, mut value, after) = read_tlv(value).ok()?;
+        if tag == 0x01 {
+            (tag, value, _) = read_tlv(after).ok()?;
+        }
+        if tag != 0x04 {
+            return None;
+        }
+        let (_, authority, _) = read_tlv(value).ok()?;
+        let (tag, key_id, _) = read_tlv(authority).ok()?;
+        if tag != 0x80 || key_id.is_empty() {
+            return None;
+        }
+        let encode = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        return Some(format!("{}.{}", encode(key_id), encode(fields.serial)));
+    }
+    None
+}
+
+/// Without the ACME engine there is no CA to ask.
+#[cfg(not(feature = "acme"))]
+fn cert_renewal_id(_: &[u8]) -> Option<String> {
+    None
 }
 
 /// Read one DER Tag-Length-Value triplet, returning `(tag, value_slice, remainder)`.
@@ -382,6 +462,19 @@ impl From<crate::acme::IssuedCert> for CertBundle {
     }
 }
 
+/// When the CA wants a certificate to be renewed (RFC 9773 section 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewalInfo {
+    /// The start of the window in which to renew. A window in the past means now.
+    pub start: DateTime<Utc>,
+    /// The end of the window.
+    pub end: DateTime<Utc>,
+    /// A page that can tell the operator why the window is what it is.
+    pub explanation_url: Option<String>,
+    /// When to ask again.
+    pub retry_after: Option<Duration>,
+}
+
 /// Issuance seam backing [`CertCache`].
 ///
 /// Production code implements this over the ACME DNS-01 engine; tests supply a deterministic fake
@@ -392,6 +485,28 @@ pub trait CertIssuer: Send + Sync {
         &self,
         domain: &str,
     ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>;
+
+    /// Like [`issue`](Self::issue), for a domain whose certificate has not expired. `replaces` is the ID of
+    /// that certificate (`cert_renewal_id`), so that the CA can count the order as a renewal. The default
+    /// is an order without it.
+    fn renew(
+        &self,
+        domain: &str,
+        replaces: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>> {
+        let _ = replaces;
+        self.issue(domain)
+    }
+
+    /// Ask the CA when to renew the certificate with the ID `cert_id`. `None` if the CA does not say,
+    /// which is the default. The cache gives up after 5 seconds.
+    fn renewal_info(
+        &self,
+        cert_id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<RenewalInfo>, CertError>> + Send + '_>> {
+        let _ = cert_id;
+        Box::pin(async { Ok(None) })
+    }
 
     /// Whether the node of this issuer may hold a certificate for `domain` now. The answer can change,
     /// and it is asked for on every TLS handshake, so it must not block. A renewal loop renews only the
@@ -482,10 +597,49 @@ struct RateLimit {
     detail: String,
 }
 
+/// What is known about the time at which the CA wants a certificate renewed.
+struct Advice {
+    /// The ID of the certificate at the CA.
+    cert_id: String,
+    /// Where in the window the renewal is, from 0 to 1. It stays the same for one certificate, so a new
+    /// answer with the same window moves nothing.
+    place: f64,
+    /// The wait before the next question. `None` before the first one.
+    wait: Option<Hold>,
+    /// Errors since the last good answer.
+    failures: u32,
+}
+
+impl Advice {
+    /// `None` if the CA cannot be asked about this certificate.
+    fn new(leaf: &[u8]) -> Option<Self> {
+        Some(Self {
+            cert_id: cert_renewal_id(leaf)?,
+            place: rand::random(),
+            wait: None,
+            failures: 0,
+        })
+    }
+
+    /// The time in the window of `info`, or `None` if the window is of no use: it is empty or reversed (RFC
+    /// 9773 section 4.2), or ends after the certificate.
+    fn time_in(&self, info: &RenewalInfo, validity: &CertValidity) -> Option<DateTime<Utc>> {
+        if info.end <= info.start || info.end > validity.not_after {
+            return None;
+        }
+        let length = (info.end - info.start).num_milliseconds();
+        let offset = TimeDelta::try_milliseconds((length as f64 * self.place) as i64)?;
+        info.start.checked_add_signed(offset)
+    }
+}
+
 struct DomainEntry {
     bundle: CertBundle,
     validity: CertValidity,
+    /// From the CA, or else 2/3 of the lifetime.
     renew_at: DateTime<Utc>,
+    /// `None` if the CA cannot be asked about this certificate.
+    advice: Option<Advice>,
     /// Monotonic generation bumped on every replacement so a lookup that saw an older entry cannot
     /// re-queue renewal after the entry was already replaced.
     generation: u64,
@@ -495,6 +649,14 @@ impl DomainEntry {
     /// Whether it is time to renew it.
     fn is_due(&self, now: DateTime<Utc>) -> bool {
         self.validity.is_expired_at(now) || now > self.renew_at
+    }
+
+    /// How long until the CA is asked for the renewal time, zero if now. `None` if it is not asked. A
+    /// certificate that is due needs no answer, and one that has expired must not be asked for (RFC
+    /// 9773 section 4.3).
+    fn ask_in(&self, clock: &dyn CertClock) -> Option<Duration> {
+        let advice = self.advice.as_ref().filter(|_| !self.is_due(clock.now()))?;
+        Some(advice.wait.map_or(Duration::ZERO, |wait| wait.left(clock)))
     }
 }
 
@@ -514,6 +676,9 @@ struct CacheState {
     /// background loop renews them once (Go starts an async renewal on any such lookup,
     /// `feature/acme/cert.go:139-153`). Cleared when a new certificate is stored.
     requested: BTreeSet<String>,
+    /// Domains without a listener that a lookup found while it was time to ask the CA when to renew
+    /// them. The background loop asks once.
+    lookups: BTreeSet<String>,
     /// Monotonic counter for [`DomainEntry::generation`].
     next_generation: u64,
 }
@@ -527,6 +692,11 @@ impl CacheState {
                 .iter()
                 .filter(|d| !self.watched.contains_key(*d)),
         )
+    }
+
+    /// Domains for which the background loop asks the CA when to renew them.
+    fn asking(&self) -> impl Iterator<Item = &String> {
+        self.tracked().chain(self.lookups.iter())
     }
 
     /// How long no renewal of `domain` may start, zero if one may start now.
@@ -734,11 +904,7 @@ impl CertCache {
             return Err(CertError::NotCertDomain(domain.to_string()));
         }
 
-        let now = self.clock.now();
-        if let Some((bundle, renewal_gen)) = self.lookup_usable(domain, now, min_validity)? {
-            if let Some(generation) = renewal_gen {
-                self.request_renewal_if_generation(domain, generation);
-            }
+        if let Some(bundle) = self.usable(domain, min_validity)? {
             return Ok(bundle);
         }
 
@@ -752,11 +918,7 @@ impl CertCache {
         if !issuer.owns(domain) {
             return Err(CertError::NotCertDomain(domain.to_string()));
         }
-        let now = self.clock.now();
-        if let Some((bundle, renewal_gen)) = self.lookup_usable(domain, now, min_validity)? {
-            if let Some(generation) = renewal_gen {
-                self.request_renewal_if_generation(domain, generation);
-            }
+        if let Some(bundle) = self.usable(domain, min_validity)? {
             return Ok(bundle);
         }
 
@@ -766,13 +928,7 @@ impl CertCache {
         if !issuer.owns(domain) {
             return Err(CertError::NotCertDomain(domain.to_string()));
         }
-        if loaded
-            && let Some((bundle, renewal_gen)) =
-                self.lookup_usable(domain, self.clock.now(), min_validity)?
-        {
-            if let Some(generation) = renewal_gen {
-                self.request_renewal_if_generation(domain, generation);
-            }
+        if loaded && let Some(bundle) = self.usable(domain, min_validity)? {
             return Ok(bundle);
         }
 
@@ -784,6 +940,169 @@ impl CertCache {
         }
         self.store_bundle(domain, bundle.clone(), Origin::Ordered)?;
         Ok(bundle)
+    }
+
+    /// The cached certificate of `domain`, if it is good enough for a call. The background loop gets what
+    /// there is to do for it.
+    fn usable(
+        &self,
+        domain: &str,
+        min_validity: Option<Duration>,
+    ) -> Result<Option<CertBundle>, CertError> {
+        let Some((bundle, renewal_gen)) =
+            self.lookup_usable(domain, self.clock.now(), min_validity)?
+        else {
+            return Ok(None);
+        };
+        if let Some(generation) = renewal_gen {
+            self.request_renewal_if_generation(domain, generation);
+        }
+        self.request_question(domain);
+        Ok(Some(bundle))
+    }
+
+    /// Let the background loop ask the CA once when to renew `domain`, if it is time for that and no
+    /// listener makes the loop do so anyway.
+    fn request_question(&self, domain: &str) {
+        let needed = |state: &CacheState| {
+            !state.watched.contains_key(domain)
+                && !state.lookups.contains(domain)
+                && state
+                    .entries
+                    .get(domain)
+                    .is_some_and(|e| e.ask_in(&*self.clock) == Some(Duration::ZERO))
+        };
+        if !needed(&self.state.read().unwrap_or_else(|e| e.into_inner())) {
+            return;
+        }
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookups
+            .insert(domain.to_string());
+        self.wake_loops();
+    }
+
+    /// Take the domains for which it is time to ask the CA, each with the generation and the ID of its
+    /// certificate. Each counts as an error until its answer is there, so nobody asks twice.
+    fn take_questions(&self, owns: &dyn Fn(&str) -> bool) -> Vec<(String, u64, String)> {
+        let domains: BTreeSet<_> = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let due = |d: &str| {
+                state.lookups.contains(d)
+                    || state
+                        .entries
+                        .get(d)
+                        .is_some_and(|e| e.ask_in(&*self.clock) == Some(Duration::ZERO))
+            };
+            state
+                .asking()
+                .filter(|d| due(d) && owns(d))
+                .cloned()
+                .collect()
+        };
+        if domains.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut questions = Vec::new();
+        for domain in domains {
+            state.lookups.remove(&domain);
+            if state.renewing.contains(&domain) {
+                continue;
+            }
+            let Some(entry) = state.entries.get_mut(&domain) else {
+                continue;
+            };
+            if entry.ask_in(&*self.clock) != Some(Duration::ZERO) {
+                continue;
+            }
+            let generation = entry.generation;
+            if let Some(advice) = &mut entry.advice {
+                advice.failures = advice.failures.saturating_add(1);
+                let wait = if advice.failures <= RENEWAL_INFO_TRIES {
+                    retry_backoff_delay(advice.failures)
+                } else {
+                    RENEWAL_INFO_PAUSE
+                };
+                advice.wait = Some(Hold::new(&*self.clock, wait));
+                questions.push((domain, generation, advice.cert_id.clone()));
+            }
+        }
+        questions
+    }
+
+    /// Ask the CA when to renew the certificate `cert_id` of `domain`, and keep the answer if that one is
+    /// still cached.
+    async fn ask_renewal_time(
+        &self,
+        (domain, generation, cert_id): (String, u64, String),
+        issuer: &dyn CertIssuer,
+    ) {
+        let question = issuer.renewal_info(&cert_id);
+        let answer = match tokio::time::timeout(RENEWAL_INFO_TIMEOUT, question).await {
+            Ok(answer) => answer,
+            Err(_) => Err(CertError::Acme("the CA did not answer in time".into())),
+        };
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.get_mut(&domain);
+        let Some(entry) = entry.filter(|e| e.generation == generation) else {
+            return;
+        };
+        let Some(advice) = &mut entry.advice else {
+            return;
+        };
+        let clamp = |wait: Duration| wait.clamp(RENEWAL_INFO_WAIT.0, RENEWAL_INFO_WAIT.1);
+        let info = match answer {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                advice.failures = 0;
+                advice.wait = Some(Hold::new(&*self.clock, RENEWAL_INFO_WAIT.1));
+                return;
+            }
+            Err(err) => {
+                // The wait after an error is set already. A CA that is too busy can ask for a longer one.
+                if let CertError::RateLimited {
+                    retry_after: Some(wait),
+                    ..
+                } = err
+                    && advice
+                        .wait
+                        .is_some_and(|w| w.left(&*self.clock) < clamp(wait))
+                {
+                    advice.wait = Some(Hold::new(&*self.clock, clamp(wait)));
+                }
+                tracing::debug!(domain, error = %err, "the CA did not say when to renew a TLS certificate");
+                return;
+            }
+        };
+        let (Some(time), Ok(by_age)) = (
+            advice.time_in(&info, &entry.validity),
+            entry.validity.renewal_time(),
+        ) else {
+            tracing::debug!(
+                domain,
+                "the CA named a time to renew a TLS certificate that is of no use"
+            );
+            return;
+        };
+        advice.failures = 0;
+        let wait = info.retry_after.unwrap_or(RENEWAL_INFO_PAUSE);
+        advice.wait = Some(Hold::new(&*self.clock, clamp(wait)));
+        let renew_at = if time < by_age {
+            time.max(entry.validity.earliest_renewal())
+        } else {
+            time
+        };
+        if renew_at < entry.renew_at.min(by_age) {
+            tracing::info!(
+                domain,
+                %renew_at,
+                explanation = explanation(&info).as_deref(),
+                "the CA asks for an earlier renewal of the TLS certificate"
+            );
+        }
+        entry.renew_at = renew_at;
     }
 
     /// Call `issuer` for `domain`, and remember a rate limit that it reports. The caller holds the
@@ -801,7 +1120,20 @@ impl CertCache {
             .unwrap_or_else(|e| e.into_inner())
             .rate_limits
             .remove(domain);
-        let result = issuer.issue(domain).await;
+        // The CA counts the order as a renewal if it names the old certificate. Go does not name one that
+        // has expired either (`feature/acme/cert.go:395-420`).
+        let replaces = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let now = self.clock.now();
+            let entry = state.entries.get(domain);
+            entry
+                .filter(|e| !e.validity.is_expired_at(now))
+                .and_then(|e| Some(e.advice.as_ref()?.cert_id.clone()))
+        };
+        let result = match &replaces {
+            Some(replaces) => issuer.renew(domain, replaces).await,
+            None => issuer.issue(domain).await,
+        };
         #[cfg(feature = "acme")]
         if self.store.is_none()
             // There was no order: control has not answered yet.
@@ -988,11 +1320,17 @@ impl CertCache {
     fn next_wakeup_delay_for(&self, owns: &dyn Fn(&str) -> bool) -> Option<Duration> {
         let now = self.clock.now();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if state.watched.is_empty() && state.requested.is_empty() {
-            return None;
-        }
+        state.asking().next()?;
 
         let mut earliest: Option<Duration> = None;
+        for domain in state.asking() {
+            let question = state.entries.get(domain).filter(|_| owns(domain));
+            if !state.renewing.contains(domain)
+                && let Some(left) = question.and_then(|e| e.ask_in(&*self.clock))
+            {
+                earliest = Some(earliest.map_or(left, |prev| prev.min(left)));
+            }
+        }
         for domain in state.tracked() {
             if state.renewing.contains(domain) || !owns(domain) {
                 continue;
@@ -1016,7 +1354,7 @@ impl CertCache {
             });
         }
 
-        Some(earliest.unwrap_or(CERT_REFRESH_INTERVAL))
+        Some(earliest.map_or(CERT_REFRESH_INTERVAL, |e| e.min(CERT_REFRESH_INTERVAL)))
     }
 
     /// Spawn the background certificate renewal task for this cache.
@@ -1055,6 +1393,7 @@ impl CertCache {
 
         let task = runtime.spawn(async move {
             let mut in_flight: JoinSet<()> = JoinSet::new();
+            let mut questions: JoinSet<()> = JoinSet::new();
             loop {
                 if cancel_flag.load(Ordering::Acquire) {
                     in_flight.abort_all();
@@ -1083,6 +1422,19 @@ impl CertCache {
                     }
                 }
 
+                // A slow answer holds up nothing else.
+                let due = cache.take_questions(&|d| issuer.owns(d));
+                if !due.is_empty() {
+                    let (cache, issuer) = (Arc::clone(&cache), Arc::clone(&issuer));
+                    questions.spawn(async move {
+                        stream::iter(due)
+                            .for_each_concurrent(cache.max_concurrent_renewals, |question| {
+                                cache.ask_renewal_time(question, issuer.as_ref())
+                            })
+                            .await;
+                    });
+                }
+
                 if cancel_flag.load(Ordering::Acquire) {
                     in_flight.abort_all();
                     break;
@@ -1096,6 +1448,7 @@ impl CertCache {
                             break;
                         }
                         _ = in_flight.join_next() => {}
+                        Some(_) = questions.join_next(), if !questions.is_empty() => {}
                     }
                     continue;
                 }
@@ -1108,6 +1461,7 @@ impl CertCache {
                                 break;
                             }
                             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+                            Some(_) = questions.join_next(), if !questions.is_empty() => {}
                             _ = wake.changed() => {}
                             _ = tokio::time::sleep(delay) => {}
                         }
@@ -1119,6 +1473,7 @@ impl CertCache {
                                 break;
                             }
                             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+                            Some(_) = questions.join_next(), if !questions.is_empty() => {}
                             _ = wake.changed() => {}
                         }
                     }
@@ -1198,7 +1553,10 @@ impl CertCache {
         if entry.validity.is_expired_at(now) {
             return Ok(None);
         }
-        let should_renew = entry.validity.should_renew_at(now, min_validity)?;
+        let should_renew = match min_validity.filter(|d| !d.is_zero()) {
+            Some(_) => entry.validity.should_renew_at(now, min_validity)?,
+            None => entry.is_due(now),
+        };
         if !should_renew {
             return Ok(Some((entry.bundle.clone(), None)));
         }
@@ -1379,6 +1737,7 @@ impl CertCache {
             .ok_or_else(|| CertError::Acme("certificate chain is empty".into()))?;
         let validity = parse_cert_validity(leaf.as_ref())?;
         let renew_at = validity.renewal_time()?;
+        let advice = Advice::new(leaf.as_ref());
         let now = self.clock.now();
         if origin != Origin::Inserted && validity.is_expired_at(now) {
             return Err(CertError::Acme(format!(
@@ -1401,6 +1760,7 @@ impl CertCache {
                 bundle,
                 validity,
                 renew_at,
+                advice,
                 generation: state.next_generation,
             };
             // A stored one says nothing about the CA, so a rate limit stays. If it is due, the renewal
@@ -1526,6 +1886,15 @@ impl CertCache {
             }
         }
     }
+}
+
+/// The page of `info` for the operator, in a form that is safe in a log. A URL that is parsed has only ASCII
+/// characters and no line break.
+fn explanation(info: &RenewalInfo) -> Option<String> {
+    let url = info.explanation_url.as_deref()?;
+    let url = url::Url::parse(url).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 2048)
+        .then(|| url.to_string())
 }
 
 /// RAII guard clearing [`CacheState::renewing`] when a sweep renewal finishes or is cancelled.
@@ -1679,6 +2048,18 @@ mod tests {
         not_after: DateTime<Utc>,
         serial: u64,
     ) -> CertBundle {
+        make_bundle_with(domain, not_before, not_after, serial, false)
+    }
+
+    /// [`make_bundle`]. With `key_id`, the certificate names the key of its issuer, so the CA can be asked
+    /// when to renew it.
+    fn make_bundle_with(
+        domain: &str,
+        not_before: DateTime<Utc>,
+        not_after: DateTime<Utc>,
+        serial: u64,
+        key_id: bool,
+    ) -> CertBundle {
         // A wildcard is ordered with the name below it.
         let names = [Some(domain), domain.strip_prefix("*.")];
         let names: Vec<_> = names.into_iter().flatten().map(str::to_owned).collect();
@@ -1687,6 +2068,7 @@ mod tests {
         params.not_before = epoch + Duration::from_secs(not_before.timestamp() as u64);
         params.not_after = epoch + Duration::from_secs(not_after.timestamp() as u64);
         params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        params.use_authority_key_identifier_extension = key_id;
 
         let key_pair = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
@@ -4283,6 +4665,594 @@ mod tests {
                 }
                 assert_eq!(issuer.inner.calls(), 2, "{what}");
             }
+        }
+    }
+    /// The time that the CA names for a renewal.
+    #[cfg(feature = "acme")]
+    mod renewal_info {
+        use super::*;
+
+        const NAME: &str = "advised.tail1234.ts.net";
+        const HOUR: Duration = Duration::from_secs(60 * 60);
+
+        type Answer = Result<Option<RenewalInfo>, CertError>;
+
+        /// A CA with renewal information. Its certificates last 90 days.
+        struct Ca {
+            clock: Arc<FakeClock>,
+            answer: Mutex<Box<dyn Fn(DateTime<Utc>) -> Answer + Send>>,
+            /// The IDs that it was asked for.
+            asked: Mutex<Vec<String>>,
+            /// What each order replaces.
+            orders: Mutex<Vec<Option<String>>>,
+            allowed: AtomicBool,
+            silent: AtomicBool,
+        }
+
+        impl Ca {
+            fn answers(&self, answer: impl Fn(DateTime<Utc>) -> Answer + Send + 'static) {
+                *self.answer.lock().unwrap() = Box::new(answer);
+            }
+
+            fn asked(&self) -> usize {
+                self.asked.lock().unwrap().len()
+            }
+
+            fn orders(&self) -> Vec<Option<String>> {
+                self.orders.lock().unwrap().clone()
+            }
+
+            fn order(&self, domain: &str, replaces: Option<&str>) -> CertBundle {
+                let mut orders = self.orders.lock().unwrap();
+                orders.push(replaces.map(str::to_owned));
+                bundle(domain, self.clock.now(), orders.len() as u64)
+            }
+        }
+
+        impl CertIssuer for Ca {
+            fn issue(
+                &self,
+                domain: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                let bundle = self.order(domain, None);
+                Box::pin(async { Ok(bundle) })
+            }
+
+            fn renew(
+                &self,
+                domain: &str,
+                replaces: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                let bundle = self.order(domain, Some(replaces));
+                Box::pin(async { Ok(bundle) })
+            }
+
+            fn renewal_info(
+                &self,
+                cert_id: &str,
+            ) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+                self.asked.lock().unwrap().push(cert_id.to_owned());
+                let answer = self.answer.lock().unwrap()(self.clock.now());
+                Box::pin(async move {
+                    if self.silent.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    answer
+                })
+            }
+
+            fn owns(&self, _: &str) -> bool {
+                self.allowed.load(Ordering::SeqCst)
+            }
+        }
+
+        fn bundle(domain: &str, from: DateTime<Utc>, serial: u64) -> CertBundle {
+            make_bundle_with(domain, from, from + TimeDelta::days(90), serial, true)
+        }
+
+        fn window(start: DateTime<Utc>, end: DateTime<Utc>) -> Answer {
+            Ok(Some(RenewalInfo {
+                start,
+                end,
+                explanation_url: None,
+                retry_after: None,
+            }))
+        }
+
+        fn refused(retry_after: Option<Duration>) -> Answer {
+            Err(CertError::RateLimited {
+                retry_after,
+                detail: "too many".into(),
+            })
+        }
+
+        /// The start of the certificate in each [`rig`].
+        fn start() -> DateTime<Utc> {
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+        }
+
+        fn day(n: i64) -> DateTime<Utc> {
+            start() + TimeDelta::days(n)
+        }
+
+        fn id(bundle: &CertBundle) -> String {
+            cert_renewal_id(&bundle.certified.cert[0]).unwrap()
+        }
+
+        /// A cache with a new certificate for [`NAME`], and a CA that says nothing about it.
+        fn rig() -> (Arc<FakeClock>, Arc<CertCache>, Arc<Ca>) {
+            let clock = Arc::new(FakeClock::new(start()));
+            let cache = Arc::new(CertCache::with_clock(clock.clone()));
+            cache.insert(NAME, bundle(NAME, start(), 1000)).unwrap();
+            let ca = Arc::new(Ca {
+                clock: clock.clone(),
+                answer: Mutex::new(Box::new(|_| Ok(None))),
+                asked: Mutex::default(),
+                orders: Mutex::default(),
+                allowed: AtomicBool::new(true),
+                silent: AtomicBool::new(false),
+            });
+            (clock, cache, ca)
+        }
+
+        /// Do what the loop does when it is time to ask, and report how often it asked.
+        async fn ask(cache: &CertCache, ca: &Ca) -> usize {
+            let questions = cache.take_questions(&|d| ca.owns(d));
+            let count = questions.len();
+            for question in questions {
+                cache.ask_renewal_time(question, ca).await;
+            }
+            count
+        }
+
+        fn renew_at(cache: &CertCache) -> DateTime<Utc> {
+            cache.state.read().unwrap().entries[NAME].renew_at
+        }
+
+        /// The renewal is at a random place in the window. A new answer with the same window moves nothing, and
+        /// one with another window keeps the place. Lookups and the loop both go by it, also if it is later
+        /// than 2/3 of the lifetime.
+        #[tokio::test]
+        async fn the_renewal_is_at_one_place_in_the_window_of_the_ca() {
+            let mut places = BTreeSet::new();
+            for _ in 0..8 {
+                let (clock, cache, ca) = rig();
+                let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+                assert_eq!(renew_at(&cache), day(60), "before the first answer");
+                ca.answers(|_| window(day(70), day(72)));
+                assert_eq!(ask(&cache, &ca).await, 1);
+                let first = renew_at(&cache);
+                assert!((day(70)..day(72)).contains(&first), "{first}");
+                places.insert(first);
+
+                clock.advance(TimeDelta::hours(7));
+                assert_eq!(ask(&cache, &ca).await, 1);
+                assert_eq!(renew_at(&cache), first, "the same window");
+
+                ca.answers(|_| window(day(74), day(76)));
+                clock.advance(TimeDelta::hours(7));
+                assert_eq!(ask(&cache, &ca).await, 1);
+                let moved = renew_at(&cache);
+                assert_eq!(moved, first + TimeDelta::days(4));
+
+                clock.advance(day(73) - clock.now());
+                cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+                assert!(cache.renew_due_domains(ca.as_ref()).await.is_empty());
+                clock.advance(moved - clock.now() + TimeDelta::seconds(1));
+                assert!(cache.renew_due_domains(ca.as_ref()).await[0].1.is_ok());
+                assert_eq!(ca.orders().len(), 1);
+                assert!(renew_at(&cache) > clock.now() + TimeDelta::days(59));
+            }
+            assert!(places.len() > 1, "each node has its own place");
+        }
+
+        /// The CA revokes a certificate. The window in the past means now, and the order names that certificate.
+        /// A call without a listener gets the old one at once and starts the renewal.
+        #[tokio::test]
+        async fn a_window_in_the_past_means_now() {
+            let (clock, cache, ca) = rig();
+            let old = cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+            clock.advance(TimeDelta::days(10));
+            ca.answers(|now| window(now - TimeDelta::hours(2), now - TimeDelta::hours(1)));
+            assert_eq!(ask(&cache, &ca).await, 1);
+            assert!(cache.renew_due_domains(ca.as_ref()).await.is_empty());
+            let used = cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+            assert_eq!(used.cert_chain_pem, old.cert_chain_pem);
+            assert!(cache.renew_due_domains(ca.as_ref()).await[0].1.is_ok());
+            assert_eq!(ca.orders(), [Some(id(&old))]);
+        }
+
+        /// An answer that is of no use changes nothing: 2/3 of the lifetime before a good answer, and that answer
+        /// after it.
+        #[tokio::test]
+        async fn a_useless_answer_changes_nothing() {
+            type Useless = fn(DateTime<Utc>) -> Answer;
+            let useless: [(&str, Useless); 6] = [
+                ("empty", |_| window(day(10), day(10))),
+                ("reversed", |_| window(day(11), day(10))),
+                ("after the end", |_| window(day(10), day(91))),
+                ("huge", |_| {
+                    window(DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC)
+                }),
+                ("error", |_| Err(CertError::Acme("broken".into()))),
+                ("rate limit", |_| refused(None)),
+            ];
+            for (what, answer) in useless {
+                let (clock, cache, ca) = rig();
+                let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+                ca.answers(answer);
+                assert_eq!(ask(&cache, &ca).await, 1);
+                assert_eq!(renew_at(&cache), day(60), "{what}");
+
+                ca.answers(|_| window(day(20), day(21)));
+                clock.advance(TimeDelta::minutes(1));
+                assert_eq!(ask(&cache, &ca).await, 1, "{what}: a try soon after");
+                let good = renew_at(&cache);
+                assert!((day(20)..day(21)).contains(&good), "{what}: {good}");
+
+                ca.answers(answer);
+                clock.advance(TimeDelta::hours(6));
+                assert_eq!(ask(&cache, &ca).await, 1);
+                assert_eq!(renew_at(&cache), good, "{what}");
+            }
+        }
+
+        /// The CA is asked again when it says so, but within one hour and one day. After errors there are three tries
+        /// soon, and then one each six hours. The loop sleeps that long too.
+        #[tokio::test]
+        async fn the_ca_is_asked_again_within_limits() {
+            let good = |retry_after: Option<Duration>| -> Answer {
+                Ok(Some(RenewalInfo {
+                    start: day(50),
+                    end: day(51),
+                    explanation_url: None,
+                    retry_after,
+                }))
+            };
+            let minutes = |n: u64| Duration::from_secs(n * 60);
+            let broken = |_| Err(CertError::Acme("broken".into()));
+            type Ask = Box<dyn Fn(DateTime<Utc>) -> Answer + Send>;
+            let cases: Vec<(&str, Ask, Vec<Duration>)> = vec![
+                ("none", Box::new(move |_| good(None)), vec![HOUR * 6; 2]),
+                (
+                    "tiny",
+                    Box::new(move |_| good(Some(Duration::ZERO))),
+                    vec![HOUR; 2],
+                ),
+                (
+                    "given",
+                    Box::new(move |_| good(Some(HOUR * 5))),
+                    vec![HOUR * 5; 2],
+                ),
+                (
+                    "huge",
+                    Box::new(move |_| good(Some(Duration::MAX))),
+                    vec![HOUR * 24; 2],
+                ),
+                (
+                    "no renewal information",
+                    Box::new(|_| Ok(None)),
+                    vec![HOUR * 24; 2],
+                ),
+                (
+                    "errors",
+                    Box::new(broken),
+                    vec![minutes(1), minutes(2), minutes(4), HOUR * 6, HOUR * 6],
+                ),
+                (
+                    "limit",
+                    Box::new(|_| refused(Some(HOUR * 3))),
+                    vec![HOUR * 3, HOUR * 3, HOUR * 3, HOUR * 6],
+                ),
+                (
+                    "short limit",
+                    Box::new(|_| refused(Some(Duration::from_secs(1)))),
+                    vec![HOUR; 3],
+                ),
+            ];
+            for (what, answer, waits) in cases {
+                let (clock, cache, ca) = rig();
+                let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+                ca.answers(answer);
+                assert_eq!(cache.next_wakeup_delay(), Some(Duration::ZERO), "{what}");
+                assert_eq!(ask(&cache, &ca).await, 1);
+                for wait in waits {
+                    assert_eq!(
+                        cache.next_wakeup_delay(),
+                        Some(wait.min(CERT_REFRESH_INTERVAL)),
+                        "{what}"
+                    );
+                    clock.advance(TimeDelta::from_std(wait).unwrap() - TimeDelta::seconds(1));
+                    assert_eq!(ask(&cache, &ca).await, 0, "{what}: before {wait:?}");
+                    clock.advance(TimeDelta::seconds(1));
+                    assert_eq!(ask(&cache, &ca).await, 1, "{what}: after {wait:?}");
+                }
+            }
+        }
+
+        /// A CA that wants each certificate renewed at once gets one order a day at most, each for the certificate
+        /// before it.
+        #[tokio::test]
+        async fn a_ca_that_always_says_now_gets_one_order_a_day() {
+            let (clock, cache, ca) = rig();
+            let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+            ca.answers(|now| window(now - TimeDelta::hours(2), now - TimeDelta::hours(1)));
+            for _ in 0..10 * 24 * 4 {
+                ask(&cache, &ca).await;
+                cache.renew_due_domains(ca.as_ref()).await;
+                clock.advance(TimeDelta::minutes(15));
+            }
+            let orders = ca.orders();
+            assert!((9..=10).contains(&orders.len()), "{}", orders.len());
+            assert!(orders.iter().all(Option::is_some));
+            assert_eq!(orders.iter().collect::<BTreeSet<_>>().len(), orders.len());
+        }
+
+        /// A short certificate can be renewed early after a tenth of its life.
+        #[test]
+        fn the_limit_for_early_renewals_fits_the_lifetime() {
+            for (lifetime, limit) in [(24 * 90, 24), (24 * 6, 14), (10, 1)] {
+                let validity = CertValidity {
+                    not_before: start(),
+                    not_after: start() + TimeDelta::hours(lifetime),
+                };
+                let got = (validity.earliest_renewal() - start()).num_hours();
+                assert_eq!(got, limit, "{lifetime} hours");
+            }
+        }
+
+        /// A clock that counts how often it is read, as each pass of the loop does.
+        #[derive(Debug)]
+        struct Counting(Arc<FakeClock>, AtomicUsize);
+
+        impl CertClock for Counting {
+            fn now(&self) -> DateTime<Utc> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.now()
+            }
+
+            fn monotonic(&self) -> Instant {
+                self.0.monotonic()
+            }
+        }
+
+        /// Let the tasks of a test run until they wait.
+        async fn settle() {
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// The CA says now, and the certificate is too young. The loop sleeps until it is old enough, and then
+        /// renews once.
+        #[tokio::test(start_paused = true)]
+        async fn the_loop_sleeps_until_an_early_renewal_may_start() {
+            let (clock, _, ca) = rig();
+            let counting = Arc::new(Counting(clock.clone(), AtomicUsize::new(0)));
+            let cache = Arc::new(CertCache::with_clock(counting.clone()));
+            let first = bundle(NAME, start(), 1000);
+            cache.insert(NAME, first.clone()).unwrap();
+            ca.answers(|now| window(now - TimeDelta::hours(2), now - TimeDelta::hours(1)));
+            let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+            let _loop = cache.spawn_renewal_loop(ca.clone());
+            settle().await;
+            assert_eq!(ca.asked(), 1);
+
+            for hour in 1..=24 {
+                clock.advance(TimeDelta::hours(1));
+                counting.1.store(0, Ordering::SeqCst);
+                tokio::time::sleep(HOUR).await;
+                settle().await;
+                let reads = counting.1.load(Ordering::SeqCst);
+                assert!(reads < 60, "hour {hour}: the loop spins, {reads} reads");
+                assert_eq!(ca.orders().len(), 0, "hour {hour}");
+            }
+            clock.advance(TimeDelta::seconds(1));
+            counting.1.store(0, Ordering::SeqCst);
+            tokio::time::sleep(HOUR).await;
+            settle().await;
+            assert_eq!(ca.orders(), [Some(id(&first))]);
+            let reads = counting.1.load(Ordering::SeqCst);
+            assert!(reads < 150, "the loop spins, {reads} reads");
+        }
+
+        /// An answer that does not come holds up no call, no handshake and no other renewal, and ends after 5
+        /// seconds.
+        #[tokio::test(start_paused = true)]
+        async fn a_slow_answer_holds_up_nothing() {
+            let (clock, cache, ca) = rig();
+            let due = "due.tail1234.ts.net";
+            let old = bundle(due, start() - TimeDelta::days(61), 7);
+            cache.insert(due, old).unwrap();
+            ca.silent.store(true, Ordering::SeqCst);
+            let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+            let _due = cache.resolver_for(due, ca.clone()).unwrap();
+            let _loop = cache.spawn_renewal_loop(ca.clone());
+            let begin = tokio::time::Instant::now();
+            settle().await;
+            // The first certificate and the renewed one.
+            assert_eq!(ca.asked(), 2);
+            assert_eq!(ca.orders().len(), 1);
+            cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+            assert!(cache.resolve_for_handshake(NAME).is_some());
+            assert_eq!(begin.elapsed(), Duration::ZERO, "nothing waited");
+
+            // It counts as an error, and the next try gets an answer.
+            ca.silent.store(false, Ordering::SeqCst);
+            ca.answers(|_| window(day(20), day(21)));
+            clock.advance(TimeDelta::minutes(1));
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            settle().await;
+            assert_eq!(ca.asked(), 4);
+            assert!(renew_at(&cache) < day(21));
+        }
+
+        /// Silence alone is an error after 5 seconds.
+        #[tokio::test(start_paused = true)]
+        async fn a_question_ends_after_five_seconds() {
+            let (_, cache, ca) = rig();
+            let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+            ca.silent.store(true, Ordering::SeqCst);
+            let begin = tokio::time::Instant::now();
+            assert_eq!(ask(&cache, &ca).await, 1);
+            assert_eq!(begin.elapsed(), Duration::from_secs(5));
+        }
+
+        /// Nothing is asked for a name that is not ours, for example before control has answered. The loop asks as
+        /// soon as it is.
+        #[tokio::test(start_paused = true)]
+        async fn nothing_is_asked_for_a_name_that_is_not_ours() {
+            let (clock, cache, ca) = rig();
+            ca.allowed.store(false, Ordering::SeqCst);
+            let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+            let _loop = cache.spawn_renewal_loop(ca.clone());
+            for _ in 0..3 {
+                settle().await;
+                clock.advance(TimeDelta::hours(1));
+                tokio::time::sleep(HOUR).await;
+            }
+            assert_eq!(ca.asked(), 0);
+            ca.allowed.store(true, Ordering::SeqCst);
+            cache.wake_loops();
+            settle().await;
+            assert_eq!(ca.asked(), 1);
+        }
+
+        /// A name without a listener: a lookup makes the loop ask once, and not again before it is time.
+        #[tokio::test(start_paused = true)]
+        async fn a_lookup_without_a_listener_asks_once() {
+            let (clock, cache, ca) = rig();
+            ca.answers(|_| window(day(20), day(21)));
+            let _loop = cache.spawn_renewal_loop(ca.clone());
+            settle().await;
+            assert_eq!(ca.asked(), 0, "nobody uses the name");
+            for asked in [1, 1, 2] {
+                cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+                settle().await;
+                assert_eq!(ca.asked(), asked);
+                assert_eq!(cache.next_wakeup_delay(), None, "no idle timer");
+                clock.advance(TimeDelta::hours(4));
+            }
+            assert!(renew_at(&cache) < day(21));
+        }
+
+        /// The CA is not asked for a certificate that is due, has expired or was replaced, and a late answer for a
+        /// replaced one is dropped.
+        #[tokio::test]
+        async fn the_ca_is_asked_only_for_the_certificate_in_use() {
+            for age in [61, 91] {
+                let (clock, cache, ca) = rig();
+                let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+                clock.advance(TimeDelta::days(age));
+                assert_eq!(ask(&cache, &ca).await, 0, "{age} days");
+            }
+
+            let (clock, cache, ca) = rig();
+            let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+            ca.answers(|_| window(day(20), day(21)));
+            let question = cache.take_questions(&|_| true).pop().unwrap();
+            let new = bundle(NAME, start(), 2000);
+            cache.insert(NAME, new.clone()).unwrap();
+            cache.ask_renewal_time(question, ca.as_ref()).await;
+            assert_eq!(renew_at(&cache), day(60), "not for this one");
+            clock.advance(TimeDelta::hours(1));
+            assert_eq!(ask(&cache, &ca).await, 1);
+            assert_eq!(ca.asked.lock().unwrap().last(), Some(&id(&new)));
+        }
+
+        /// An order names the certificate before it, also one that `min_validity` starts. The first order and one after
+        /// the end of the old certificate name none.
+        #[tokio::test]
+        async fn an_order_names_the_certificate_before_it() {
+            let (clock, _, ca) = rig();
+            let cache = CertCache::with_clock(clock.clone());
+            let first = cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+            let long = Some(Duration::from_secs(90 * 24 * 60 * 60));
+            clock.advance(TimeDelta::days(1));
+            let second = cache.get_or_issue(NAME, long, ca.as_ref()).await.unwrap();
+            assert_ne!(id(&first), id(&second));
+            clock.advance(TimeDelta::days(91));
+            cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+            assert_eq!(ca.orders(), [None, Some(id(&first)), None]);
+        }
+
+        /// The operator gets one line with the page of the CA when a renewal moves forward. Nothing in that URL can
+        /// add a line, and only a web page is shown.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn an_earlier_renewal_is_logged_with_its_reason() {
+            for (url, shown) in [
+                (
+                    "https://ca.example/why\n2026 WARN fake \u{202e}line",
+                    Some("https://ca.example/why2026%20WARN%20fake%20%E2%80%AEline"),
+                ),
+                ("javascript:alert(1)", None),
+                ("no url", None),
+            ] {
+                let (clock, cache, ca) = rig();
+                let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+                ca.answers(move |_| {
+                    Ok(Some(RenewalInfo {
+                        start: day(20),
+                        end: day(21),
+                        explanation_url: Some(url.to_owned()),
+                        retry_after: None,
+                    }))
+                });
+                for _ in 0..3 {
+                    assert_eq!(ask(&cache, &ca).await, 1);
+                    clock.advance(TimeDelta::hours(6));
+                }
+                if let Some(shown) = shown {
+                    assert!(logs_contain(shown));
+                }
+            }
+            logs_assert(|lines| {
+                let lines: Vec<_> = lines
+                    .iter()
+                    .filter(|l| l.contains("earlier renewal"))
+                    .collect();
+                assert_eq!(lines.len(), 3, "one for each certificate: {lines:?}");
+                assert!(!lines.iter().any(|l| l.contains("javascript")));
+                Ok(())
+            });
+        }
+
+        /// The example of RFC 9773 section 4.1 and appendix A. The serial number begins with a zero byte.
+        #[test]
+        fn the_id_of_a_certificate_is_that_of_the_rfc() {
+            let pem = "-----BEGIN CERTIFICATE-----
+MIIBQzCB66ADAgECAgUAh2VDITAKBggqhkjOPQQDAjAVMRMwEQYDVQQDEwpFeGFt
+cGxlIENBMCIYDzAwMDEwMTAxMDAwMDAwWhgPMDAwMTAxMDEwMDAwMDBaMBYxFDAS
+BgNVBAMTC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeBZu
+7cbpAYNXZLbbh8rNIzuOoqOOtmxA1v7cRm//AwyMwWxyHz4zfwmBhcSrf47NUAFf
+qzLQ2PPQxdTXREYEnKMjMCEwHwYDVR0jBBgwFoAUaYhba4dGQEHhs3uEe6CuLN4B
+yNQwCgYIKoZIzj0EAwIDRwAwRAIge09+S5TZAlw5tgtiVvuERV6cT4mfutXIlwTb
++FYN/8oCIClDsqBklhB9KAelFiYt9+6FDj3z4KGVelYM5MdsO3pK
+-----END CERTIFICATE-----
+";
+            let der = rustls_pemfile::certs(&mut pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            let id = cert_renewal_id(&der);
+            assert_eq!(id.as_deref(), Some("aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"));
+
+            // No part of it makes the parser panic.
+            for len in 0..der.len() {
+                cert_renewal_id(&der[..len]);
+                for flip in [1, 0x80, 0xFF] {
+                    let mut bad = der.to_vec();
+                    bad[len] ^= flip;
+                    cert_renewal_id(&bad);
+                }
+            }
+
+            // Without the key of the issuer there is no ID, and the CA is not asked.
+            let plain = make_bundle(NAME, start(), day(90), 1);
+            assert_eq!(cert_renewal_id(&plain.certified.cert[0]), None);
         }
     }
 }

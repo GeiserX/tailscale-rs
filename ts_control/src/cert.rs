@@ -22,9 +22,9 @@
 //!    `SetDNSResponse{}` with HTTP 200 on success),
 //! 3. node tells Let's Encrypt the challenge is ready; LE validates the TXT,
 //! 4. node finalizes the order and downloads the signed leaf + chain *from LE*,
-//! 5. node assembles a [`rustls::sign::CertifiedKey`] and serves it, renewing at
-//!    2/3 of lifetime (upstream also checks ARI first via `feature/acme/cert.go:188-196`,
-//!    falling back to 2/3 of lifetime when ARI is unavailable).
+//! 5. node assembles a [`rustls::sign::CertifiedKey`] and serves it, renewing when Let's
+//!    Encrypt says so (ARI, `feature/acme/cert.go:188-196`), or at 2/3 of lifetime when
+//!    that is not known.
 //!
 //! (DNS-01 is used for `*.ts.net`; TLS-ALPN-01 is used for Funnel/BYO domains;
 //! HTTP-01 is not used.)
@@ -34,11 +34,10 @@
 //! - **With the `acme` feature**: [`crate::acme`] implements the client-side ACME DNS-01
 //!   engine, [`crate::tokio::set_dns`] implements the `POST /machine/set-dns` Noise RPC, and
 //!   [`crate::cert_cache::CertCache`] caches issued certificates per domain, renews them in the
-//!   background at 2/3 of lifetime (`feature/acme/cert.go:234-252`) with exponential retry
-//!   backoff on failure, and serves renewed certificates to new handshakes via
-//!   [`crate::cert_cache::DomainCertResolver`] without restarting listeners. ACME Renewal
-//!   Information (ARI, `feature/acme/cert.go:307-341`) is not yet implemented, so renewal uses
-//!   Go's expiry-based 2/3 lifetime rule directly.
+//!   background at the time that the CA names (ARI, `feature/acme/cert.go:307-341`) or at 2/3 of
+//!   lifetime (`:234-252`), with exponential retry backoff on failure, and serves renewed
+//!   certificates to new handshakes via [`crate::cert_cache::DomainCertResolver`] without
+//!   restarting listeners.
 //! - **Without the `acme` feature**: [`get_certificate`] remains **fail-closed**, returning
 //!   [`CertError::Unimplemented`] after the tailnet-name check — never self-signing and never
 //!   downgrading to plaintext.
@@ -169,6 +168,28 @@ pub async fn issue_cert_pair_via_setdns(
     account_key: &crate::acme::AcmeAccountKey,
     directory_url: &url::Url,
 ) -> Result<crate::acme::IssuedCert, CertError> {
+    renew_cert_pair_via_setdns(
+        config,
+        node_keystate,
+        name,
+        None,
+        account_key,
+        directory_url,
+    )
+    .await
+}
+
+/// [`issue_cert_pair_via_setdns`] for a name that has a certificate already. `replaces` is its ID, see
+/// [`crate::acme::renew_certificate`].
+#[cfg(feature = "acme")]
+pub async fn renew_cert_pair_via_setdns(
+    config: &crate::Config,
+    node_keystate: &ts_keys::NodeState,
+    name: &str,
+    replaces: Option<&str>,
+    account_key: &crate::acme::AcmeAccountKey,
+    directory_url: &url::Url,
+) -> Result<crate::acme::IssuedCert, CertError> {
     // The order for a wildcard also has the name below it: `*.ts.net` would ask for `ts.net`.
     if !crate::acme::order_names(name)
         .iter()
@@ -177,7 +198,7 @@ pub async fn issue_cert_pair_via_setdns(
         return Err(CertError::NotTailnetName(name.to_string()));
     }
     let publisher = SetDnsPublisher::new(config, node_keystate);
-    crate::acme::issue_certificate(name, directory_url, account_key, &publisher).await
+    crate::acme::renew_certificate(name, replaces, directory_url, account_key, &publisher).await
 }
 
 /// Issue a real certificate for `name` via the client-side ACME DNS-01 engine, returning just the

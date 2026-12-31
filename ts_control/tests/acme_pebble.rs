@@ -79,8 +79,8 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as 
 use serde_json::{Value, json};
 use ts_control::{
     CertCache, CertError, PublishTxt,
-    acme::{AcmeAccountKey, IssuedCert, issue_certificate},
-    certified_key_from_pem,
+    acme::{AcmeAccountKey, IssuedCert, issue_certificate, renew_certificate, renewal_info},
+    cert_renewal_id, certified_key_from_pem,
 };
 
 /// challtestsrv management API URL (its `POST /set-txt` publishes the dns-01 TXT
@@ -298,7 +298,8 @@ fn pebble() -> Option<(url::Url, ChalltestsrvPublisher)> {
     Some((directory_url, publisher))
 }
 
-/// Order `name` twice and then `second`, with the account key read back from the folder for each order.
+/// Order `name`, renew it three times and then order `second`, with the account key read back from the
+/// folder for each order. The CA must see the first two renewals as such.
 /// `records` is the number of TXT records for one of these names.
 async fn renew_from_pebble(name: &str, second: &str, records: usize) {
     let Some((directory, publisher)) = pebble() else {
@@ -306,23 +307,29 @@ async fn renew_from_pebble(name: &str, second: &str, records: usize) {
     };
     let dir = std::env::temp_dir().join(format!("ts-pebble-{records}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
-    let order = async |name: &str| {
+    let id = |issued: &IssuedCert| cert_renewal_id(&issued.certified.cert[0]).unwrap();
+    let order = async |name: &str, old: Option<&IssuedCert>| {
         // A new cache each time, as after a restart.
         let account = CertCache::new().with_dir(&dir).account_key().await.unwrap();
         let before = publisher.published.load(Ordering::SeqCst);
-        let issued = issue_certificate(name, &directory, &account, &publisher)
+        let replaces = old.map(id);
+        let issued = renew_certificate(name, replaces.as_deref(), &directory, &account, &publisher)
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         check_issued(name, &issued);
         (issued, publisher.published.load(Ordering::SeqCst) - before)
     };
 
-    let (first, published) = order(name).await;
+    let (first, published) = order(name, None).await;
     assert_eq!(published, records, "the first order proves the name");
     let account = Account::of(&dir, &directory);
     assert_eq!(account.orders().len(), 1);
 
-    let (renewed, published) = order(name).await;
+    let info = renewal_info(&directory, &id(&first)).await.unwrap();
+    let info = info.expect("Pebble has renewal information");
+    assert!(info.start < info.end, "{info:?}");
+
+    let (renewed, published) = order(name, Some(&first)).await;
     let leaf = |issued: &IssuedCert| issued.certified.cert[0].clone();
     assert_ne!(leaf(&renewed), leaf(&first), "a new certificate");
     assert_ne!(renewed.key_pem, first.key_pem, "with a new key");
@@ -333,14 +340,27 @@ async fn renew_from_pebble(name: &str, second: &str, records: usize) {
         _ => assert!(published <= records),
     }
 
-    let (_, published_second) = order(second).await;
+    order(name, Some(&renewed)).await;
+    // This one is replaced already, so the CA refuses to replace it, and the order goes on without it.
+    order(name, Some(&first)).await;
+    let (_, published_second) = order(second, None).await;
     assert_eq!(published_second, records, "the account is new to this name");
 
     let after = Account::of(&dir, &directory);
     assert_eq!(after.kid, account.kid);
-    assert_eq!(after.orders().len(), 3, "all orders are of one account");
+    let orders = after.orders();
+    assert_eq!(orders.len(), 5, "all orders are of one account");
+    let mut replaced: Vec<_> = orders
+        .iter()
+        .map(|url| after.post(url.as_str().unwrap(), "").1["replaces"].clone())
+        .filter(|id| !id.is_null())
+        .collect();
+    replaced.sort_by_key(Value::to_string);
+    let mut want = [json!(id(&first)), json!(id(&renewed))];
+    want.sort_by_key(Value::to_string);
+    assert_eq!(replaced, want, "the orders that replace a certificate");
     eprintln!(
-        "PASS: 3 orders of one account; reuse {reuse:?}: the renewal of {name} published {published} \
+        "PASS: 5 orders of one account; reuse {reuse:?}: the renewal of {name} published {published} \
          of {records} records"
     );
     std::fs::remove_dir_all(&dir).unwrap();
@@ -384,14 +404,21 @@ impl Account {
         account
     }
 
-    /// The URLs of its orders.
+    /// The URLs of its orders. Pebble gives them in pages.
     fn orders(&self) -> Vec<Value> {
-        let (head, body) = self.post(&self.orders, "");
-        assert!(
-            header(&head, "link").is_none_or(|l| !l.contains("next")),
-            "one page"
-        );
-        body["orders"].as_array().unwrap().clone()
+        let mut orders = Vec::new();
+        let mut page = Some(self.orders.clone());
+        while let Some(url) = page {
+            let (head, body) = self.post(&url, "");
+            orders.extend(body["orders"].as_array().unwrap().clone());
+            page = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+                .filter(|(_, link)| link.contains("rel=\"next\""))
+                .find_map(|(_, link)| Some(link.split_once('<')?.1.split_once('>')?.0.to_owned()));
+        }
+        orders
     }
 
     fn post(&self, url: &str, payload: &str) -> (String, Value) {

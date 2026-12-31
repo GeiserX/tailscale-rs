@@ -81,13 +81,15 @@ pub use cert::{
 #[cfg(feature = "acme")]
 pub use cert::{
     DNS_SETTLE, PublishTxt, SetDnsPublisher, issue_cert_pair_via_setdns,
-    issue_certificate_via_setdns,
+    issue_certificate_via_setdns, renew_cert_pair_via_setdns,
 };
+#[cfg(feature = "acme")]
+pub use cert_cache::cert_renewal_id;
 #[cfg(feature = "async_tokio")]
 pub use cert_cache::{
     CERT_REFRESH_INTERVAL, CachedCertStatus, CertBundle, CertCache, CertClock, CertIssuer,
     CertRenewalHandle, CertValidity, DomainCertResolver, INITIAL_RETRY_BACKOFF, MAX_RETRY_BACKOFF,
-    SystemClock, parse_cert_validity, retry_backoff_delay,
+    RenewalInfo, SystemClock, parse_cert_validity, retry_backoff_delay,
 };
 pub use client_version::ClientVersion;
 #[doc(inline)]

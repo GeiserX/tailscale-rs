@@ -28,6 +28,9 @@
 //! 9. download the PEM chain and assemble an [`IssuedCert`] (the chain + leaf-key PEMs and a
 //! [`CertifiedKey`] built from them via [`crate::cert::certified_key_from_pem`]).
 //!
+//! [`renew_certificate`] is the same flow, and its order names the certificate that it replaces.
+//! [`renewal_info`] asks the CA when to do that ([RFC 9773], ACME Renewal Information).
+//!
 //! Every ACME POST body is a flattened JWS (`{"protected","payload","signature"}`,
 //! `application/jose+json`); `base64url` is **always unpadded**.
 //!
@@ -41,8 +44,11 @@
 //!
 //! [RFC 8555]: https://www.rfc-editor.org/rfc/rfc8555.txt
 //! [RFC 7638]: https://www.rfc-editor.org/rfc/rfc7638.txt
+//! [RFC 9773]: https://www.rfc-editor.org/rfc/rfc9773.txt
 //! [`http::Response::headers`]: ts_http_util::Response::headers
 //! [`issue_certificate`]: crate::acme::issue_certificate
+//! [`renew_certificate`]: crate::acme::renew_certificate
+//! [`renewal_info`]: crate::acme::renewal_info
 //! [`IssuedCert`]: crate::acme::IssuedCert
 //! [`CertifiedKey`]: tokio_rustls::rustls::sign::CertifiedKey
 
@@ -59,7 +65,10 @@ use tokio_rustls::rustls::sign::CertifiedKey;
 use ts_http_util::{BytesBody, ClientExt as _, HeaderMap, Response, ResponseExt, StatusCode};
 use url::Url;
 
-use crate::cert::{CertError, PublishTxt, certified_key_from_pem};
+use crate::{
+    cert::{CertError, PublishTxt, certified_key_from_pem},
+    cert_cache::RenewalInfo,
+};
 
 /// The production Let's Encrypt v2 ACME directory URL.
 ///
@@ -504,9 +513,11 @@ struct Directory {
     new_account: Url,
     /// `newOrder` endpoint.
     new_order: Url,
+    /// `renewalInfo` endpoint, if the CA has one (RFC 9773 section 3).
+    renewal_info: Option<Url>,
 }
 
-/// Parse the three endpoint URLs we need from a directory JSON body.
+/// Parse the endpoint URLs we need from a directory JSON body.
 fn parse_directory(body: &[u8]) -> Result<Directory, CertError> {
     let v: Value = serde_json::from_slice(body)
         .map_err(|e| CertError::Acme(format!("directory JSON: {e}")))?;
@@ -521,6 +532,8 @@ fn parse_directory(body: &[u8]) -> Result<Directory, CertError> {
         new_nonce: field("newNonce")?,
         new_account: field("newAccount")?,
         new_order: field("newOrder")?,
+        // An order needs no renewal information, so a bad value does not stop one.
+        renewal_info: field("renewalInfo").ok(),
     })
 }
 
@@ -596,6 +609,16 @@ impl Session<'_> {
     ///
     /// `payload` is empty (`&[]`) for POST-as-GET. `what` names the request for the error.
     async fn post(&mut self, what: &str, url: &Url, payload: &[u8]) -> Result<Parts, CertError> {
+        let parts = self.send(what, url, payload).await?;
+        if parts.status.is_success() {
+            Ok(parts)
+        } else {
+            Err(status_err(what, &parts))
+        }
+    }
+
+    /// Like [`post`](Self::post), but an answer that is no success is returned too, after the same tries.
+    async fn send(&mut self, what: &str, url: &Url, payload: &[u8]) -> Result<Parts, CertError> {
         let mut tries = 0;
         loop {
             let nonce = self.next_nonce(None).await?;
@@ -608,7 +631,7 @@ impl Session<'_> {
             }
             tries += 1;
             let Some(delay) = parts.retry_delay(tries, self.start.elapsed()) else {
-                return Err(status_err(what, &parts));
+                return Ok(parts);
             };
             tracing::debug!(
                 what,
@@ -625,7 +648,7 @@ impl Session<'_> {
                 let end = self.start + MAX_RETRY_TIME;
                 let Ok(nonce) = tokio::time::timeout_at(end, self.next_nonce(Some(end))).await
                 else {
-                    return Err(status_err(what, &parts));
+                    return Ok(parts);
                 };
                 self.nonce = Some(nonce?);
             }
@@ -698,6 +721,74 @@ pub async fn issue_certificate(
     account_key: &AcmeAccountKey,
     publisher: &(impl PublishTxt + Sync),
 ) -> Result<IssuedCert, CertError> {
+    renew_certificate(name, None, directory_url, account_key, publisher).await
+}
+
+/// Ask the CA at `directory_url` when to renew the certificate with the ID `cert_id`
+/// ([`crate::cert_renewal_id`]). `None` if the CA does not offer that (RFC 9773).
+///
+/// There is one try. Go `FetchRenewalInfo` (`tempfork/acme/acme.go:277-303`).
+pub async fn renewal_info(
+    directory_url: &Url,
+    cert_id: &str,
+) -> Result<Option<RenewalInfo>, CertError> {
+    let get = async |what: &str, url: &Url| {
+        let parts = acme_get(url).await?;
+        if parts.status.is_success() {
+            Ok(parts)
+        } else {
+            Err(status_err(what, &parts))
+        }
+    };
+    let directory = parse_directory(&get("directory", directory_url).await?.body)?;
+    let Some(base) = directory.renewal_info else {
+        return Ok(None);
+    };
+    let url = format!("{}/{cert_id}", base.as_str().trim_end_matches('/'));
+    let url = Url::parse(&url).map_err(|e| CertError::Acme(format!("renewalInfo URL: {e}")))?;
+    let answer = get("renewalInfo", &url).await?;
+    parse_renewal_info(&answer.body, answer.retry_after()).map(Some)
+}
+
+/// Parse a RenewalInfo object (RFC 9773 section 4.2).
+fn parse_renewal_info(
+    body: &[u8],
+    retry_after: Option<Duration>,
+) -> Result<RenewalInfo, CertError> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| CertError::Acme(format!("renewalInfo JSON: {e}")))?;
+    let time = |k: &str| {
+        let time = v
+            .get("suggestedWindow")
+            .and_then(|window| window.get(k)?.as_str())
+            .ok_or_else(|| CertError::Acme(format!("renewalInfo missing {k}")))?;
+        chrono::DateTime::parse_from_rfc3339(time)
+            .map(|time| time.to_utc())
+            .map_err(|e| CertError::Acme(format!("renewalInfo {k}: {e}")))
+    };
+    let explanation = v.get("explanationURL").and_then(Value::as_str);
+    Ok(RenewalInfo {
+        start: time("start")?,
+        end: time("end")?,
+        explanation_url: explanation.map(str::to_owned),
+        retry_after,
+    })
+}
+
+/// [`issue_certificate`] for a name that has a certificate already.
+///
+/// `replaces` is the ID of that certificate ([`crate::cert_renewal_id`]). The order names it if the CA
+/// offers renewal information, so that the CA sees a renewal. Let's Encrypt has no rate limit for
+/// those. A CA can refuse such an order, for example because another account ordered the old certificate
+/// or because it was replaced before. Then there is one more try without the ID, except after a rate
+/// limit. Go `authorizeOrder` (`feature/acme/cert.go:635-665`).
+pub async fn renew_certificate(
+    name: &str,
+    replaces: Option<&str>,
+    directory_url: &Url,
+    account_key: &AcmeAccountKey,
+    publisher: &(impl PublishTxt + Sync),
+) -> Result<IssuedCert, CertError> {
     let start = tokio::time::Instant::now();
     // 1. Directory.
     let dir = acme_get_retrying(directory_url, "directory", start, None).await?;
@@ -726,11 +817,33 @@ pub async fn issue_certificate(
         .iter()
         .map(|name| serde_json::json!({"type": "dns", "value": name}))
         .collect();
-    let order_payload = serde_json::json!({"identifiers": identifiers}).to_string();
+    let mut order_payload = serde_json::json!({"identifiers": identifiers});
+    let plain_payload = order_payload.to_string();
     let new_order_url = session.directory.new_order.clone();
-    let order_resp = session
-        .post("newOrder", &new_order_url, order_payload.as_bytes())
+    let replaces = replaces.filter(|_| session.directory.renewal_info.is_some());
+    if let Some(replaces) = replaces {
+        order_payload["replaces"] = replaces.into();
+    }
+    let mut order_resp = session
+        .send(
+            "newOrder",
+            &new_order_url,
+            order_payload.to_string().as_bytes(),
+        )
         .await?;
+    if replaces.is_some() && order_resp.status.is_client_error() && !order_resp.is_rate_limit() {
+        tracing::info!(
+            name,
+            error = %status_err("newOrder", &order_resp),
+            "the ACME CA does not take the order as a renewal; ordering without the old certificate"
+        );
+        order_resp = session
+            .send("newOrder", &new_order_url, plain_payload.as_bytes())
+            .await?;
+    }
+    if !order_resp.status.is_success() {
+        return Err(status_err("newOrder", &order_resp));
+    }
     let order_url = order_resp
         .header("location")
         .ok_or_else(|| CertError::Acme("newOrder response missing Location (order URL)".into()))?;
@@ -1433,6 +1546,14 @@ mod tests {
         pending_polls: usize,
         ready: bool,
         chain: String,
+        /// The answer to a question for renewal information. `None` for a CA without it.
+        renewal_info: Option<Answer>,
+        /// The payload of every `newOrder` that it read.
+        orders: Vec<Value>,
+        /// The public key of the last account that logged in.
+        account: Value,
+        /// The account that ordered the certificate which a renewal replaces. `null` for any.
+        owner: Value,
     }
 
     /// An in-process ACME CA on loopback. It never touches a real one. It checks what Let's Encrypt
@@ -1538,9 +1659,18 @@ mod tests {
         fn route(&mut self, base: &str, path: &str, body: &[u8], records: &TxtRecords) -> Answer {
             let ok = |body: String| ("200 OK", String::new(), body);
             if path == "/dir" {
-                return ok(format!(
-                    r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/acct","newOrder":"{base}/new-order"}}"#
-                ));
+                let mut directory = serde_json::json!({
+                    "newNonce": format!("{base}/nonce"),
+                    "newAccount": format!("{base}/acct"),
+                    "newOrder": format!("{base}/new-order"),
+                });
+                if self.renewal_info.is_some() {
+                    directory["renewalInfo"] = format!("{base}/ari").into();
+                }
+                return ok(directory.to_string());
+            }
+            if path.starts_with("/ari/") {
+                return self.renewal_info.clone().unwrap();
             }
             if path == "/nonce" {
                 if let Some(at) = self.scripted.iter().position(|(p, _)| *p == path) {
@@ -1562,10 +1692,13 @@ mod tests {
             if !self.nonces.remove(&nonce) {
                 return problem("400 Bad Request", "badNonce");
             }
+            let payload = field(&jws, "payload");
+            if path == "/new-order" {
+                self.orders.push(payload.clone());
+            }
             if let Some(at) = self.scripted.iter().position(|(p, _)| *p == path) {
                 return self.scripted.remove(at).1;
             }
-            let payload = field(&jws, "payload");
 
             let order = |status: &str, names: usize| {
                 let authz: Vec<_> = (0..names).map(|i| format!("{base}/authz/{i}")).collect();
@@ -1579,8 +1712,17 @@ mod tests {
             };
             match path {
                 "/acct" => {
+                    self.account = field(&jws, "protected")["jwk"].clone();
                     let location = format!("Location: {base}/acct/1\r\n");
                     ("201 Created", location, r#"{"status":"valid"}"#.into())
+                }
+                // As Let's Encrypt (`validateReplacementOrder`).
+                "/new-order"
+                    if !payload["replaces"].is_null()
+                        && !self.owner.is_null()
+                        && self.owner != self.account =>
+                {
+                    problem("403 Forbidden", "unauthorized")
                 }
                 "/new-order" => {
                     self.names = payload["identifiers"]
@@ -1793,6 +1935,200 @@ mod tests {
         assert!(issued.cert_chain_pem.contains("BEGIN CERTIFICATE"));
         assert!(issued.key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(!issued.certified.cert.is_empty());
+    }
+
+    const OLD: &str = "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE";
+
+    /// A CA with renewal information, and `state` for the rest.
+    async fn ca_with_renewal_info(state: CaState) -> FakeCa {
+        let window = r#"{"suggestedWindow":{"start":"2026-01-02T04:00:00Z","end":"2026-01-03T04:00:00+01:00"},"explanationURL":"https://ca.example/why"}"#;
+        let answer = ("200 OK", "Retry-After: 21600\r\n".into(), window.into());
+        FakeCa::start(CaState {
+            renewal_info: Some(answer),
+            ..state
+        })
+        .await
+    }
+
+    /// Renew with `key` and return what each order said about the old certificate.
+    async fn renew(
+        ca: &FakeCa,
+        key: &AcmeAccountKey,
+    ) -> (Result<IssuedCert, CertError>, Vec<Value>) {
+        let name = "node.tailnet.ts.net";
+        let result = renew_certificate(name, Some(OLD), &ca.directory, key, &ca.records).await;
+        let state = ca.state.lock().unwrap();
+        let replaces = state.orders.iter().map(|o| o["replaces"].clone());
+        (result, replaces.collect())
+    }
+
+    #[tokio::test]
+    async fn the_ca_says_when_to_renew() {
+        let ca = ca_with_renewal_info(CaState::default()).await;
+        let info = renewal_info(&ca.directory, OLD).await.unwrap().unwrap();
+        assert_eq!(info.start.to_string(), "2026-01-02 04:00:00 UTC");
+        assert_eq!(info.end.to_string(), "2026-01-03 03:00:00 UTC");
+        assert_eq!(
+            info.explanation_url.as_deref(),
+            Some("https://ca.example/why")
+        );
+        assert_eq!(info.retry_after, Some(Duration::from_secs(21600)));
+        assert_eq!(ca.requests(&format!("/ari/{OLD}")), 1);
+
+        // One without it is not asked.
+        let ca = FakeCa::start(CaState::default()).await;
+        assert_eq!(renewal_info(&ca.directory, OLD).await.unwrap(), None);
+        assert_eq!(ca.state.lock().unwrap().requests, ["/dir"]);
+    }
+
+    /// Each bad answer is an error, after one try.
+    #[tokio::test]
+    async fn a_bad_answer_about_the_renewal_is_an_error() {
+        let ok = |body: &str| ("200 OK", String::new(), body.to_owned());
+        let limit = (
+            "429 Too Many Requests",
+            "Retry-After: 7200\r\n".into(),
+            String::new(),
+        );
+        for (what, answer) in [
+            ("not found", problem("404 Not Found", "malformed")),
+            ("server error", problem("500 Oops", "serverInternal")),
+            ("rate limit", limit),
+            ("no JSON", ok("<html>")),
+            ("no window", ok("{}")),
+            (
+                "no end",
+                ok(r#"{"suggestedWindow":{"start":"2026-01-02T04:00:00Z"}}"#),
+            ),
+            (
+                "no time",
+                ok(r#"{"suggestedWindow":{"start":"now","end":"later"}}"#),
+            ),
+            ("a number", ok(r#"{"suggestedWindow":{"start":1,"end":2}}"#)),
+        ] {
+            let ca = FakeCa::start(CaState {
+                renewal_info: Some(answer),
+                ..CaState::default()
+            })
+            .await;
+            match renewal_info(&ca.directory, OLD).await {
+                Err(CertError::RateLimited { retry_after, .. }) if what == "rate limit" => {
+                    assert_eq!(retry_after, Some(Duration::from_secs(7200)));
+                }
+                Err(CertError::Acme(_)) if what != "rate limit" => {}
+                other => panic!("{what}: {other:?}"),
+            }
+            assert_eq!(ca.requests(&format!("/ari/{OLD}")), 1, "{what}");
+        }
+    }
+
+    /// An order names the old certificate, but only if the CA has renewal information.
+    #[tokio::test]
+    async fn a_renewal_names_the_old_certificate() {
+        let ca = ca_with_renewal_info(CaState::default()).await;
+        let (issued, orders) = renew(&ca, &fresh_key()).await;
+        assert!(issued.is_ok());
+        assert_eq!(orders, [OLD]);
+
+        let ca = FakeCa::start(CaState::default()).await;
+        let (issued, orders) = renew(&ca, &fresh_key()).await;
+        assert!(issued.is_ok());
+        assert_eq!(orders, [Value::Null]);
+    }
+
+    /// The CA can refuse an order because of the old certificate. Then one without it follows at once. A rate limit
+    /// ends the order, and a temporary error changes nothing about it.
+    #[tokio::test]
+    async fn a_refused_renewal_becomes_an_ordinary_order() {
+        let old = Value::from(OLD);
+        for (status, kind) in [
+            ("400 Bad Request", "malformed"),
+            ("403 Forbidden", "unauthorized"),
+            ("404 Not Found", "malformed"),
+            ("409 Conflict", "alreadyReplaced"),
+        ] {
+            let ca = ca_with_renewal_info(CaState {
+                scripted: vec![("/new-order", problem(status, kind))],
+                ..CaState::default()
+            })
+            .await;
+            let (issued, orders) = renew(&ca, &fresh_key()).await;
+            assert!(issued.is_ok(), "{status}");
+            assert_eq!(orders, [old.clone(), Value::Null], "{status}");
+        }
+
+        // The second refusal is final.
+        let refused = ("/new-order", problem("403 Forbidden", "unauthorized"));
+        let ca = ca_with_renewal_info(CaState {
+            scripted: vec![refused; 3],
+            ..CaState::default()
+        })
+        .await;
+        let (issued, orders) = renew(&ca, &fresh_key()).await;
+        assert!(matches!(issued, Err(CertError::Acme(_))));
+        assert_eq!(orders, [old.clone(), Value::Null]);
+
+        let (status, _, body) = problem("429 Too Many Requests", "rateLimited");
+        let limit = (status, "Retry-After: 7200\r\n".to_owned(), body);
+        let ca = ca_with_renewal_info(CaState {
+            scripted: vec![("/new-order", limit)],
+            ..CaState::default()
+        })
+        .await;
+        let (issued, orders) = renew(&ca, &fresh_key()).await;
+        assert!(matches!(issued, Err(CertError::RateLimited { .. })));
+        assert_eq!(orders, [OLD]);
+
+        let ca = ca_with_renewal_info(CaState {
+            scripted: repeated("/new-order", "500 Oops", "serverInternal", 1),
+            ..CaState::default()
+        })
+        .await;
+        let (issued, orders) = renew(&ca, &fresh_key()).await;
+        assert!(issued.is_ok());
+        assert_eq!(orders, [old.clone(), old]);
+    }
+
+    /// The key in the node's state comes before the one in the certificate folder, so the old certificate can be
+    /// from another account. That costs one refused request.
+    #[tokio::test]
+    async fn a_certificate_of_another_account_is_renewed_too() {
+        let (first, second) = (fresh_key(), fresh_key());
+        for (key, orders) in [(&first, 1), (&second, 2)] {
+            let ca = ca_with_renewal_info(CaState::default()).await;
+            let old = issue_certificate("node.tailnet.ts.net", &ca.directory, &first, &ca.records);
+            assert!(old.await.is_ok());
+            {
+                let mut state = ca.state.lock().unwrap();
+                let account = state.account.clone();
+                assert!(account.is_object());
+                *state = CaState {
+                    renewal_info: state.renewal_info.take(),
+                    owner: account,
+                    ..CaState::default()
+                };
+            }
+            let (issued, sent) = renew(&ca, key).await;
+            assert!(issued.is_ok());
+            assert_eq!(sent.len(), orders);
+            assert_eq!(sent[0], OLD);
+        }
+    }
+
+    /// A wrong address for the renewal information does not stop an order.
+    #[test]
+    fn a_directory_with_a_bad_renewal_info_is_used() {
+        for bad in ["null", "7", r#""no url""#] {
+            let directory = format!(
+                r#"{{"newNonce":"https://a/n","newAccount":"https://a/a","newOrder":"https://a/o","renewalInfo":{bad}}}"#
+            );
+            assert!(
+                parse_directory(directory.as_bytes())
+                    .unwrap()
+                    .renewal_info
+                    .is_none()
+            );
+        }
     }
 
     #[test]
