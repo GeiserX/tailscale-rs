@@ -250,7 +250,7 @@ impl crate::Device {
     /// 1. resolves `remote`'s IP to the tailnet node that holds it and to that node's owner. An
     ///    unknown source is denied, and so is a node whose owner's profile control has not sent
     ///    (Go `LocalBackend.WhoIs`, `ipn/ipnlocal/local.go:1847-1854`);
-    /// 2. fetches the current [`SshPolicy`][ts_control::SshPolicy] — **no policy means deny-all**;
+    /// 2. fetches the current [`SshPolicy`] — **no policy means deny-all**;
     /// 3. evaluates the policy (first-match-wins, default-deny) against the peer's identity. A rule
     ///    that maps the user to `"="` applies only if `requested_user` is an account of this host
     ///    and not the superuser's (Go `mapLocalUser`, `ssh/tailssh/tailssh.go:1749-1772`).
