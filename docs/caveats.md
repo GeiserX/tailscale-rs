@@ -158,17 +158,18 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   IPv6 DNS server needs it, except public ones that are asked over HTTPS. In TUN mode an IPv6 DNS
   server on the local network is asked directly while an exit node is in use and LAN access is on. In
   netstack mode that is so only if the exit node does not carry IPv6.
-- **DNS servers on the local network.** With an exit node in use and LAN access on, the host asks a DNS
-  server outside the tunnel only on the network that it is on now. The question has the address that the
-  host uses for the server, and leaves by the interface with that address. The interface must be in the
-  subnet of the server. If the routes of the host lead to the server out of another interface, or two
-  interfaces in the subnet have that address, the node does not ask it. But if the routes lead there
-  through an interface outside the subnet with the same address, the question leaves by the interface in
-  the subnet. A route into the tunnel, for example to a subnet router for the same range, still works. Go
-  follows the routes of the host. The node looks right before it sends whether the host is still on that
-  network. If the host changes to another one after that, one question can still go out there. If the new
-  network has the same subnet and gives the host the same address on the same interface, the node cannot
-  tell the two apart.
+- **DNS servers on the local network.** With an exit node in use and LAN access on, the host asks a DNS server
+  outside the tunnel only on the network that it is on now. The question has the address that the host uses
+  for the server, and leaves by the interface that the routes of the host lead to. That interface must have
+  the address and be in the subnet of the server. Otherwise the node does not ask the server. This can stop
+  the answers on a host with a routed bridge, a point-to-point link or two cards in one network, if the route
+  to the server leads through an interface with no address, with the address of another one, or outside the
+  subnet. The log names the server, the interface and the reason. On Windows the node knows only the address.
+  It does not ask if two interfaces that are up have it. A route into the tunnel, for example to a subnet
+  router for the same range, still works. Go follows the routes of the host. The node looks right before it
+  sends whether the host is still on that network. If the host changes to another one after that, one question
+  can still go out there. If the new network has the same subnet and gives the host the same address on the
+  same interface, the node cannot tell the two apart.
   If the host reaches a server in this subnet through a gateway on the same interface, over a more exact
   route, the question over IPv4 goes directly to the server, except on Windows. The server may not answer
   then.
