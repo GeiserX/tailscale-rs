@@ -192,6 +192,10 @@ fn judge(domain: &str, text: &str, now: DateTime<Utc>) -> Stored {
     if !named {
         return Stored::Unusable("the certificate is for another name");
     }
+    // Nothing can say when to renew it.
+    if validity.not_after <= validity.not_before {
+        return Stored::Unusable("the certificate ends before it begins");
+    }
     if validity.is_expired_at(now) {
         return Stored::Unusable("the certificate has expired");
     }
@@ -388,6 +392,8 @@ mod tests {
         let other_key = pem(&[NAME], -1, 89).0;
         for (what, pair, why) in [
             ("expired", pem(&[NAME], -91, -1), "expired"),
+            ("reversed", pem(&[NAME], 90, 89), "ends before"),
+            ("no time", pem(&[NAME], 89, 89), "ends before"),
             (
                 "other name",
                 pem(&["b.tail1234.ts.net"], -1, 89),
