@@ -322,8 +322,19 @@ not set the number. The error names the route, says why it does not count as one
 command that removes only that route. If another route in the table has the same destination and metric, there
 is no such command. Look at the routes then, and remove the foreign one by hand. Then look at the routes
 again, because Linux can remove the route of the node instead. If another program uses the table, stop that
-program instead. Without policy routing, the routes are in the table `main`, and a start does not look for old
-ones there. Remove those by hand.
+program instead.
+
+On a kernel without policy routing, the routes are in the table `main`, next to those of the host. The next
+start on the same interface takes over the ones with the protocol number 82 there too. Every other route in
+`main` stays, and does not stop the start. If one of them goes to the TUN interface, the log names it once,
+with the command that removes only that route. Such a route can come from an administrator, or from a crash of
+version 0.74 or older, because those versions did not set the number in `main`.
+
+If the node that crashed used an exit node on such a kernel, its routes in `main` still send all traffic of the
+host into the interface that nobody reads. The next node cannot reach its control server then, so it does not
+get as far as taking the routes over. The host stays off the network, and no traffic goes around the exit
+node. The start logs an error with the commands that remove these routes. After them, the traffic of the host
+leaves directly until the node uses the exit node again.
 
 After such a refusal, the node still takes its own address off the interface. If that was the only IPv4
 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit node.

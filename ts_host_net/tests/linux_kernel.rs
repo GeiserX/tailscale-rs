@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ts_host_net::{HostDns, HostNetError, HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
+use ts_host_net::{
+    HostDns, HostNetError, HostRoutes, LinuxNetfilter, NetfilterMode, check_old_exit_routes,
+    host_net,
+};
 use ts_test_util::{firewall_rules, in_new_netns, log_messages, sh};
 
 /// A LAN with a default route, and an interface that stands for the TUN.
@@ -857,4 +860,164 @@ fn root_a_route_of_another_program_in_table_52_stays() {
     host.apply_routes(&wanted).unwrap();
     host.teardown();
     assert_eq!(state(), without_address(&before));
+}
+
+/// Table `main`, as the kernel reports it.
+fn main_table() -> String {
+    sh("ip -4 route show table main") + &sh("ip -6 route show table main")
+}
+
+/// From here on `ip rule` fails, as on a kernel without policy routing.
+fn without_policy_routing() {
+    let ip = sh("which ip");
+    let ip = ip.trim();
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in '-4 rule'*|'-6 rule'*) exit 2;; esac\nexec {ip} \"$@\"\n"
+    );
+    put_program("ip", &script);
+}
+
+/// The commands in `messages` that remove a route.
+fn remove_commands(messages: &[String]) -> Vec<String> {
+    let parts = messages.iter().flat_map(|message| message.split('`'));
+    parts
+        .filter(|part| part.starts_with("ip -") && part.contains(" route del "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Without policy routing, the routes are in table `main`, next to those of the host. After a crash on a
+/// persistent TUN, the next node takes over its own and removes what it does not want. Routes of somebody
+/// else on the same interface stay, also with the same destination and another metric.
+#[test]
+#[ignore = "needs root"]
+fn root_a_start_after_a_crash_takes_over_only_its_own_routes_in_main() {
+    if !in_new_netns("root_a_start_after_a_crash_takes_over_only_its_own_routes_in_main") {
+        return;
+    }
+    persistent_tun();
+    // A stop takes the address of the node off. Without another one, the kernel would then delete all IPv4
+    // routes of the interface.
+    sh("ip addr add 192.0.2.3/32 dev ts0");
+    without_policy_routing();
+    let [wanted, mut crashed] = ["198.51.100.0/24", "203.0.113.0/24"].map(exit_node_and);
+    crashed.routed_v6.push("2001:db8:9::/48".parse().unwrap());
+    // A delete that names only the destination takes the one with the lowest metric. For IPv6 that is the
+    // foreign one, because ours have 1024.
+    let foreign = [
+        "-4 route add 203.0.113.0/24 dev ts0 proto static metric 50",
+        "-4 route add 198.51.100.0/24 dev ts0 proto static metric 50",
+        "-4 route add 10.9.0.0/16 dev ts0",
+        "-6 route add 2001:db8:9::/48 dev ts0 proto static metric 100",
+        "-6 route add fd7a:115c:a1e0::/48 dev ts0 proto static metric 100",
+        "-6 route add 2001:db8:7::/48 dev ts0",
+    ];
+    for route in foreign {
+        sh(&format!("ip {route}"));
+    }
+    let before = main_table();
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    let complete = main_table();
+    assert_eq!(device("9.9.9.9", "0"), "ts0");
+    // A crash: nothing takes the routes out.
+    host.apply_routes(&crashed).unwrap();
+    drop(host);
+    let left = main_table();
+    assert_ne!(left, complete);
+
+    let mut host = host_net().unwrap();
+    let (guard, messages) = log_messages();
+    let (result, seen) = kernel_changes(|| host.apply_routes(&wanted));
+    result.unwrap();
+    assert_eq!(main_table(), complete, "{left}");
+    // The traffic of the exit node had its routes all the time.
+    let gone: Vec<_> = seen
+        .lines()
+        .filter(|line| line.starts_with("Deleted"))
+        .collect();
+    assert_eq!(gone.len(), 2, "{seen}");
+    for line in gone {
+        assert!(line.contains(" proto 82 "), "{seen}");
+        assert!(
+            line.contains(" 203.0.113.0/24 ") || line.contains(" 2001:db8:9::/48 "),
+            "{seen}"
+        );
+    }
+    // Each foreign route is named once, with a command that removes it and no other.
+    host.apply_routes(&wanted).unwrap();
+    drop(guard);
+    let messages = messages.lock().unwrap().clone();
+    let commands = remove_commands(&messages);
+    assert_eq!(commands.len(), foreign.len(), "{messages:?}");
+    for command in &commands {
+        let table = main_table();
+        sh(command);
+        let rest = main_table();
+        let gone: Vec<_> = table.lines().filter(|l| !rest.contains(l)).collect();
+        assert_eq!(gone.len(), 1, "{command}: {gone:?}");
+        assert!(!gone[0].contains(" proto 82 "), "{command}: {gone:?}");
+    }
+    for route in foreign {
+        sh(&format!("ip {route}"));
+    }
+    assert_eq!(main_table(), complete);
+    host.teardown();
+    assert_eq!(main_table(), before);
+
+    // The route of the node is gone already. The stop must not take the one of somebody else for it.
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    sh("ip -4 route del 198.51.100.0/24 dev ts0 proto 82");
+    sh("ip -6 route del fd7a:115c:a1e0::/48 dev ts0 proto 82");
+    host.teardown();
+    assert_eq!(main_table(), before);
+    sh("umount /usr/local/sbin");
+}
+
+/// The routes of a crashed exit node in table `main` keep the next node from its control server. The check
+/// before that names them, with commands that put the host back on its network, and changes nothing.
+#[test]
+#[ignore = "needs root"]
+fn root_exit_routes_that_a_crash_left_in_main_are_named() {
+    if !in_new_netns("root_exit_routes_that_a_crash_left_in_main_are_named") {
+        return;
+    }
+    persistent_tun();
+    let named = || {
+        let (guard, messages) = log_messages();
+        check_old_exit_routes("ts0").unwrap();
+        drop(guard);
+        let messages = messages.lock().unwrap().clone();
+        remove_commands(&messages)
+    };
+    let clean = main_table();
+    assert_eq!(named(), [""; 0]);
+    without_policy_routing();
+    let mut host = host_net().unwrap();
+    host.apply_routes(&exit_node_and("198.51.100.0/24"))
+        .unwrap();
+    // While the node runs, these are its routes.
+    assert_eq!(named(), [""; 0]);
+    drop(host);
+    // Those of an older version have no mark.
+    sh("ip route replace 128.0.0.0/1 dev ts0");
+    let left = main_table();
+    assert_eq!(device("9.9.9.9", "0"), "ts0");
+    let commands = named();
+    assert_eq!(main_table(), left);
+    assert_eq!(commands.len(), 4, "{commands:?}");
+    for command in commands {
+        sh(&command);
+    }
+    assert_eq!(device("9.9.9.9", "0"), "lan0");
+    assert_eq!(device("200.9.9.9", "0"), "lan0");
+    let rest = main_table();
+    for half in ["0.0.0.0/1 ", "128.0.0.0/1 ", "::/1 ", "8000::/1 "] {
+        assert!(!rest.lines().any(|line| line.starts_with(half)), "{rest}");
+    }
+    assert!(rest.contains("198.51.100.0/24 dev ts0 proto 82"), "{rest}");
+    assert_ne!(rest, clean);
+    sh("umount /usr/local/sbin");
 }

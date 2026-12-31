@@ -795,6 +795,21 @@ impl Runtime {
                     }
                     Err(e) => tracing::warn!(error = %e, "the DNS clean-up did not finish"),
                 }
+                // Also before that: these routes can be the reason why control is out of reach.
+                #[cfg(all(target_os = "linux", not(test)))]
+                {
+                    let name = tun_actor::tun_name(tun_cfg);
+                    let check = move || ts_host_net::check_old_exit_routes(&name);
+                    match tokio::task::spawn_blocking(check).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "could not look for exit node routes of an earlier run");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the look for old routes did not finish")
+                        }
+                    }
+                }
 
                 // Reuse the same `netstack_up`/`netstack_down` overlay-transport pair that would
                 // have fed the netstack — it is just the application-side overlay seam (the name
