@@ -319,16 +319,16 @@ takes them over, and then removes those that it does not need.
 If table 52 holds any other route, the node refuses to start and removes no route or rule. That can be a
 route of another VPN program, or one that a crash of version 0.71 or older left, because those versions did
 not set the number. The error names the route, says why it does not count as one of the node, and gives the
-command that removes only that route. If another route in the table has the same destination and metric, there
-is no such command. Look at the routes then, and remove the foreign one by hand. Then look at the routes
-again, because Linux can remove the route of the node instead. If another program uses the table, stop that
-program instead.
+command that removes only that route. If the words of the command also fit another route in the table, there is
+no such command. Look at the routes then, and remove the foreign one by hand. Then look at the routes again,
+because Linux can remove the other route instead. If another program uses the table, stop that program instead.
 
 On a kernel without policy routing, the routes are in the table `main`, next to those of the host. The next
 start on the same interface takes over the ones with the protocol number 82 there too. It deletes no other
 route in `main`, and such a route does not stop the start. If one of them goes to the TUN interface, the log
-names it once, with the command that removes only that route. Such a route can come from an administrator, or
-from a crash of version 0.74 or older, because those versions did not set the number in `main`.
+names it once, unless the node replaces it. The log also gives the command that removes only that route, if
+there is one, as for table 52. Such a route can come from an administrator, or from a crash of version 0.74 or
+older, because those versions did not set the number in `main`.
 
 A route in `main` with the same destination and metric as one that the node needs is replaced, as before, also
 if it goes to another interface. Over IPv4 that can be the route of the local network. The metric is 0 for

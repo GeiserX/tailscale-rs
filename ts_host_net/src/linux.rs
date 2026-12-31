@@ -2464,11 +2464,7 @@ mod imp {
         let Some((route, reason)) = foreign.first() else {
             return Ok(left);
         };
-        // The kernel can keep several routes with one key (`ip route append`). A command for one of them can
-        // remove another one, so there is none then.
-        let same = |other: &&ShownRoute<'_>| other.key(family) == route.key(family);
-        let alone = routes.iter().filter(same).count() == 1;
-        let remove = route.how_to_remove(family, TAILSCALE_ROUTE_TABLE, alone);
+        let remove = route.how_to_remove(family, TAILSCALE_ROUTE_TABLE, &routes);
         let more = match foreign.len() - 1 {
             0 => String::new(),
             n => format!(" ({n} more like this in the table)"),
@@ -2515,18 +2511,13 @@ mod imp {
                 (family, other, metric),
                 (Family::V4, "0", "0") | (Family::V6, "all", "1024")
             );
-            let alone = routes
-                .iter()
-                .filter(|r| r.key(family) == route.key(family))
-                .count()
-                == 1;
             found.other.push(OtherRoute {
                 replaced_by: route.net(family).filter(|_| replaced),
                 text: format!(
                     "the route `{}` in the main table goes to the TUN interface, but does not count as a \
                      route of this node: {reason}. It stays. If nobody needs it, {}",
                     route.text.escape_debug(),
-                    route.how_to_remove(family, MAIN_ROUTE_TABLE, alone)
+                    route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes)
                 ),
             });
         }
@@ -2543,15 +2534,10 @@ mod imp {
             half && route.kind.is_none() && (marked || route.goes_to(if_name))
         });
         old.map(|route| {
-            let alone = routes
-                .iter()
-                .filter(|r| r.key(family) == route.key(family))
-                .count()
-                == 1;
             format!(
                 "`{}`: {}",
                 route.text.escape_debug(),
-                route.how_to_remove(family, MAIN_ROUTE_TABLE, alone)
+                route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes)
             )
         })
         .collect()
@@ -2667,10 +2653,18 @@ mod imp {
             [self.dst, value, self.value("metric").unwrap_or(metric)]
         }
 
-        /// How to remove this route and no other one. `alone`: no other route in `table` has the same
-        /// [`Self::key`].
-        fn how_to_remove(&self, family: Family, table: &str, alone: bool) -> String {
-            match self.remove_command(family, table).filter(|_| alone) {
+        /// How to remove this route and no other one of `routes`, all that are in `table`.
+        ///
+        /// There is a command only if its words match no other route. The user can run it late or two times,
+        /// and then it must not hit the next one.
+        fn how_to_remove(&self, family: Family, table: &str, routes: &[ShownRoute<'_>]) -> String {
+            let words = self.remove_words(table);
+            let hits = routes.iter().filter(|r| self.hit_by(&words, r, family));
+            let command = match hits.count() {
+                1 => self.remove_command(&words, family, table),
+                _ => None,
+            };
+            match command {
                 Some(command) => format!("this command removes only that route: `{command}`"),
                 None => {
                     let flag = family.flag();
@@ -2681,32 +2675,76 @@ mod imp {
             }
         }
 
-        /// The command that removes this route, if its words can go in a command. It removes no other one if
-        /// no other one has the same [`Self::key`].
-        fn remove_command(&self, family: Family, table: &str) -> Option<String> {
-            let mut argv = vec!["ip", family.flag(), "route", "del"];
-            argv.extend(self.kind);
-            argv.push(self.dst);
-            // A route has either a next hop object, or next hops of its own. The prefix, the type of
-            // service and the metric tell one with several next hops from the others.
-            let hop: &[&str] = match (self.value("nhid"), self.multipath) {
+        /// What a command says about this route after its destination.
+        fn remove_words(&self, table: &str) -> Vec<(&'static str, &str)> {
+            // A route has either a next hop object, or next hops of its own. One with several next hops is
+            // named without them.
+            let hop: &[&'static str] = match (self.value("nhid"), self.multipath) {
                 (Some(_), _) => &["nhid"],
                 (None, true) => &[],
                 (None, false) => &["via", "dev"],
             };
+            let mut words = Vec::new();
             for key in ["from", "tos"]
                 .iter()
                 .chain(hop)
                 .chain(&["proto", "metric"])
             {
                 if let Some(value) = self.value(key) {
-                    argv.push(key);
-                    argv.extend(value.split(' '));
+                    words.push((*key, value));
                 } else if *key == "proto" && table == MAIN_ROUTE_TABLE {
                     // `ip` leaves out this one. This node can have put its own route in the place of this
                     // one before somebody uses the command, and that must not go.
-                    argv.extend(["proto", "boot"]);
+                    words.push(("proto", "boot"));
                 }
+            }
+            words
+        }
+
+        /// Whether the kernel can delete `other` for a command with this destination and `words`
+        /// (`fib_table_delete`, `ip6_route_del`). It takes the first route that has all of them, so what the
+        /// command does not name can be anything. Only the source and the type of service must be the same.
+        fn hit_by(
+            &self,
+            words: &[(&'static str, &str)],
+            other: &ShownRoute<'_>,
+            family: Family,
+        ) -> bool {
+            let [dst, select, _] = self.key(family);
+            let [other_dst, other_select, metric] = other.key(family);
+            dst == other_dst
+                && select == other_select
+                && words.iter().all(|&(key, value)| match key {
+                    // The number 0 stands for any metric.
+                    "metric" => value == "0" || metric == value,
+                    "proto" => other.value("proto").unwrap_or("boot") == value,
+                    "dev" => other.goes_to(value),
+                    "via" => other.multipath || other.value("via") == Some(value),
+                    "nhid" => other.value("nhid") == Some(value),
+                    _ => true,
+                })
+        }
+
+        /// The command that removes this route, if its words can go in one.
+        fn remove_command(
+            &self,
+            words: &[(&'static str, &str)],
+            family: Family,
+            table: &str,
+        ) -> Option<String> {
+            // This is no protocol but any one, also that of a route that comes later.
+            if words
+                .iter()
+                .any(|(key, value)| *key == "proto" && matches!(*value, "unspec" | "none" | "0"))
+            {
+                return None;
+            }
+            let mut argv = vec!["ip", family.flag(), "route", "del"];
+            argv.extend(self.kind);
+            argv.push(self.dst);
+            for (key, value) in words {
+                argv.push(key);
+                argv.extend(value.split(' '));
             }
             argv.extend(["table", table]);
             let plain = |c: char| c.is_ascii_alphanumeric() || "-._:/@".contains(c);
@@ -5883,8 +5921,8 @@ mod tests {
         let two = "throw 10.0.0.0/8\nthrow 10.0.0.0/9\n";
         let error = check(Family::V4, two).unwrap_err().to_string();
         assert!(error.contains("(1 more like this in the table)"), "{error}");
-        // `ip route append` adds a route with the destination and the metric of one of ours. A command for
-        // it can take ours, so there is none. With another metric it gets its command.
+        // `ip route append` adds a route with the destination and the metric of one of ours. If a command for
+        // it can hit ours, there is none. With another metric or another device it gets its command.
         let hops = "proto 82 \n\tnexthop dev tun0 weight 1 \n\tnexthop dev tun1 weight 1 ";
         let hops_v6 = "proto 82 metric 1024 pref medium\n\t\
                        nexthop via fe80::1 dev tun0 weight 1 \n\tnexthop via fe80::2 dev tun1 weight 1 ";
@@ -5898,8 +5936,14 @@ mod tests {
             (
                 Family::V4,
                 v4,
-                "100.64.0.9 tos 0x00 dev tun1 scope link metric 0".to_owned(),
+                "100.64.0.9 tos 0x00 dev tun0 scope link metric 0".to_owned(),
                 None,
+            ),
+            (
+                Family::V4,
+                v4,
+                "100.64.0.9 dev tun1 scope link".to_owned(),
+                Some("`ip -4 route del 100.64.0.9 dev tun1 table 52`"),
             ),
             (Family::V4, v4, format!("100.64.0.9 {hops}"), None),
             (
@@ -5914,12 +5958,18 @@ mod tests {
                 format!("100.64.0.9 metric 7 {hops}"),
                 Some("`ip -4 route del 100.64.0.9 proto 82 metric 7 table 52`"),
             ),
-            (Family::V6, v6, "::/1 dev tun1 pref medium".to_owned(), None),
+            (Family::V6, v6, "::/1 dev tun0 pref medium".to_owned(), None),
             (
                 Family::V6,
                 v6,
-                "::/1 from default dev tun1 metric 1024 pref medium".to_owned(),
+                "::/1 from default dev tun0 metric 1024 pref medium".to_owned(),
                 None,
+            ),
+            (
+                Family::V6,
+                v6,
+                "::/1 dev tun1 metric 1024 pref medium".to_owned(),
+                Some("`ip -6 route del ::/1 dev tun1 metric 1024 table 52`"),
             ),
             (Family::V6, v6, format!("::/1 {hops_v6}"), None),
             (
@@ -6115,6 +6165,73 @@ mod tests {
         }
     }
 
+    /// The user can run a command late or two times. So there is one only if its words match no other route
+    /// of the table: the kernel takes any metric and any protocol for one that is not named.
+    #[test]
+    fn a_command_that_can_hit_another_route_is_not_given() {
+        let hops = "proto static \n\tnexthop dev tun0 weight 1 \n\tnexthop dev lan0 weight 1 ";
+        let first = "10.9.0.0/16 dev tun0 proto static scope link";
+        let command = Some("ip -4 route del 10.9.0.0/16 dev tun0 proto static table main");
+        for (route, next, remove) in [
+            // The same route with a metric is next in line.
+            (
+                first,
+                "10.9.0.0/16 dev tun0 proto static scope link metric 50",
+                None,
+            ),
+            // One of its next hops goes to the same interface.
+            (
+                first,
+                "10.9.0.0/16 proto static metric 50 \n\tnexthop dev lan0 weight 1 \n\tnexthop dev tun0 weight 1 ",
+                None,
+            ),
+            // A route with several next hops is named without an interface.
+            (
+                &format!("10.9.0.0/16 {hops}"),
+                "10.9.0.0/16 dev lan0 proto static scope link metric 50",
+                None,
+            ),
+            // This stands for every protocol.
+            ("10.9.0.0/16 dev tun0 proto unspec scope link", "", None),
+            // The kernel tells these apart.
+            (
+                first,
+                "10.9.0.0/16 dev lan0 proto static scope link metric 50",
+                command,
+            ),
+            (
+                first,
+                "10.9.0.0/16 dev tun0 proto bird scope link metric 50",
+                command,
+            ),
+            (first, "10.9.0.0/16 dev tun0 scope link metric 50", command),
+            (
+                first,
+                "10.9.0.0/17 dev tun0 proto static scope link metric 50",
+                command,
+            ),
+            (
+                first,
+                "10.9.0.0/16 tos 0x10 dev tun0 proto static scope link",
+                command,
+            ),
+        ] {
+            let dump = format!("{route}\n{next}\n");
+            let found = imp::check_main_table(Family::V4, "tun0", &dump);
+            let text = &found.other[0].text;
+            match remove {
+                Some(remove) => assert!(text.contains(&format!("`{remove}`")), "{dump}{text}"),
+                None => {
+                    assert!(!text.contains("route del"), "{dump}{text}");
+                    assert!(
+                        text.contains("route show table main` and remove it by hand"),
+                        "{dump}{text}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Without policy routing, a node that starts after a crash takes its routes in `main` over. It keeps
     /// those that it wants and deletes the others after the new ones are in. It names each route that is
     /// not its own once, and never touches it.
@@ -6218,7 +6335,8 @@ mod tests {
                     default via 192.0.2.1 dev lan0 \n\
                     10.0.0.0/8 dev tun0 proto 82 scope link \n\
                     128.0.0.0/1 dev tun0 scope link linkdown \n\
-                    128.0.0.0/1 dev vpn0 scope link metric 3 \n";
+                    128.0.0.0/1 dev vpn0 scope link metric 3 \n\
+                    0.0.0.0/1 dev vpn0 proto 82 scope link metric 3 \n";
         let v6 = "::/1 dev tun0 proto 82 metric 1024 linkdown pref medium\n";
         let commands = |read: &dyn Fn(Family) -> Result<String, HostNetError>| {
             let (text, result) = imp::look_for_exit_routes("tun0", read);
@@ -6229,6 +6347,7 @@ mod tests {
         let v4_commands = [
             "ip -4 route del 0.0.0.0/1 dev tun7 proto 82 table main",
             "ip -4 route del 128.0.0.0/1 dev tun0 proto boot table main",
+            "ip -4 route del 0.0.0.0/1 dev vpn0 proto 82 metric 3 table main",
         ];
         let v6_command = "ip -6 route del ::/1 dev tun0 proto 82 metric 1024 table main";
         let (found, ok) = commands(&|family| Ok([dump, v6][family.index()].to_owned()));
