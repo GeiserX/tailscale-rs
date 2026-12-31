@@ -328,10 +328,12 @@ because Linux can remove the other route instead. If another program uses the ta
 On a kernel without policy routing, the routes are in the table `main`, next to those of the host. The next
 start on the same interface takes over the ones with the protocol number 82 there too. It deletes no other
 route in `main`, and such a route does not stop the start. If one of them goes to the TUN interface, the log
-names it once, unless the node replaces it. The log also gives the command that removes only that route, if
-there is one, as for table 52. Such a route can come from an administrator, or from a crash of version 0.74 or
-older, because those versions did not set the number in `main`. The `ip` program of BusyBox does not show the
-number. With it, the node takes no route in `main` over and names none, so remove old ones by hand.
+names it once, unless the node replaces it. If several of them have the destination and the metric of a route
+that the node adds, it replaces only one, and the log does not name the others. The log also gives the command
+that removes only that route, if there is one, as for table 52. There is also none if the command would fit a
+route that the node can add later. Such a route can come from an administrator, or from a crash of version
+0.74 or older, because those versions did not set the number in `main`. The `ip` program of BusyBox does not
+show the number. With it, the node takes no route in `main` over and names none, so remove old ones by hand.
 
 A route in `main` with the same destination and metric as one that the node needs is replaced, as before, also
 if it goes to another interface. Over IPv4 that can be the route of the local network. The metric is 0 for
@@ -343,6 +345,9 @@ get as far as taking the routes over. The host stays off the network, and no tra
 node. The start logs an error that names these routes, with a command for each one where that is safe. With
 BusyBox it gives no command. After you remove the routes, the traffic of the host leaves directly until the
 node uses the exit node again.
+
+Use a command from such an error or warning only before the node starts, or while it is stopped. Later it can
+remove a route of the node, and then the traffic for that destination leaves the host directly.
 
 After a refusal because of table 52, the node still takes its own address off the interface. If that was the
 only IPv4 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit

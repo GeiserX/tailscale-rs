@@ -1308,9 +1308,14 @@ mod imp {
                     self.installed_routes.record(if_name, net);
                 }
                 let required = expand_all_routes(routes, v6_usable);
+                let installed = self.installed_routes.installed();
                 for route in found.other {
-                    // The apply puts its own route in the place of this one.
-                    if route.replaced_by.is_some_and(|net| required.contains(&net)) {
+                    // The apply puts its own route in the place of this one, but not if it has taken one
+                    // over for this prefix. Then both stay.
+                    if route
+                        .replaced_by
+                        .is_some_and(|net| required.contains(&net) && !installed.contains(&net))
+                    {
                         continue;
                     }
                     tracing::warn!("{}", route.text);
@@ -2475,12 +2480,12 @@ mod imp {
             0 => String::new(),
             n => format!(" ({n} more like this in the table)"),
         };
-        let error = HostNetError::Route(format!(
+        let error = HostNetError::Route(with_time_of_use(format!(
             "{name} table 52 is in use; run only one TUN router per network namespace. The route \
              `{}` does not count as a route of this node: {reason}{more}. If no other VPN program \
              uses it, {remove}",
             route.text.escape_debug()
-        ));
+        )));
         Err(Refused {
             error,
             tun_is_clear: !routes.iter().any(|route| route.goes_to(if_name)),
@@ -2521,14 +2526,24 @@ mod imp {
                 (family, other, metric),
                 (Family::V4, "0", "0") | (Family::V6, "all", "1024")
             );
+            // The node can put its own route in the place of this one before somebody uses the command.
+            let own = format!("{} dev {if_name} proto {ROUTE_PROTO}", route.dst);
+            let words = route.remove_words(MAIN_ROUTE_TABLE);
+            let hits_own = route.net(family).is_some()
+                && read_routes(&own)
+                    .iter()
+                    .any(|own| route.hit_by(&words, own, family));
+            let remove = match hits_own {
+                true => by_hand(family, MAIN_ROUTE_TABLE),
+                false => route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes),
+            };
             found.other.push(OtherRoute {
                 replaced_by: route.net(family).filter(|_| replaced),
-                text: format!(
+                text: with_time_of_use(format!(
                     "the route `{}` in the main table goes to the TUN interface, but does not count as a \
-                     route of this node: {reason}. It stays. If nobody needs it, {}",
-                    route.text.escape_debug(),
-                    route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes)
-                ),
+                     route of this node: {reason}. It stays. If nobody needs it, {remove}",
+                    route.text.escape_debug()
+                )),
             });
         }
         found
@@ -2607,14 +2622,28 @@ mod imp {
     }
 
     fn old_exit_routes_text(found: &[String]) -> String {
-        format!(
+        with_time_of_use(format!(
             "routes of an exit node are in the main table, probably from a node that crashed. They send the \
              traffic of this host to a TUN interface, so this node may not reach its control server. They \
              stay, because without them the traffic would leave the host directly. To go back online, \
              remove them: {}",
             found.join("; ")
-        )
+        ))
     }
+
+    /// `text`, and if it has a command of [`ShownRoute::how_to_remove`], when to use that. A node that runs
+    /// can have a route of its own there, which the command would take for the old one.
+    fn with_time_of_use(mut text: String) -> String {
+        if text.contains(REMOVES_ONE) {
+            text.push_str(
+                ". Use such a command only before the node starts, or while it is stopped",
+            );
+        }
+        text
+    }
+
+    /// What to say about a route before the command that removes it.
+    const REMOVES_ONE: &str = "this command removes only that route";
 
     /// What to say about a route if there is no command that removes only that one.
     fn by_hand(family: Family, table: &str) -> String {
@@ -2701,7 +2730,7 @@ mod imp {
                 _ => None,
             };
             match command {
-                Some(command) => format!("this command removes only that route: `{command}`"),
+                Some(command) => format!("{REMOVES_ONE}: `{command}`"),
                 None => by_hand(family, table),
             }
         }
@@ -6140,7 +6169,22 @@ mod tests {
                 &format!("10.9.0.0/16 {hops}"),
                 true,
                 "more than one next hop",
-                "ip -4 route del 10.9.0.0/16 proto 82 table main",
+                "by hand",
+            ),
+            // The command for this one would also fit the route that the node can put in its place.
+            (
+                Family::V4,
+                "10.9.0.0/16 dev tun0 proto 82 scope link mtu 1400",
+                true,
+                "never sets `mtu 1400`",
+                "by hand",
+            ),
+            (
+                Family::V6,
+                "2001:db8:9::/48 dev tun0 proto 82 metric 1024 mtu 1400 pref medium",
+                true,
+                "never sets `mtu 1400`",
+                "by hand",
             ),
             (
                 Family::V4,
@@ -6190,11 +6234,16 @@ mod tests {
             assert_eq!(other.replaced_by, by, "{route}");
             let remove = match remove {
                 "" => "`ip -4 route del default dev tun0 proto 82 table main`".to_owned(),
+                "by hand" => "and remove it by hand".to_owned(),
                 remove => format!("`{remove}`"),
             };
             for part in [reason, &remove] {
                 assert!(other.text.contains(part), "no {part} in: {}", other.text);
             }
+            let by_hand = remove.ends_with("by hand");
+            assert_eq!(!other.text.contains(" route del "), by_hand, "{route}");
+            let when = "Use such a command only before the node starts, or while it is stopped";
+            assert_eq!(!other.text.ends_with(when), by_hand, "{route}");
         }
     }
 
@@ -6361,6 +6410,36 @@ mod tests {
         fake.take();
         fake.apply(&mut host, &wanted, false).unwrap();
         assert_eq!(fake.take()[..2], ["claim", "main -4"]);
+    }
+
+    /// Somebody added a route for a prefix that the node has too, with the same metric. If the node takes
+    /// its own one over, it does not replace the other one, so the log names that.
+    #[test]
+    fn a_route_next_to_one_that_is_taken_over_is_named() {
+        let own = "10.8.0.0/16 dev tun0 proto 82 scope link linkdown\n";
+        let other = "10.8.0.0/16 dev tun0 scope link linkdown\n";
+        for (dump, named) in [
+            (format!("{own}{other}"), 1),
+            (format!("{other}{own}"), 1),
+            (other.to_owned(), 0),
+        ] {
+            let fake = FakeIp {
+                main_dumps: [dump.clone().leak(), ""],
+                ..FakeIp::default()
+            };
+            let mut wanted = exit_routes();
+            wanted.routed = vec!["10.8.0.0/16".parse().unwrap()];
+            let mut host = LinuxHostNet::new();
+            let (guard, messages) = ts_test_util::log_messages();
+            fake.apply(&mut host, &wanted, false).unwrap();
+            drop(guard);
+            let add = "route-add tun0 10.8.0.0/16 table main".to_owned();
+            assert_eq!(fake.take().contains(&add), named == 0, "{dump}");
+            let messages = std::mem::take(&mut *messages.lock().unwrap());
+            let text = "`ip -4 route del 10.8.0.0/16 dev tun0 proto boot table main`";
+            let count = messages.iter().filter(|m| m.contains(text)).count();
+            assert_eq!(count, named, "{dump}{messages:?}");
+        }
     }
 
     /// While another node has the claim, or the table cannot be read, nobody can tell whose routes these
