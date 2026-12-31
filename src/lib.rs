@@ -1048,8 +1048,9 @@ impl Device {
     ///
     /// These are the `CertDomains` control pushed in the netmap DNS config: the names a TLS-serving
     /// consumer (e.g. a `ListenTLS`/`GetCertificate`-style caller) should request a cert for. Returns
-    /// an empty `Vec` before the first netmap, or when control granted none — mirroring Go returning a
-    /// clone of `nm.DNS.CertDomains` (empty/`nil` when absent).
+    /// an empty `Vec` before control has sent the first netmap of this run, also if one is stored, or when
+    /// control granted none — mirroring Go returning a clone of `nm.DNS.CertDomains` (empty/`nil` when
+    /// absent).
     pub async fn cert_domains(&self) -> Result<Vec<String>, Error> {
         self.runtime
             .control
@@ -2387,7 +2388,8 @@ impl Device {
     /// `LocalBackend.CertStatus`; LocalAPI `cert-status/<domain>`, `ipn/localapi/cert.go:26-46`).
     /// **`acme` feature only**, as Go registers `cert-status` only in builds with ACME.
     ///
-    /// A domain never fetched reads `missing`, an expired certificate `expired`, and a valid one
+    /// It covers only certificates used in this run: one that is only stored in `Config::cert_dir` reads
+    /// `missing`. A domain never fetched reads `missing` too, an expired certificate `expired`, and a valid one
     /// carries its `not_before`/`not_after`. An invalid-looking domain is reported in
     /// [`TlsCertInfo::error`], as Go reports it. [`TlsCertInfo::to_go_json`] writes Go's JSON.
     /// Non-blocking: it reads the cache the listeners and c2n `/tls-cert-status` read.

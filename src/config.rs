@@ -584,16 +584,20 @@ pub struct Config {
     /// [5 per 7 days](https://letsencrypt.org/docs/rate-limits/) for the same names. The start that is over
     /// the limit gets none, for up to 34 hours.
     ///
-    /// The folder is made with the first certificate, mode `0700` on Unix. Each name has one file
-    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. Both
-    /// have mode `0600`. On Windows only the current user and Administrators can reach them. A file that
-    /// others can reach is made private and used. A link, or a file of another user, is an error, and no
+    /// The first order makes the folder, also if it fails, with mode `0700` on Unix. Each name has one file
+    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. An
+    /// account key that Go wrote there is used. If the file has another kind of key, it stays as it is, and
+    /// no certificate is ordered.
+    ///
+    /// The files have mode `0600`. On Windows only the current user and Administrators can reach them. A file
+    /// that others can reach is made private and used. A link, or a file of another user, is an error, and no
     /// certificate is ordered then.
     ///
     /// Nothing deletes these files. If the node gets another name, the private key of the old name stays on
     /// disk. Several nodes can share a folder. Two processes that need the same new certificate at the same
     /// time can both order one.
-    /// `tsnet::Server::dir` fills this in as `<dir>/certs`.
+    ///
+    /// `tsnet::Server` sets this to `certs` in its state directory.
     pub cert_dir: Option<std::path::PathBuf>,
 
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
