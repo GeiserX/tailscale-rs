@@ -984,6 +984,94 @@ fn root_a_start_after_a_crash_takes_over_only_its_own_routes_in_main() {
     sh("umount /usr/local/sbin");
 }
 
+/// Routes that somebody else added on the TUN, next to those of a crashed node in table `main`. One has
+/// the destination and the metric of a route that the node takes over, so it stays, and the log names it.
+/// The others have the mark of the node, and later the node needs the same destinations. A command from the
+/// log that somebody runs only then must leave the routes of the node alone.
+#[test]
+#[ignore = "needs root"]
+fn root_a_late_command_for_an_old_route_in_main_leaves_the_nodes_routes() {
+    if !in_new_netns("root_a_late_command_for_an_old_route_in_main_leaves_the_nodes_routes") {
+        return;
+    }
+    persistent_tun();
+    without_policy_routing();
+    let mut wanted = exit_node_and("198.51.100.0/24");
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    // A crash: nothing takes the routes out.
+    drop(host);
+    let unmarked = "198.51.100.0/24 dev ts0 scope link";
+    for route in [
+        "append 198.51.100.0/24 dev ts0",
+        "add 10.9.0.0/16 proto 82 nexthop dev ts0 weight 1 nexthop dev lan0 weight 1",
+        "add 10.10.0.0/16 dev ts0 proto 82 mtu 1400",
+    ] {
+        sh(&format!("ip -4 route {route}"));
+    }
+    let has = |route: &str| {
+        let table = main_table();
+        table.lines().any(|line| {
+            // Nobody has the interface open.
+            let line = line.trim_end();
+            line.strip_suffix(" linkdown").unwrap_or(line).trim_end() == route
+        })
+    };
+    assert!(has(unmarked), "{}", main_table());
+
+    let mut host = host_net().unwrap();
+    let (guard, messages) = log_messages();
+    host.apply_routes(&wanted).unwrap();
+    drop(guard);
+    let messages = messages.lock().unwrap().clone();
+    let commands = remove_commands(&messages);
+    let nodes = [
+        "198.51.100.0/24 dev ts0 proto 82 scope link",
+        "10.9.0.0/16 dev ts0 proto 82 scope link",
+        "10.10.0.0/16 dev ts0 proto 82 scope link",
+    ];
+    // Both are there, and nobody would know about the unmarked one without the log.
+    assert!(has(nodes[0]) && has(unmarked), "{}", main_table());
+
+    // The node gets more routes, and puts its own in the place of the old ones.
+    for net in ["10.9.0.0/16", "10.10.0.0/16"] {
+        wanted.routed.push(net.parse().unwrap());
+    }
+    host.apply_routes(&wanted).unwrap();
+    let complete = main_table();
+    for route in nodes {
+        assert!(has(route), "{route}: {complete}");
+    }
+    for command in &commands {
+        sh(command);
+    }
+    for route in nodes {
+        assert!(has(route), "{route} is gone after {commands:?}");
+    }
+    assert_eq!(
+        commands,
+        ["ip -4 route del 198.51.100.0/24 dev ts0 proto boot table main"],
+        "{messages:?}"
+    );
+    assert!(!has(unmarked));
+    let by_hand = messages.iter().filter(|m| m.contains("remove it by hand"));
+    assert_eq!(by_hand.count(), 2, "{messages:?}");
+
+    // The words that name the old routes really name those of the node now.
+    for (words, route) in [
+        ("10.9.0.0/16 proto 82", nodes[1]),
+        ("10.10.0.0/16 dev ts0 proto 82", nodes[2]),
+    ] {
+        sh(&format!("ip -4 route del {words} table main"));
+        assert!(!has(route), "{words}");
+        sh(&format!("ip -4 route add {route}"));
+    }
+    host.teardown();
+    let left = main_table();
+    assert!(!left.contains(" proto 82 "), "{left}");
+    sh("umount /usr/local/sbin");
+}
+
 /// The routes of a crashed exit node in table `main` keep the next node from its control server. The check
 /// before that names them, with commands that put the host back on its network, and changes nothing.
 #[test]

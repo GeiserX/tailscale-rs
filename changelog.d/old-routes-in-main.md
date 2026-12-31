@@ -6,7 +6,8 @@
     is replaced, as before.
   * **Before you upgrade:** version 0.74 and older set no number in `main`. If such a version crashed, the
     first start of this one can log a warning for each route that is left. If one command removes only that
-    route, the warning has it. The node starts all the same.
+    route, the warning has it. Use it only before the node starts, or while it is stopped. The node starts
+    all the same.
   * The `ip` program of BusyBox does not show the number. With it, old routes in `main` stay as before.
   * If a crashed node used an exit node on such a kernel, the host stays off the network, and the next node
     cannot reach its control server. The start now logs an error that says so. It names the routes, with
