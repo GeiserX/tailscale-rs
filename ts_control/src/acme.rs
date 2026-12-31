@@ -164,6 +164,27 @@ impl AcmeAccountKey {
         Ok(Self { key_pair, rng })
     }
 
+    /// Load an account key from its SEC1 DER, the form in which Go stores it (`encodeECDSAKey`,
+    /// `feature/acme/certstore.go:329-336`).
+    pub(crate) fn from_sec1(der: &[u8]) -> Result<Self, CertError> {
+        /// PKCS#8 before the key: version 0, and the algorithm, `id-ecPublicKey` with `prime256v1`.
+        const HEAD: [u8; 24] = [
+            0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+            0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ];
+        // `ring` needs the public key in it. A P-256 key with that has 109 bytes, and 121 with the curve
+        // too. In this range, all lengths have the same form.
+        let Ok(len @ 102..=127) = u8::try_from(der.len()) else {
+            return Err(CertError::Acme("loading account key: not P-256".into()));
+        };
+        let mut pkcs8 = zeroize::Zeroizing::new(Vec::with_capacity(160));
+        pkcs8.extend_from_slice(&[0x30, 0x81, 26 + len]);
+        pkcs8.extend_from_slice(&HEAD);
+        pkcs8.extend_from_slice(&[0x04, len]);
+        pkcs8.extend_from_slice(der);
+        Self::from_pkcs8(&pkcs8)
+    }
+
     /// The uncompressed SEC1 public point (`0x04 || X || Y`, 65 bytes), split into the JWK `x`/`y`
     /// base64url-unpadded coordinates.
     pub(crate) fn public_xy(&self) -> (String, String) {

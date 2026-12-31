@@ -104,15 +104,26 @@ impl CertStore {
         Ok(())
     }
 
-    /// The account key of this folder, a new one if there is none or the file is damaged.
+    /// The account key of this folder, a new one if there is none or the file is damaged. A complete key that
+    /// this node cannot use is an error. Its file stays, because it can be the only copy.
     pub(crate) async fn account_key(&self) -> Result<AcmeAccountKey, CertError> {
         let _one = self.account.lock().await;
         let path = self.dir.join(ACCOUNT_KEY_FILE);
         let from = path.clone();
         if let Some(text) = blocking(move || read(&from)).await? {
             match account_key_from_pem(&text) {
-                Some(key) => return Ok(key),
-                None => tracing::warn!(
+                StoredKey::Usable(key) => return Ok(*key),
+                StoredKey::Other => {
+                    return Err(CertError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: the ACME account key is not a usable P-256 key; move the file away to \
+                             make a new one",
+                            path.display()
+                        ),
+                    )));
+                }
+                StoredKey::Damaged => tracing::warn!(
                     path = %path.display(),
                     "the stored ACME account key is damaged; making a new one"
                 ),
@@ -191,13 +202,33 @@ fn judge(domain: &str, text: &str, now: DateTime<Utc>) -> Stored {
     })
 }
 
-fn account_key_from_pem(text: &str) -> Option<AcmeAccountKey> {
-    match rustls_pemfile::private_key(&mut text.as_bytes()) {
-        Ok(Some(PrivateKeyDer::Pkcs8(der))) => {
-            AcmeAccountKey::from_pkcs8(der.secret_pkcs8_der()).ok()
+/// What the file of the account key has.
+enum StoredKey {
+    Usable(Box<AcmeAccountKey>),
+    /// A complete key that this node cannot use, for example an RSA key or an encrypted one.
+    Other,
+    /// No complete key.
+    Damaged,
+}
+
+/// Judge the text of the file of the account key. Go writes it as SEC1.
+fn account_key_from_pem(text: &str) -> StoredKey {
+    let key = match rustls_pemfile::private_key(&mut text.as_bytes()) {
+        Ok(Some(PrivateKeyDer::Pkcs8(der))) => AcmeAccountKey::from_pkcs8(der.secret_pkcs8_der()),
+        Ok(Some(PrivateKeyDer::Sec1(der))) => AcmeAccountKey::from_sec1(der.secret_sec1_der()),
+        Ok(Some(_)) => return StoredKey::Other,
+        // The parser skips kinds that it does not know.
+        _ => {
+            let end = |l: &str| l.starts_with("-----END ") && l.ends_with("PRIVATE KEY-----");
+            return if text.lines().any(|l| end(l.trim_end())) {
+                StoredKey::Other
+            } else {
+                StoredKey::Damaged
+            };
         }
-        _ => None,
-    }
+    };
+    // The error can quote the key.
+    key.map_or(StoredKey::Other, |key| StoredKey::Usable(Box::new(key)))
 }
 
 fn account_key_to_pem(der: &[u8]) -> Zeroizing<String> {
@@ -418,6 +449,86 @@ mod tests {
         std::fs::write(&file, &first[..80]).unwrap();
         assert_ne!(store.account_key().await.unwrap().public_xy(), public);
         assert_ne!(std::fs::read_to_string(&file).unwrap(), first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A program that moves here from Go keeps its account: Go writes the key as SEC1, with the curve
+    /// (`encodeECDSAKey`, `feature/acme/certstore.go:329-336`). The file stays as it is.
+    #[tokio::test]
+    async fn the_account_key_of_go_is_used() {
+        let dir = scratch("account-go");
+        let store = CertStore::open(&dir);
+        let public = store.account_key().await.unwrap().public_xy();
+        let file = dir.join(ACCOUNT_KEY_FILE);
+
+        // The same key as `x509.MarshalECPrivateKey` writes it.
+        let ours = std::fs::read(&file).unwrap();
+        let der = rustls_pemfile::private_key(&mut &ours[..])
+            .unwrap()
+            .unwrap();
+        let der = der.secret_der();
+        let after = |mark: &[u8], len: usize| {
+            let at = der.windows(mark.len()).position(|w| w == mark).unwrap() + mark.len();
+            &der[at..at + len]
+        };
+        let (secret, point) = (after(&[2, 1, 1, 4, 32], 32), after(&[3, 66, 0], 65));
+        let curve = [6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+        let sec1 = [
+            &[0x30, 119, 2, 1, 1, 4, 32][..],
+            secret,
+            &[0xa0, 10],
+            &curve,
+            &[0xa1, 68, 3, 66, 0],
+            point,
+        ]
+        .concat();
+        assert_eq!(sec1.len(), 121);
+        let base64 = STANDARD.encode(&sec1);
+        let lines: Vec<_> = base64.as_bytes().chunks(64).collect();
+        let kind = "EC PRIVATE KEY";
+        let go = [
+            format!("-----BEGIN {kind}-----\n").as_bytes(),
+            &lines.join(&b'\n'),
+            format!("\n-----END {kind}-----\n").as_bytes(),
+        ]
+        .concat();
+
+        std::fs::write(&file, &go).unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.account_key().await.unwrap().public_xy(), public);
+            assert_eq!(std::fs::read(&file).unwrap(), go);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A complete key that cannot be used is an error, and it stays, because it can be the only copy.
+    #[tokio::test]
+    async fn an_account_key_of_another_kind_is_not_replaced() {
+        let dir = scratch("account-other");
+        let store = CertStore::open(&dir);
+        store.account_key().await.unwrap();
+        let file = dir.join(ACCOUNT_KEY_FILE);
+        let block = |kind: &str| {
+            let body = STANDARD.encode([0x30, 3, 2, 1, 0]);
+            format!("-----BEGIN {kind}-----\n{body}\n-----END {kind}-----\n")
+        };
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        for (what, text) in [
+            ("P-384", p384.serialize_pem()),
+            ("RSA", block("RSA PRIVATE KEY")),
+            ("other SEC1", block("EC PRIVATE KEY")),
+            ("encrypted", block("ENCRYPTED PRIVATE KEY")),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            for _ in 0..2 {
+                let err = store.account_key().await.err().expect(what).to_string();
+                assert!(
+                    err.contains("not a usable P-256 key") && err.contains(ACCOUNT_KEY_FILE),
+                    "{what}: {err}"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{what}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
