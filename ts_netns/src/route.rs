@@ -1,9 +1,9 @@
 //! The interface that the routes of the host lead to for one address, asked from the kernel.
 //!
 //! The request says only what the packets of a plain socket would say: destination, and on Linux protocol
-//! and port, because `ip rule` can look at those. It has no source address, no interface and no firewall
-//! mark. The sockets that this is for have no mark either, and with [`crate::LINUX_BYPASS_MARK`] the answer
-//! would come from other rules than theirs.
+//! and port, because `ip rule` can look at those. It has an interface only if the destination names one, no
+//! source address and no firewall mark. The sockets that this is for have no mark either, and with
+//! [`crate::LINUX_BYPASS_MARK`] the answer would come from other rules than theirs.
 
 use std::{
     io,
@@ -26,6 +26,9 @@ const WAIT: Duration = Duration::from_millis(250);
 /// The interface that a socket without a mark, a bound address or a bound interface would send to `to`
 /// through now. For a route through a gateway, it is the interface to the gateway.
 ///
+/// The scope id of a link-local address such as `fe80::1` counts. That of a multicast address does not: this
+/// is not for multicast.
+///
 /// An error if there is no route, or if the kernel does not say. Then nothing is known about the way, and a
 /// caller must not take another interface instead. Go does (v1.106.8 `net/netns/netns_darwin.go:128-132`).
 ///
@@ -45,7 +48,7 @@ pub fn interface_of_route(to: SocketAddr, protocol: RouteProtocol) -> io::Result
     let (domain, request) = {
         let _ = protocol;
         let process = std::process::id();
-        (libc::AF_ROUTE, routing::request(to.ip(), process, sequence))
+        (libc::AF_ROUTE, routing::request(to, process, sequence))
     };
     // Protocol 0 is `NETLINK_ROUTE` on Linux, and every address family on macOS.
     let mut socket = Socket::new(Domain::from(domain), Type::RAW, Some(Protocol::from(0)))?;
@@ -90,6 +93,15 @@ pub fn interface_of_route(to: SocketAddr, protocol: RouteProtocol) -> io::Result
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
+    }
+}
+
+/// The interface that a link-local address names. The same address can be on every network. 0 if `to` is
+/// another address, or names none.
+fn scope(to: SocketAddr) -> u32 {
+    match to {
+        SocketAddr::V6(to) if to.ip().is_unicast_link_local() => to.scope_id(),
+        _ => 0,
     }
 }
 
@@ -142,6 +154,7 @@ mod netlink {
             RouteProtocol::Tcp => 6,
             RouteProtocol::Udp => 17,
         };
+        let scope = scope(to);
         let mut message = vec![0; ROUTE];
         put(&mut message, 4, &RTM_GETROUTE.to_ne_bytes());
         put(&mut message, 6, &NLM_F_REQUEST.to_ne_bytes());
@@ -153,7 +166,11 @@ mod netlink {
             // Linux before 4.19 does not know these two, and does not look at them.
             (RTA_IP_PROTO, &[protocol]),
             (RTA_DPORT, &to.port().to_be_bytes()),
+            (RTA_OIF, &scope.to_ne_bytes()),
         ] {
+            if kind == RTA_OIF && scope == 0 {
+                continue;
+            }
             message.extend((4 + value.len() as u16).to_ne_bytes());
             message.extend(kind.to_ne_bytes());
             message.extend(value);
@@ -224,9 +241,10 @@ mod routing {
     /// sequence number 20, error 24.
     const HEADER: usize = 92;
 
-    pub(super) fn request(to: IpAddr, process: u32, sequence: u32) -> Vec<u8> {
-        // `sockaddr_in` and `sockaddr_in6`: length, family, and the address after the port and the flow.
-        let address = match to {
+    pub(super) fn request(to: SocketAddr, process: u32, sequence: u32) -> Vec<u8> {
+        // `sockaddr_in` and `sockaddr_in6`: length, family, the address after the port and the flow, and the
+        // scope id.
+        let address = match to.ip() {
             IpAddr::V4(ip) => {
                 let mut address = vec![0; 16];
                 put(&mut address, 0, &[16, 2]);
@@ -237,6 +255,7 @@ mod routing {
                 let mut address = vec![0; 28];
                 put(&mut address, 0, &[28, 30]);
                 put(&mut address, 8, &ip.octets());
+                put(&mut address, 24, &scope(to).to_ne_bytes());
                 address
             }
         };
@@ -294,8 +313,11 @@ mod tests {
     const V4: &str = "192.0.2.53:53";
     const V6: &str = "[2001:db8::53]:443";
 
+    const LINK_LOCAL: &str = "[fe80::53%3]:53";
+
     /// The bytes of the requests, so that no mark, source address or interface can come in unseen. With one
-    /// of them, the answer would be about other packets than those of the socket.
+    /// of them, the answer would be about other packets than those of the socket. Only a link-local address
+    /// names an interface.
     #[test]
     #[cfg(target_endian = "little")]
     fn a_request_has_only_the_destination_the_protocol_and_the_port() {
@@ -316,14 +338,14 @@ mod tests {
         expected.extend([6, 0, 29, 0, 1, 187, 0, 0]);
         assert_eq!(v6, expected);
 
-        let v4 = routing::request("192.0.2.53".parse().unwrap(), 9, 7);
+        let v4 = routing::request(V4.parse().unwrap(), 9, 7);
         let mut expected = vec![108, 0, 5, 4, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
         expected.extend([9, 0, 0, 0, 7, 0, 0, 0]);
         expected.resize(92, 0);
         expected.extend([16, 2, 0, 0, 192, 0, 2, 53, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(v4, expected);
 
-        let v6 = routing::request("2001:db8::53".parse().unwrap(), 9, 7);
+        let v6 = routing::request(V6.parse().unwrap(), 9, 7);
         assert_eq!((v6[0], v6.len()), (120, 120));
         assert_eq!(v6[92..100], [28, 30, 0, 0, 0, 0, 0, 0]);
         assert_eq!(v6[100..104], [0x20, 1, 0xd, 0xb8]);
@@ -331,6 +353,37 @@ mod tests {
             v6[104..],
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53, 0, 0, 0, 0]
         );
+
+        let scoped = netlink::request(LINK_LOCAL.parse().unwrap(), RouteProtocol::Udp, 7);
+        let mut expected = vec![72, 0, 0, 0, 26, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend([10, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend([20, 0, 1, 0, 0xfe, 0x80, 0, 0]);
+        expected.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53]);
+        expected.extend([5, 0, 27, 0, 17, 0, 0, 0]);
+        expected.extend([6, 0, 29, 0, 0, 53, 0, 0]);
+        expected.extend([8, 0, 4, 0, 3, 0, 0, 0]);
+        assert_eq!(scoped, expected);
+
+        let scoped = routing::request(LINK_LOCAL.parse().unwrap(), 9, 7);
+        assert_eq!(scoped[92..102], [28, 30, 0, 0, 0, 0, 0, 0, 0xfe, 0x80]);
+        assert_eq!(scoped[112..], [0, 0, 0, 0x53, 3, 0, 0, 0]);
+
+        // The number on another address, and none on a link-local one.
+        for (with, without) in [
+            ("[2001:db8::53%3]:443", V6),
+            ("[ff02::fb%3]:53", "[ff02::fb]:53"),
+            ("[fe80::53%0]:53", "[fe80::53]:53"),
+        ] {
+            let [with, without] = [with, without].map(|to| to.parse().unwrap());
+            let netlink = |to| netlink::request(to, RouteProtocol::Tcp, 7);
+            assert_eq!(netlink(with), netlink(without), "{with}");
+            assert_eq!(netlink(with).len(), 64, "{with}");
+            assert_eq!(
+                routing::request(with, 9, 7),
+                routing::request(without, 9, 7),
+                "{with}"
+            );
+        }
     }
 
     /// The index, `Err` with the error, or `None` if it is not the answer.
@@ -487,6 +540,10 @@ mod tests {
         // A host can have no IPv6.
         if std::net::UdpSocket::bind("[::1]:0").is_ok() {
             servers.push("[::1]:53".parse().unwrap());
+            // Without the number, there is no route to it or one out of another interface.
+            if cfg!(target_os = "macos") {
+                servers.push(format!("[fe80::1%{index}]:53").parse().unwrap());
+            }
         }
         // Some at the same time: each gets its own answer, also on macOS, where every socket gets all. Not
         // more of them: `route get` of another program waits for ever if so many answers push out its own.

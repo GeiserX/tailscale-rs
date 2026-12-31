@@ -925,6 +925,19 @@ mod tests {
                     }
                 }
             }
+
+            // The same link-local address on two networks: the scope id names the one that is meant.
+            for dev in ["lan0", "lan1"] {
+                let link = sh(&format!("ip -o link show {dev}"));
+                let index: u32 = link.split(':').next().unwrap().parse().unwrap();
+                let to = format!("[fe80::53%{index}]:53").parse().unwrap();
+                for protocol in [RouteProtocol::Udp, RouteProtocol::Tcp] {
+                    let found = ts_netns::interface_of_route(to, protocol);
+                    if !matches!(found, Ok(found) if found.get() == index) {
+                        wrong.push(format!("{to} on {dev}, {protocol:?}: {found:?}"));
+                    }
+                }
+            }
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
