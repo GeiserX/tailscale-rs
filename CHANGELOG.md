@@ -78,6 +78,17 @@ Record breaking or significant changes here. All dates are UTC.
 ## [0.74.0](https://github.com/GeiserX/tailscale-rs/compare/v0.73.0...v0.74.0) (2026-12-31)
 
 
+### Before you upgrade
+
+These changes can affect code or a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscale-rs/blob/v0.74.0/UPGRADING.md#0740) has all the details.
+
+- `Config` has the new fields `tailnet`, `program` and `cert_dir`. Code that names all fields of `Config` no longer compiles. Add `..Default::default()` there.
+- A program that sets `auto_update_apply` must also set `ProgramInfo::can_update` in `Config::program`. Otherwise control no longer hears that the node allows updates. Set it only if your program can update itself.
+- If your program gets TLS certificates, set `Config::cert_dir` to a folder that stays. Without it, each new start that needs a certificate still orders a new one. Let's Encrypt gives 5 per 7 days for the same names. `tsnet::Server` sets the folder itself. The C library, the Python `Device` and Elixir have no option for it yet. Private keys of old names stay in the folder.
+- The node now tells the control server more about itself, for example its exit node and whether it refuses incoming connections. On Linux it reports the device model and whether the host runs a desktop. Go's client sends the same facts.
+- On Linux, a registration or logout now runs `loginctl` for at most 100 ms. If the firmware looks like a virtual machine of Azure or an old one of Google, it also asks the metadata server of the cloud at `169.254.169.254`.
+- On Linux, with the firewall rules of the node, its UDP port is now reachable from `100.64.0.0/10` outside the tunnel. Before, these rules refused a peer that has such an address from its provider.
+
 ### Features
 
 * **control:** let a program say which tailnet its node may join ([b345fe7](https://github.com/GeiserX/tailscale-rs/commit/b345fe7f8f775afe576f872e7d457a7611cff452))
