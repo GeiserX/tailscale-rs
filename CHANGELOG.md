@@ -75,6 +75,34 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.74.0](https://github.com/GeiserX/tailscale-rs/compare/v0.73.0...v0.74.0) (2026-12-31)
+
+
+### Features
+
+* **control:** let a program say which tailnet its node may join ([b345fe7](https://github.com/GeiserX/tailscale-rs/commit/b345fe7f8f775afe576f872e7d457a7611cff452))
+* **control:** report to control that a node blocks incoming connections ([6fb42ae](https://github.com/GeiserX/tailscale-rs/commit/6fb42aed619f6377a190e7eb077cdc0c5ce31c9d))
+* **control:** show the admin what kind of host a node runs on ([3ef108e](https://github.com/GeiserX/tailscale-rs/commit/3ef108edd3ea29b695892055bf0ed7269d16ad39))
+* **control:** tell control what the program can do and how it runs ([083949b](https://github.com/GeiserX/tailscale-rs/commit/083949bca6f8f7d9e5fcbe73fac7b5c2f3f43fcf))
+* **control:** tell control when the host refuses the network settings of the node ([d892e51](https://github.com/GeiserX/tailscale-rs/commit/d892e51cfeb3df79c786f4185928a0eaf1d1cd1d))
+* **control:** tell control which exit node the node uses ([056a455](https://github.com/GeiserX/tailscale-rs/commit/056a45536100bc4d6ad66908fe580d3864d600bb))
+* **tls:** keep certificates and the ACME account key on disk ([6bdc70f](https://github.com/GeiserX/tailscale-rs/commit/6bdc70ff82ffc3b58d2d2f5fb18264657c003d10))
+
+
+### Bug Fixes
+
+* **acme:** use the account key that Go stored, and never replace another one ([7d7bdd5](https://github.com/GeiserX/tailscale-rs/commit/7d7bdd55c7edf69c725993f62cd447feb5ad8990))
+* **control,runtime:** skip auto:any exit-node placeholder and drop stale cached resolutions ([57243e3](https://github.com/GeiserX/tailscale-rs/commit/57243e3de25e3a66b60076dd7b8d030b59623352))
+* **control:** drain loginctl stdout within budget and keep vendor release IDs ([a27d9d5](https://github.com/GeiserX/tailscale-rs/commit/a27d9d5dd04dda4e1e22358c235c9c0605abdac9))
+* **control:** keep a rate limit on the nonce at the end of an order ([fb89ae2](https://github.com/GeiserX/tailscale-rs/commit/fb89ae2be07b3c7024ac9e526f6246bb74d602df))
+* **linux:** do not take an iptables that hangs for a missing one ([529f6e8](https://github.com/GeiserX/tailscale-rs/commit/529f6e854407053d7f0ce73e45532ee7f6e7c035))
+* **linux:** let peers with a CGNAT address reach the UDP port of the node ([ba34b81](https://github.com/GeiserX/tailscale-rs/commit/ba34b81aa63ba201fe2563c48db02ad6af71cdbd))
+* **runtime:** keep reported exit-node ID when host refuses a new selection ([e7c231f](https://github.com/GeiserX/tailscale-rs/commit/e7c231f750f00ecd623567afee2d402c3892caef))
+* **runtime:** send control the right exit node ID after a repeated choice ([59a85da](https://github.com/GeiserX/tailscale-rs/commit/59a85da81820ce38a9c01631d4e1c8e5d90186a3))
+* **runtime:** take the certificate names from the restored network map ([ead2736](https://github.com/GeiserX/tailscale-rs/commit/ead2736e8bf8b4413769461a33aeefca1cc89933))
+* **tls:** order a new certificate if the stored one ends before it begins ([8fc9f46](https://github.com/GeiserX/tailscale-rs/commit/8fc9f465677f07ad372862a8f6bd0f664278a059))
+* **tls:** use the certificate folder in a node that is started ([952a81b](https://github.com/GeiserX/tailscale-rs/commit/952a81bf302b00e2eb766d44048990c1600d2e99))
+
 ## [0.73.0](https://github.com/GeiserX/tailscale-rs/compare/v0.72.1...v0.73.0) (2026-12-30)
 
 

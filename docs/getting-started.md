@@ -25,7 +25,7 @@ This writes the current versions into your `Cargo.toml`. You can also write the 
 ```toml
 [dependencies]
 # Published as `geiserx_tailscale`; imported as `tailscale`.
-tailscale = { package = "geiserx_tailscale", version = "0.73.0" }
+tailscale = { package = "geiserx_tailscale", version = "0.74.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -90,7 +90,7 @@ typed returns — so you get Go's lifecycle *shape* without giving up Rust's typ
 
 ```toml
 [dependencies]
-tailscale = { package = "geiserx_tailscale", version = "0.73.0", features = ["tsnet"] }
+tailscale = { package = "geiserx_tailscale", version = "0.74.0", features = ["tsnet"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
