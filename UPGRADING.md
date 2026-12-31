@@ -3,6 +3,35 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.75.0
+
+Your code does not have to change for this version.
+
+### What a node does differently
+
+- With the `acme` feature, a node asks the certificate authority (CA) when to renew a certificate. It renews
+  at a random time in the window that the CA names. Without an answer, it renews after two thirds of the
+  lifetime, as before. If you have your own `CertIssuer`, it works as before. To use the times of the CA
+  there, implement the new methods `renew` and `renewal_info`.
+- This is about an exit node with LAN access. The node asks a DNS server on the local network only through the
+  interface and from the address that the host uses for it. If the routes lead there through another
+  interface, the node does not ask the server. It also does not ask if two interfaces in the subnet of the
+  server have that address. [docs/caveats.md](docs/caveats.md) names the exceptions.
+
+### Linux without policy routing
+
+This is about a node in TUN mode on a persistent TUN interface.
+
+- The node now marks its routes in the table `main` with the protocol number 82. After a crash, the next
+  start takes over the routes with this number.
+- Version 0.74 and older set no number there. If such a version crashed, its routes stay. The first start
+  can log a warning for each one, with a command that removes only that route, if there is one.
+- If the crashed node used an exit node, the host has no network until you remove its routes. The start now
+  logs an error that names them.
+- Use a command from such a warning or error only before the node starts, or while it is stopped. Later it
+  can remove a route of the node.
+- The `ip` program of BusyBox does not show the number. With it, remove old routes by hand.
+
 ## 0.74.0
 
 ### What you change in your code

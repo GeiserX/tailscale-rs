@@ -78,6 +78,14 @@ Record breaking or significant changes here. All dates are UTC.
 ## [0.75.0](https://github.com/GeiserX/tailscale-rs/compare/v0.74.0...v0.75.0) (2026-12-31)
 
 
+### Before you upgrade
+
+Your code does not have to change for this version. These changes can affect a node that works today. [UPGRADING.md](https://github.com/GeiserX/tailscale-rs/blob/v0.75.0/UPGRADING.md#0750) has the details.
+
+- If your program gets TLS certificates, the node now asks the certificate authority (CA) when to renew one. It can renew earlier than before, for example if the CA must revoke the certificate.
+- This is about an exit node with LAN access. The node now asks a DNS server on the local network only through the interface that the host uses for it. If the routes of the host lead to the server through another interface, the node does not ask it.
+- On a Linux kernel without policy routing, look for old routes if version 0.74 or older crashed there in TUN mode. The first start can log a warning for each one that is left. Use a command from such a warning only before the node starts, or while it is stopped.
+
 ### Features
 
 * **tls:** renew a certificate when the CA says so ([cd9dbf1](https://github.com/GeiserX/tailscale-rs/commit/cd9dbf1ab0f698e63294e8cb86e3fd731a3a7a52))
