@@ -608,6 +608,7 @@ async fn resolve(
                     server: Server::HostResolver,
                     to: DialTarget {
                         addr: upstream,
+                        // Also with an exit node: the host reaches its own resolver by its own routes.
                         transport: DialTransport::Host,
                     },
                 };

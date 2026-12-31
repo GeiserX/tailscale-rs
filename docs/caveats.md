@@ -159,12 +159,18 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   server on the local network is asked directly while an exit node is in use and LAN access is on. In
   netstack mode that is so only if the exit node does not carry IPv6.
 - **DNS servers on the local network.** With an exit node in use and LAN access on, the host asks a DNS
-  server outside the tunnel only while the address is in a subnet of one of its interfaces. The node
-  checks that before it connects, and again before it sends the question over TCP. The check looks only
-  at the addresses. It does not identify the network. If the host changes to another network that has
-  the same subnet, questions go to that address on the new network, and so can a question that still
-  waits for its TCP retry. A moment also remains between the check and the sending, and a question can
-  go out on another network in that moment. This is so for IPv4 too.
+  server outside the tunnel only on the network that it is on now. The question has the address that the
+  host uses for the server, and leaves by the interface with that address. The interface must be in the
+  subnet of the server. If the routes of the host lead to the server out of another interface, the node
+  does not ask it. A route into the tunnel, for example to a subnet router for the same range, still
+  works. Go follows the routes of the host. The node looks right before it sends whether the host is still
+  on that network. If the host changes to another one after that, one question can still go out there. If
+  the new network has the same subnet and gives the host the same address on the same interface, the node
+  cannot tell the two apart.
+  If the host reaches a server in this subnet through a gateway on the same interface, over a more exact
+  route, the question goes directly to the server over IPv4. The server may not answer then.
+  A node without root rights on Linux before 5.7 cannot hold a socket to an interface. Its question still
+  has the address of the host and uses no gateway over IPv4, and the node still looks before it sends.
 
 ### Answering DNS for nodes that use this one as an exit node
 

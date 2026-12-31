@@ -104,7 +104,7 @@ use crate::{
     Error,
     dns_forward_encrypted::DialTransport,
     env::Env,
-    overlay_dialer::OverlayDialer,
+    overlay_dialer::{OverlayDialer, OverlayStream, any_port},
     peer_tracker::{MapInstalled, PeerDb, PeerState},
 };
 
@@ -1810,9 +1810,9 @@ pub(crate) fn is_soft_error(msg: &[u8]) -> bool {
 /// Anti-leak: forwarding goes through the overlay netstack `channel` (a fresh `0.0.0.0:0` overlay
 /// UDP socket per query, and — whenever the TCP hop runs — a fresh `0.0.0.0:0` overlay TCP
 /// connection to the same resolver). A host socket carries it only for `via`
-/// [`DialTransport::Host`], which is a resolver on an attached subnet that the user kept reachable
-/// past the exit node. Otherwise the real origin IP can't leak to the
-/// resolver, and split-DNS upstreams reachable only over the tailnet/subnet-router work. Each
+/// [`DialTransport::Lan`], a resolver on an attached subnet that the user kept reachable past the exit
+/// node, and [`DialTransport::Host`], one of the host's own without an exit node. Otherwise the real
+/// origin IP can't leak to the resolver, and split-DNS upstreams reachable only over the tailnet/subnet-router work. Each
 /// upstream is bounded by [`UPSTREAM_TIMEOUT`] per hop. `client` names the transport the *client* we
 /// answer used, not the one we fetched over — it sets how long the UDP hop runs alone before TCP
 /// joins it ([`UDP_RACE_TIMEOUT`]) as well as how the answer is capped; `retry` says whether the
@@ -2240,8 +2240,15 @@ async fn ask_upstream_udp(
     upstream: SocketAddr,
     query: &[u8],
 ) -> Option<(SocketAddr, Vec<u8>)> {
-    if via == DialTransport::Host {
-        return timeout(UPSTREAM_TIMEOUT, ask_host_udp(upstream, query))
+    if via.is_outside() {
+        let ask = async {
+            if via == DialTransport::Lan {
+                return crate::lan_dns::udp_exchange(channel, upstream, query).await;
+            }
+            let socket = tokio::net::UdpSocket::bind(any_port(upstream)).await?;
+            exchange(&socket, upstream, query).await
+        };
+        return timeout(UPSTREAM_TIMEOUT, ask)
             .await
             .ok()?
             .inspect_err(|e| tracing::warn!(error = %e, %upstream, "local dns upstream failed"))
@@ -2261,16 +2268,12 @@ async fn ask_upstream_udp(
     }
 }
 
-/// The UDP hop to a resolver on an attached subnet, over a host socket.
-async fn ask_host_udp(
+/// Send `query` over a host socket, and give the first datagram that comes back.
+pub(crate) async fn exchange(
+    socket: &tokio::net::UdpSocket,
     upstream: SocketAddr,
     query: &[u8],
 ) -> std::io::Result<(SocketAddr, Vec<u8>)> {
-    let local: IpAddr = match upstream {
-        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let socket = tokio::net::UdpSocket::bind((local, 0)).await?;
     socket.send_to(query, upstream).await?;
     // One byte more than is relayed, so that a longer answer shows (Go's `maxResponseBytes+1`).
     let mut resp = vec![0; MAX_UPSTREAM_RESPONSE + 1];
@@ -2299,7 +2302,7 @@ async fn ask_upstream_tcp(
     allowed: &impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let exchange = async {
-        if via == DialTransport::Host {
+        if via.is_outside() {
             let check = || match allowed() {
                 true => Ok(()),
                 false => Err(std::io::Error::other(
@@ -2307,7 +2310,11 @@ async fn ask_upstream_tcp(
                 )),
             };
             check()?;
-            let mut stream = tokio::net::TcpStream::connect(upstream).await?;
+            let mut stream: Box<dyn OverlayStream> = if via == DialTransport::Lan {
+                crate::lan_dns::tcp_connect(Some(channel), upstream).await?
+            } else {
+                Box::new(tokio::net::TcpStream::connect(upstream).await?)
+            };
             check()?;
             return tcp_exchange(&mut stream, query).await;
         }
@@ -8612,7 +8619,7 @@ mod tests {
             let (scheduled, _) = plan_scheduled_upstreams(Some(view), &[public]);
             scheduled.iter().any(|entry| {
                 matches!(&entry.target, UpstreamTarget::Encrypted(up)
-                    if up.dial_addrs.iter().any(|to| to.transport == DialTransport::Host))
+                    if up.dial_addrs.iter().any(|to| to.transport.is_outside()))
             })
         };
 

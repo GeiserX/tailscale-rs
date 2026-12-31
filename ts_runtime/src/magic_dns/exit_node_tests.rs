@@ -332,16 +332,16 @@ async fn marked_resolvers_out_of_reach_are_not_replaced_by_the_proxy() {
 /// (`cmd/tailscaled/tailscaled.go:771-776`, `tsnet/tsnet.go:967-971`).
 #[tokio::test]
 async fn a_resolver_on_the_local_network_is_reached_by_the_longest_prefix() {
-    use DialTransport::{Host, Overlay};
+    use DialTransport::{Lan, Overlay};
     for (exit_routes, router_routes, tun, expected) in [
-        (&["0.0.0.0/0"][..], &[][..], true, Host),
-        (&["0.0.0.0/0"], &["127.0.0.0/8"], true, Host),
+        (&["0.0.0.0/0"][..], &[][..], true, Lan),
+        (&["0.0.0.0/0"], &["127.0.0.0/8"], true, Lan),
         (&["0.0.0.0/0"], &["127.0.0.0/24"], true, Overlay),
         (&["0.0.0.0/0"], &["127.0.0.53/32"], true, Overlay),
-        (&[], &[], true, Host),
+        (&[], &[], true, Lan),
         (&["0.0.0.0/0"], &[], false, Overlay),
         (&[], &["127.0.0.0/8"], false, Overlay),
-        (&[], &[], false, Host),
+        (&[], &[], false, Lan),
     ] {
         let mut rig = Rig::new(selector("exit"), vec![https(LAN)]);
         rig.tun = tun;
@@ -411,7 +411,11 @@ async fn a_new_overlay_route_ends_a_query_planned_for_the_host() {
             let rig = Rig::new(before, vec![resolver]);
             let view = rig.publish(std::slice::from_ref(&exit));
             let (_, scheduled) = plan(&view, "example.com");
-            assert_eq!(transports(&scheduled), [DialTransport::Host]);
+            let transport = match selected_before {
+                true => DialTransport::Lan,
+                false => DialTransport::Host,
+            };
+            assert_eq!(transports(&scheduled), [transport]);
 
             let mut asking = std::pin::pin!(rig.send(&view, &scheduled, &ask));
             let mut connection = None;
@@ -644,7 +648,7 @@ async fn a_query_ends_when_packets_go_to_another_peer_than_its_plan_says() {
 #[tokio::test]
 async fn a_query_that_no_peer_carries_does_not_wait_for_routes() {
     for (ip, transport) in [
-        ("127.0.0.53", DialTransport::Host),
+        ("127.0.0.53", DialTransport::Lan),
         ("100.64.0.1", DialTransport::Overlay),
     ] {
         let addr = format!("{ip}:53").parse().unwrap();
@@ -866,7 +870,7 @@ async fn a_doh_service_that_the_dns_settings_replace_on_its_address_is_not_asked
     let mut rig = Rig::new(selector("gone"), vec![https(&addr.to_string())]);
     let view = rig.publish(&[]);
     let (_, scheduled) = plan(&view, "example.com");
-    assert_eq!(transports(&scheduled), [DialTransport::Host]);
+    assert_eq!(transports(&scheduled), [DialTransport::Lan]);
     let ResolverTransport::Doh { url, .. } = &mut rig.cfg.resolvers[0].transport else {
         unreachable!("planned as DoH");
     };

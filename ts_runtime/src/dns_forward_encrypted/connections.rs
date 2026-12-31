@@ -392,6 +392,37 @@ mod tests {
         assert_eq!(lock(&connections.0.servers).len(), 1);
     }
 
+    /// A connection that was opened without an exit node has the mark that leads around one. After the user
+    /// selects one, with LAN access, no question uses it.
+    #[test]
+    fn a_connection_to_a_lan_server_ends_with_the_choice_of_an_exit_node() {
+        let resolver = ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Doh {
+                url: "https://192.0.2.53/dns-query".to_owned(),
+                bootstrap_resolution: Vec::new(),
+            },
+            use_with_exit_node: false,
+        };
+        let (select, exit_node) = watch::channel(None);
+        let view = DnsView {
+            tun: true,
+            live_exit_node: Some(exit_node),
+            exit_node_allow_lan_access: true,
+            attached_subnets: Some(Arc::new(Mutex::new(vec!["192.0.2.0/24".parse().unwrap()]))),
+            ..DnsView::default()
+        };
+        let connections = Connections::default();
+        let server = || {
+            let up = super::super::resolve_encrypted_upstream(Some(&view), &resolver).unwrap();
+            connections.server(&view, &up)
+        };
+        let before = server();
+        assert!(Arc::ptr_eq(&before, &server()));
+        let id = ts_control::StableNodeId("exit".into());
+        select.send_replace(Some(ts_control::ExitNodeSelector::StableId(id)));
+        assert!(!Arc::ptr_eq(&before, &server()));
+    }
+
     /// Names can lead to any number of servers. The one that is idle for the longest makes room, and one
     /// with a query does not.
     #[tokio::test(start_paused = true)]
