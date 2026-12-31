@@ -1850,8 +1850,9 @@ impl Server {
     /// `min_validity` left, or renews synchronously otherwise (see [`Device::cert_pair`]). The
     /// second tuple element is **secret key material** — persist it to a `0600` file and never log
     /// it. Fail-closed and ring-only, like [`Server::listen_tls`]. Unlike that call, and like Go's
-    /// `CertPair`, it does not wait for the node: call [`Server::up`] first, or it fails with
-    /// [`ts_control::CertError::NoNetmap`].
+    /// `CertPair`, it does not wait for the node: call [`Server::up`] first. Before the first network map
+    /// it fails with [`ts_control::CertError::NoNetmap`], unless the stored map of the last run has the name
+    /// and the state directory has a certificate for it.
     #[cfg(feature = "acme")]
     pub async fn cert_pair(
         &self,
@@ -1873,9 +1874,10 @@ impl Server {
     ///
     /// A thin delegation to [`Device::cert_domains`](crate::Device::cert_domains): the `CertDomains`
     /// control pushed in the netmap DNS config — the names to request a cert for via
-    /// [`Server::listen_tls`] (or, with `acme`, `cert_pair`). Empty before the first netmap, or when
-    /// control granted none (Go returns a clone of `nm.DNS.CertDomains`). Unlike the cert-*issuance*
-    /// calls this only reads netmap state, so it returns the unified lifecycle [`Error`].
+    /// [`Server::listen_tls`] (or, with `acme`, `cert_pair`). Empty before control has sent the first netmap of
+    /// this run, also if one is stored, or when control granted none (Go returns a clone of
+    /// `nm.DNS.CertDomains`). Unlike the cert-*issuance* calls this only reads netmap state, so it returns the
+    /// unified lifecycle [`Error`].
     pub async fn cert_domains(&self) -> Result<Vec<String>, Error> {
         Ok(self.started().await?.cert_domains().await?)
     }
@@ -3744,10 +3746,7 @@ mod tests {
              the attribute"
         );
         assert_eq!(cfg.cert_dir, Some(dir.join(CERT_DIR)));
-        assert!(
-            !dir.join(CERT_DIR).exists(),
-            "made with the first certificate"
-        );
+        assert!(!dir.join(CERT_DIR).exists(), "made with the first order");
 
         let cfg = Server::new().build_config().await.unwrap();
         assert_eq!(cfg.cert_dir, None);
@@ -4878,7 +4877,9 @@ mod key_commit_tests {
         let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(dir));
         let frame = r#"{
             "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                     "Name": "self.example.ts.net.",
                      "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null}},
+            "DNSConfig": {"CertDomains": ["self.example.ts.net"]},
             "Peers": [{"ID": 2, "StableID": "peer-2", "Name": "peer-2.example.ts.net.",
                        "Addresses": ["100.64.0.2/32"],
                        "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
@@ -5238,6 +5239,31 @@ mod key_commit_tests {
                 assert_eq!(forced(&srv), restored, "dir");
                 assert!(srv.close(Some(Duration::from_secs(10))).await);
             }
+        }
+
+        /// A server with nothing but its directory gives out the certificate that is stored in `certs`, before
+        /// control answers.
+        #[cfg(feature = "acme")]
+        async fn a_server_gives_out_a_certificate_of_its_directory(dir: &std::path::Path) {
+            const NAME: &str = "self.example.ts.net";
+            let dir = &dir.join("certificates");
+            let server = || {
+                let mut srv = offline(&Arc::new(RecordingStore::default()), dir);
+                srv.store = None;
+                srv
+            };
+            let boot = server().build_config().await.unwrap().key_state;
+            write_cache(&dir.join(NETMAP_CACHE_DIR), boot.node_key.public_key()).await;
+            let cert = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
+            let (chain, key) = (cert.cert.pem(), cert.key_pair.serialize_pem());
+            std::fs::create_dir_all(dir.join(CERT_DIR)).unwrap();
+            let file = dir.join(CERT_DIR).join(format!("{NAME}.pem"));
+            std::fs::write(file, format!("{key}{chain}")).unwrap();
+
+            let srv = server();
+            let pair = srv.cert_pair(NAME, None).await;
+            assert_eq!(pair.expect("the stored certificate").0, chain);
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
         }
 
         /// The update-check preference starts from the configuration and changes on a live device.
@@ -5911,6 +5937,8 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     #[cfg(feature = "tun")]
                     listen_funnel_needs_the_peerapi(&dir).await;
                     listen_funnel_respects_serve_config_port_and_runs_multiple_ports(&dir).await;
+                    #[cfg(feature = "acme")]
+                    a_server_gives_out_a_certificate_of_its_directory(&dir).await;
                     the_update_check_preference_can_change(&dir).await;
                     #[cfg(feature = "ssh")]
                     a_running_ssh_server_advertises_its_host_keys(&dir).await;

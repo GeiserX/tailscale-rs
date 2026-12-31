@@ -2100,6 +2100,108 @@ mod replay {
         assert!(why.contains("account key"), "{why}");
     }
 
+    /// A runtime that gets only `cert_dir` keeps its certificates and its account key there. The test sets no
+    /// cache of its own, as that would hide a runtime that forgets the folder.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn a_runtime_uses_its_certificate_folder() {
+        const NAME: &str = "self.example.ts.net";
+        const DNS: &str = r#""DNSConfig": { "CertDomains": ["self.example.ts.net"] },"#;
+        let certs = std::env::temp_dir().join(format!("ts-runtime-certs-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&certs));
+        std::fs::create_dir_all(&certs).unwrap();
+        let cert = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
+        let (chain, key) = (cert.cert.pem(), cert.key_pair.serialize_pem());
+        std::fs::write(certs.join(format!("{NAME}.pem")), format!("{key}{chain}")).unwrap();
+
+        // Control takes the connection and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keys = ts_keys::NodeState::generate();
+        let expiry = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+        let node = self_json(&expiry, keys.node_keys.public);
+        let maps = cache_with("runtime-certs", &format!("{node} {DNS}"), PEER);
+        let config = ts_control::Config {
+            server_url: format!("http://{}", silent.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            netmap_cache_dir: Some(maps.clone()),
+            cert_dir: Some(certs.clone()),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = crate::Runtime::spawn(config, None, keys).await.unwrap();
+        let pair = runtime.cert_pair(NAME.to_owned(), None).await;
+        let account = runtime.cert_cache.account_key().await.map(drop);
+        let stopped = runtime
+            .graceful_shutdown(Some(Duration::from_secs(10)))
+            .await;
+        let stored = certs.join("acme-account.key.pem").is_file();
+        std::fs::remove_dir_all(&certs).unwrap();
+        std::fs::remove_dir_all(&maps).ok();
+
+        assert_eq!(pair.expect("the stored certificate").0, chain);
+        account.unwrap();
+        assert!(stored, "the account key is in the folder");
+        assert!(stopped);
+    }
+
+    /// A name that the stored map does not have can be new. So the answer is final only once control has
+    /// sent a map, for each of the three requests.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn a_name_that_the_stored_map_lacks_is_refused_only_by_control() {
+        use ts_control::CertError;
+
+        use crate::control_runner::{GetCertPair, GetCertificate, ListenTlsResolver};
+
+        const DNS: &str = r#""DNSConfig": { "CertDomains": ["self.example.ts.net"] },"#;
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                let node = self_json(&rfc3339(3600), key);
+                cache_with("new-name", &format!("{node} {DNS}"), PEER)
+            })),
+            ..Setup::default()
+        })
+        .await;
+        for live in [false, true] {
+            if live {
+                rig.names(E0, &["self.example.ts.net"]).await;
+            }
+            for name in ["new.example.ts.net", "*.self.example.ts.net"] {
+                let (n, min_validity) = (|| name.to_owned(), None);
+                let asked = [
+                    rig.runner
+                        .ask(GetCertificate { name: n() })
+                        .await
+                        .map(drop)
+                        .map_err(crate::flatten_cert_send_err),
+                    rig.runner
+                        .ask(ListenTlsResolver { name: n() })
+                        .await
+                        .map(drop)
+                        .map_err(crate::flatten_cert_send_err),
+                    rig.runner
+                        .ask(GetCertPair {
+                            name: n(),
+                            min_validity,
+                        })
+                        .await
+                        .map(drop)
+                        .map_err(crate::flatten_cert_send_err),
+                ];
+                for (i, answer) in asked.into_iter().enumerate() {
+                    let right = match &answer {
+                        Err(CertError::NoNetmap) => !live,
+                        Err(CertError::NotCertDomain(_)) => live,
+                        _ => false,
+                    };
+                    assert!(right, "{name}, request {i}, live {live}: {answer:?}");
+                }
+            }
+        }
+    }
+
     /// A wall clock the test sets. It counts how often it is read, which the renewal loop does on each
     /// pass.
     #[cfg(feature = "acme")]

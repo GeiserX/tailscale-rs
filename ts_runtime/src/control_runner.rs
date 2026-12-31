@@ -299,17 +299,7 @@ impl kameo::Actor for ControlRunner {
         // client so c2n `GET /tls-cert-status` reads the same cache that certificate issuance and
         // background renewal populate (Go `feature/acme/c2n.go:28-83`).
         #[cfg(feature = "acme")]
-        let cert_cache = params
-            .config
-            .cert_cache
-            .get_or_insert_with(|| {
-                let cache = ts_control::CertCache::new();
-                Arc::new(match &params.config.cert_dir {
-                    Some(dir) => cache.with_dir(dir),
-                    None => cache,
-                })
-            })
-            .clone();
+        let cert_cache = params.config.shared_cert_cache();
         // The Tailnet-Lock chain is opened and verified on its own, before the cached netmap is
         // replayed and before control answers, as Go opens a profile's authority apart from its
         // netmap cache: a verified chain enforces from the first netmap on, cached or live, even
@@ -1983,11 +1973,8 @@ mod msg_impl {
                     scope: self.cert_scope.subscribe(),
                 };
                 self.spawn_request(replier, async move {
-                    issuer.check_netmap()?;
-                    cache
-                        .get_or_issue(&name, None, &issuer)
-                        .await
-                        .map(|bundle| (*bundle.certified).clone())
+                    let bundle = issuer.get_or_issue(&cache, &name, None).await?;
+                    Ok((*bundle.certified).clone())
                 });
             }
 
@@ -2020,8 +2007,7 @@ mod msg_impl {
                     scope: self.cert_scope.subscribe(),
                 };
                 self.spawn_request(replier, async move {
-                    issuer.check_netmap()?;
-                    cache.get_or_issue(&name, None, &issuer).await?;
+                    issuer.get_or_issue(&cache, &name, None).await?;
                     // The listener asks the issuer on each handshake whether the name is still ours.
                     cache.resolver_for(&name, Arc::new(issuer))
                 });
@@ -2058,11 +2044,8 @@ mod msg_impl {
                     scope: self.cert_scope.subscribe(),
                 };
                 self.spawn_request(replier, async move {
-                    issuer.check_netmap()?;
-                    cache
-                        .get_or_issue(&name, min_validity, &issuer)
-                        .await
-                        .map(|bundle| (bundle.cert_chain_pem, bundle.key_pem))
+                    let bundle = issuer.get_or_issue(&cache, &name, min_validity).await?;
+                    Ok((bundle.cert_chain_pem, bundle.key_pem))
                 });
             }
 
@@ -2183,6 +2166,26 @@ impl AcmeSetDnsIssuer {
             Ok(())
         } else {
             Err(ts_control::CertError::NoNetmap)
+        }
+    }
+
+    /// The certificate of `name` from `cache`, or a new one.
+    ///
+    /// A name that is not in the netmap of the last run can be new. So before control has answered, that
+    /// is [`NoNetmap`](ts_control::CertError::NoNetmap) and not the final answer.
+    async fn get_or_issue(
+        &self,
+        cache: &ts_control::CertCache,
+        name: &str,
+        min_validity: Option<core::time::Duration>,
+    ) -> Result<ts_control::CertBundle, ts_control::CertError> {
+        self.check_netmap()?;
+        let live = self.scope.borrow().live;
+        match cache.get_or_issue(name, min_validity, self).await {
+            Err(ts_control::CertError::NotCertDomain(_)) if !live => {
+                Err(ts_control::CertError::NoNetmap)
+            }
+            result => result,
         }
     }
 }

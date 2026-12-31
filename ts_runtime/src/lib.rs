@@ -505,11 +505,7 @@ impl Runtime {
         // The certificate cache the control runner issues into and c2n reads; held here too so
         // `cert_status` reads it without a round trip to the runner.
         #[cfg(feature = "acme")]
-        let cert_cache = Arc::clone(
-            config
-                .cert_cache
-                .get_or_insert_with(|| Arc::new(ts_control::CertCache::new())),
-        );
+        let cert_cache = config.shared_cert_cache();
         let opened = match freeze_profile_dir(&mut config) {
             Ok(()) => tka_chain::TkaChainStore::open(config.netmap_cache_dir.as_deref()).await,
             Err(source) => Err(tka_chain::LeaseError::Unavailable {

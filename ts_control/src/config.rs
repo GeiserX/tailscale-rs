@@ -478,10 +478,13 @@ pub struct Config {
     /// [5 per 7 days](https://letsencrypt.org/docs/rate-limits/) for the same names. The start that is over
     /// the limit gets none, for up to 34 hours.
     ///
-    /// The folder is made with the first certificate, mode `0700` on Unix. Each name has one file
-    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. Both
-    /// have mode `0600`. On Windows only the current user and Administrators can reach them. A file that
-    /// others can reach is made private and used. A link, or a file of another user, is an error, and no
+    /// The first order makes the folder, also if it fails, with mode `0700` on Unix. Each name has one file
+    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. An
+    /// account key that Go wrote there is used. If the file has another kind of key, it stays as it is, and
+    /// no certificate is ordered.
+    ///
+    /// The files have mode `0600`. On Windows only the current user and Administrators can reach them. A file
+    /// that others can reach is made private and used. A link, or a file of another user, is an error, and no
     /// certificate is ordered then.
     ///
     /// Nothing deletes these files. If the node gets another name, the private key of the old name stays on
@@ -991,6 +994,21 @@ pub trait LocalApi: Send + Sync {
 }
 
 impl Config {
+    /// The certificate cache of this node, in [`cert_cache`](Self::cert_cache). The first call makes it if there
+    /// is none, with the folder [`cert_dir`](Self::cert_dir) if that is set.
+    #[cfg(feature = "acme")]
+    pub fn shared_cert_cache(&mut self) -> std::sync::Arc<crate::CertCache> {
+        let dir = self.cert_dir.as_deref();
+        let new = || {
+            let cache = crate::CertCache::new();
+            std::sync::Arc::new(match dir {
+                Some(dir) => cache.with_dir(dir),
+                None => cache,
+            })
+        };
+        self.cert_cache.get_or_insert_with(new).clone()
+    }
+
     /// Validate this configuration before connecting to control.
     ///
     /// Rejects a [`server_url`](Self::server_url) that is not `http` or `https` with
