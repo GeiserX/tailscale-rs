@@ -149,7 +149,7 @@ jobs:
           }
           check 14 -p geiserx_ts_control --lib -- windows_cache_dir::tests
           check 10 -p geiserx_ts_control --lib -- netmap_cache::tests
-          check 7 -p geiserx_ts_control --features acme --lib -- cert_store::tests
+          check 9 -p geiserx_ts_control --features acme --lib -- cert_store::tests
           check 1 -p geiserx_ts_runtime --lib -- no_peer_is_trusted_from_a_folder_that_others_could_write
           check 10 -p geiserx_ts_runtime --lib -- tka_chain::tests
           check 5 -p geiserx_tailscale --lib -- state_file::tests

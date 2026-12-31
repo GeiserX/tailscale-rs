@@ -479,9 +479,11 @@ pub struct Config {
     /// the limit gets none, for up to 34 hours.
     ///
     /// The first order makes the folder, also if it fails, with mode `0700` on Unix. Each name has one file
-    /// `<name>.pem` with the private key and the chain, and `acme-account.key.pem` is the account key. An
-    /// account key that Go wrote there is used. If the file has another kind of key, it stays as it is, and
-    /// no certificate is ordered.
+    /// `<name>.pem` with the private key and the chain. For a wildcard it is `wildcard_.<name>.pem`.
+    ///
+    /// `acme-account.key.pem` is the account key. One that Go wrote there is used. If the file has another
+    /// kind of key, it stays as it is, and no certificate is ordered. If `NodeState::acme_account_key` has
+    /// an account key, that one is used, and this file is neither read nor written.
     ///
     /// The files have mode `0600`. On Windows only the current user and Administrators can reach them. A file
     /// that others can reach is made private and used. A link, or a file of another user, is an error, and no

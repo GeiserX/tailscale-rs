@@ -2820,6 +2820,24 @@ mod tests {
         );
     }
 
+    /// The certificates are in the default state directory too. The home directory here is a scratch folder.
+    #[tokio::test]
+    async fn the_default_state_dir_has_the_certificates() {
+        let home = scratch_dir("default-certs");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.to_str().unwrap();
+        let vars = [("HOME", path), ("AppData", path)];
+        let env = env_of(&vars);
+        let srv = Server::new();
+        let root = srv.state_root(&env).unwrap().unwrap();
+        assert!(root.starts_with(&home), "{root:?}");
+        crate::state_file::mk_state_dir(&root).unwrap();
+        let dest = srv.key_dest_in(Some(&root)).unwrap();
+        let built = srv.build_config_at_with_env(dest, Some(&root), &env).await;
+        assert_eq!(built.unwrap().0.cert_dir, Some(root.join(CERT_DIR)));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn explicit_state_ephemeral_nodes_and_stores_skip_the_default_dir() {
         let env = env_of(&[("HOME", "/home/u"), ("AppData", r"C:\x")]);
