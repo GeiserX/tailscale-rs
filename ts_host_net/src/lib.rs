@@ -943,7 +943,8 @@ pub fn clean_up_dns() -> Result<(), HostNetError> {
 /// the TUN of that node. Nothing changes on the host. This does nothing on other systems, and nothing
 /// while a node runs in the same network namespace.
 ///
-/// It can wait a few seconds for other processes, so do not call it on an async worker thread.
+/// It runs `ip` once for IPv4 and once for IPv6, and waits up to 10 seconds for each. So do not call it on
+/// an async worker thread.
 ///
 /// # Errors
 ///
