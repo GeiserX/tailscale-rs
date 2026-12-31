@@ -2283,8 +2283,18 @@ const ACME_DIRECTORY: &str = ts_control::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
 #[cfg(all(feature = "acme", test))]
 const ACME_DIRECTORY: &str = "https://127.0.0.1:1/directory";
 
+#[cfg(all(feature = "acme", test))]
+tokio::task_local! {
+    /// The fake CA of one test on this host, in the place of [`ACME_DIRECTORY`].
+    static FAKE_CA: url::Url;
+}
+
 #[cfg(feature = "acme")]
 fn acme_directory() -> Result<url::Url, ts_control::CertError> {
+    #[cfg(test)]
+    if let Ok(directory) = FAKE_CA.try_with(Clone::clone) {
+        return Ok(directory);
+    }
     ACME_DIRECTORY.parse().map_err(|e| {
         ts_control::CertError::Acme(format!("parsing Let's Encrypt directory URL: {e}"))
     })
@@ -4589,8 +4599,120 @@ mod cert_owner_tests {
     use ts_control::CertIssuer as _;
 
     use super::{
-        ACME_DIRECTORY, AcmeSetDnsIssuer, CertScope, RenewalIssuer, issue_cert_pair_inner,
+        ACME_DIRECTORY, AcmeSetDnsIssuer, CertScope, FAKE_CA, RenewalIssuer, issue_cert_pair_inner,
     };
+
+    /// A CA on this host that refuses every order. It keeps the payload of each. Returns its directory.
+    async fn refusing_ca(orders: Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> url::Url {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let directory = format!("{base}/directory").parse().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let (path, body) = loop {
+                    assert_ne!(sock.read_buf(&mut request).await.unwrap(), 0);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        let found = name.eq_ignore_ascii_case("content-length");
+                        found.then(|| value.trim().parse::<usize>().unwrap())
+                    });
+                    if body.len() >= length.unwrap_or(0) {
+                        let path = head.split_whitespace().nth(1).unwrap();
+                        break (path.to_owned(), body.to_owned());
+                    }
+                };
+                let (status, answer) = match path.as_str() {
+                    "/directory" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "newNonce": format!("{base}/nonce"),
+                            "newAccount": format!("{base}/account"),
+                            "newOrder": format!("{base}/order"),
+                            "renewalInfo": format!("{base}/renewal"),
+                        }),
+                    ),
+                    "/nonce" | "/account" => ("200 OK", serde_json::json!({})),
+                    "/renewal/old.id" => {
+                        let window = serde_json::json!({
+                            "start": "2026-01-02T00:00:00Z",
+                            "end": "2026-01-03T00:00:00Z",
+                        });
+                        ("200 OK", serde_json::json!({"suggestedWindow": window}))
+                    }
+                    "/order" => {
+                        let jws: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let payload = jws["payload"].as_str().unwrap();
+                        let payload = URL_SAFE_NO_PAD.decode(payload).unwrap();
+                        let payload = serde_json::from_slice(&payload).unwrap();
+                        orders.lock().unwrap().push(payload);
+                        ("403 Forbidden", serde_json::json!({}))
+                    }
+                    other => panic!("{other}"),
+                };
+                let answer = answer.to_string();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nReplay-Nonce: n\r\nLocation: {base}/account/1\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                sock.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        directory
+    }
+
+    /// The issuer of the loop and that of a call both take the ID of the old certificate to the CA, and
+    /// name none in a first order. The trait has a default for a renewal, so a lost ID shows nowhere else.
+    #[tokio::test]
+    async fn a_renewal_takes_the_old_certificate_to_the_ca() {
+        const NAME: &str = "self.example.ts.net";
+        let issuer = || {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:1".parse().unwrap(),
+                ..Default::default()
+            };
+            let keys = Arc::new(ts_keys::NodeState::generate());
+            let scope = CertScope {
+                netmap: true,
+                live: true,
+                domains: vec![NAME.to_owned()],
+                wildcards: false,
+            };
+            AcmeSetDnsIssuer {
+                config,
+                keys: Arc::new(std::sync::RwLock::new(keys)),
+                scope: watch::channel(scope).1,
+            }
+        };
+        let issuers: [(&str, Box<dyn ts_control::CertIssuer>); 2] = [
+            ("a call", Box::new(issuer())),
+            ("the loop", Box::new(RenewalIssuer(issuer()))),
+        ];
+        for (who, issuer) in issuers {
+            let orders = Arc::default();
+            let ca = refusing_ca(Arc::clone(&orders)).await;
+            FAKE_CA
+                .scope(ca, async {
+                    let info = issuer.renewal_info("old.id").await.unwrap();
+                    assert!(info.is_some(), "{who}");
+                    assert!(issuer.renew(NAME, "old.id").await.is_err());
+                    assert!(issuer.issue(NAME).await.is_err());
+                })
+                .await;
+            let orders = orders.lock().unwrap();
+            let replaces: Vec<_> = orders.iter().map(|o| o["replaces"].as_str()).collect();
+            // The CA refuses the renewal, so the order without the ID follows. The last one is the first order.
+            assert_eq!(replaces, [Some("old.id"), None, None], "{who}");
+        }
+    }
 
     /// An order that a test starts with a good account key ends on this host.
     #[tokio::test]

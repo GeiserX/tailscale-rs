@@ -441,7 +441,7 @@ where
 /// Whether `url` targets a loopback address (`127.0.0.1`, `::1`, or `localhost`).
 ///
 /// Only compiled in unit tests for local fake ACME servers.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -458,7 +458,7 @@ async fn acme_connect(url: &Url) -> Result<ts_http_util::http1::Http1<BytesBody>
         "https" => ts_http_util::http1::connect_tls::<BytesBody>(url)
             .await
             .map_err(http_err),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         "http" if is_loopback_url(url) => ts_http_util::http1::connect_tcp::<BytesBody>(url)
             .await
             .map_err(http_err),
