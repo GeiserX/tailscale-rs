@@ -11,5 +11,6 @@
     cannot reach its control server. The start now logs an error that says so, with the commands that help.
   * `ts_host_net::check_old_exit_routes` is new. It does this check.
 * **linux:** If IPv6 comes up late on the TUN interface after a crash, and the IPv6 policy rules cannot be
-  set, the node now tries again also when it has no IPv6 route itself. The error no longer says which way the
-  IPv6 traffic goes, because that is not known then.
+  set, the node now tries again also when it has no IPv6 route itself. It does so if IPv6 routes of the crashed
+  node are left on the interface, or if the node cannot tell. The error says why the rules are missing. It no
+  longer says which way the IPv6 traffic goes, because that is not known then.

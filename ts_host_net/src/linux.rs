@@ -748,6 +748,29 @@ mod imp {
         pub(super) text: String,
     }
 
+    /// Why table 52 cannot be used.
+    #[derive(Debug)]
+    pub(super) struct Refused {
+        pub(super) error: HostNetError,
+        /// The table was read, and no route in it goes to the TUN.
+        pub(super) tun_is_clear: bool,
+    }
+
+    impl From<HostNetError> for Refused {
+        fn from(error: HostNetError) -> Self {
+            Self {
+                error,
+                tun_is_clear: false,
+            }
+        }
+    }
+
+    impl From<Refused> for HostNetError {
+        fn from(refused: Refused) -> Self {
+            refused.error
+        }
+    }
+
     /// The `ip(8)` operations [`LinuxHostNet`] needs. The host runs real commands; tests record.
     pub(super) trait IpOps {
         /// Whether `ip <family> rule` works, i.e. the kernel has policy routing for that family
@@ -762,7 +785,7 @@ mod imp {
             if_name: &str,
         ) -> Result<(PolicyLease, Leftovers), HostNetError>;
         /// Inspect table 52 for `family` under a lease already held, as [`Self::claim`] does.
-        fn inspect(&self, family: Family, if_name: &str) -> Result<Leftovers, HostNetError>;
+        fn inspect(&self, family: Family, if_name: &str) -> Result<Leftovers, Refused>;
         /// The routes in table `main` that go to the TUN.
         fn main_routes(&self, family: Family, if_name: &str) -> Result<MainRoutes, HostNetError>;
         fn route_add(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError>;
@@ -827,7 +850,7 @@ mod imp {
         v6_rules_failure: Option<String>,
         /// IPv6 routes of a crashed run on the TUN that stay while the IPv6 rules are not all in
         /// ([`Self::add_v6_rules`]). An apply does not touch them, but a stop takes them out. `None`
-        /// until table 52 was inspected for IPv6.
+        /// while it is not known whether there are any.
         left_v6: Option<Vec<IpNet>>,
         /// Families whose rules this instance installs. Chosen when no rule is installed.
         families: Vec<Family>,
@@ -1060,7 +1083,7 @@ mod imp {
                 Some((reason, retry))
                     if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(verified) =>
                 {
-                    Some((reason.to_owned(), retry))
+                    Some((reason, retry))
                 }
                 _ if failed => {
                     let installed = self.installed_routes.installed();
@@ -1068,7 +1091,7 @@ mod imp {
                         .map(|reason| (reason, true))
                 }
                 // Also without any IPv6 route to install: nobody else has the apply tried again.
-                _ if leftovers.is_some() => leftovers.map(|reason| (reason.to_owned(), true)),
+                _ if leftovers.is_some() => leftovers.map(|reason| (reason, true)),
                 // Without an exit node: nothing goes around it, but peers are out of reach over IPv6.
                 _ if !routes.routed_v6.is_empty()
                     && v6_usable
@@ -1090,37 +1113,34 @@ mod imp {
         }
 
         /// What to say while the IPv6 rules are not in and IPv6 routes of a crashed run stay in table 52,
-        /// or nobody could look for them yet. The rules of that run can be there too, so the traffic can
-        /// go either way.
-        fn v6_leftovers(&self, v6_usable: bool) -> Option<&'static str> {
+        /// or nobody could tell yet whether there are any. The rules of that run can be there too, so the
+        /// traffic can go either way.
+        fn v6_leftovers(&self, v6_usable: bool) -> Option<String> {
             let waits = v6_usable
                 && self.policy_routing == Some(true)
                 && self.policy_routing_v6 != Some(false)
-                && !self.families.contains(&Family::V6)
-                && self.v6_rules_failure.is_some();
-            match &self.left_v6 {
-                _ if !waits => None,
-                None => Some(
+                && !self.families.contains(&Family::V6);
+            let failure = self.v6_rules_failure.as_ref().filter(|_| waits)?;
+            let state = match &self.left_v6 {
+                None => {
                     "the IPv6 policy rules are not installed, and it is not known whether an earlier run \
-                     left IPv6 routes on the TUN interface, so IPv6 traffic may go into the tunnel or \
-                     around it",
-                ),
-                Some(left) if left.is_empty() => None,
-                Some(_) => Some(
+                     left IPv6 routes on the TUN interface"
+                }
+                Some(left) if left.is_empty() => return None,
+                Some(_) => {
                     "IPv6 routes of an earlier run are still on the TUN interface, and the IPv6 policy \
-                     rules are not complete, so IPv6 traffic may go into the tunnel or around it",
-                ),
-            }
+                     rules are not complete"
+                }
+            };
+            Some(format!(
+                "{state}, so IPv6 traffic may go into the tunnel or around it: {failure}"
+            ))
         }
 
         /// Why the IPv6 routes of an exit node in `routes` stay out although the interface has IPv6,
         /// and whether to try again: there are no IPv6 policy rules, and IPv6 traffic goes around the
         /// exit node, or would go around one that is new.
-        fn ipv6_around_exit(
-            &self,
-            routes: &HostRoutes,
-            v6_usable: bool,
-        ) -> Option<(&'static str, bool)> {
+        fn ipv6_around_exit(&self, routes: &HostRoutes, v6_usable: bool) -> Option<(String, bool)> {
             let exit = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
             if !exit || !v6_usable || self.v6_routed(v6_usable) {
                 return None;
@@ -1150,7 +1170,7 @@ mod imp {
                      traffic would go around it"
                 }
             };
-            Some((reason, !no_policy_routing))
+            Some((reason.to_owned(), !no_policy_routing))
         }
 
         /// See [`HostNet::has_exit_routes`]. IPv6 counts where the interface has it.
@@ -1848,7 +1868,12 @@ mod imp {
             }
             let left = match ops.inspect(Family::V6, if_name) {
                 Ok(left) => left,
-                Err(e) => return self.v6_rules_failed(&e),
+                Err(refused) => {
+                    if refused.tun_is_clear {
+                        self.left_v6 = Some(Vec::new());
+                    }
+                    return self.v6_rules_failed(&refused.error);
+                }
             };
             self.left_v6 = Some(left.tun.clone());
             let v6 = Family::V6.index();
@@ -2349,7 +2374,7 @@ mod imp {
     }
 
     /// Dump table 52 for `family` and decide with [`check_policy_table`].
-    fn inspect_policy_table(family: Family, if_name: &str) -> Result<Leftovers, HostNetError> {
+    fn inspect_policy_table(family: Family, if_name: &str) -> Result<Leftovers, Refused> {
         match run_ip(&[family.flag(), "rule", "show"].map(str::to_owned)) {
             Ok(shown) => {
                 for rule in other_policy_rules(family, &String::from_utf8_lossy(&shown)) {
@@ -2406,7 +2431,7 @@ mod imp {
         success: bool,
         stdout: &[u8],
         stderr: &str,
-    ) -> Result<Leftovers, HostNetError> {
+    ) -> Result<Leftovers, Refused> {
         let name = match family {
             Family::V4 => "IPv4",
             Family::V6 => "IPv6",
@@ -2417,10 +2442,8 @@ mod imp {
             if stdout.is_empty() && stderr.contains("FIB table does not exist") {
                 return Ok(Leftovers::default());
             }
-            return Err(HostNetError::Route(format!(
-                "cannot inspect {name} table 52: {}",
-                stderr.trim()
-            )));
+            let error = format!("cannot inspect {name} table 52: {}", stderr.trim());
+            return Err(HostNetError::Route(error).into());
         }
         let dump = String::from_utf8_lossy(stdout);
         let mut left = Leftovers::default();
@@ -2450,12 +2473,16 @@ mod imp {
             0 => String::new(),
             n => format!(" ({n} more like this in the table)"),
         };
-        Err(HostNetError::Route(format!(
+        let error = HostNetError::Route(format!(
             "{name} table 52 is in use; run only one TUN router per network namespace. The route \
              `{}` does not count as a route of this node: {reason}{more}. If no other VPN program \
              uses it, {remove}",
             route.text.escape_debug()
-        )))
+        ));
+        Err(Refused {
+            error,
+            tun_is_clear: !routes.iter().any(|route| route.goes_to(if_name)),
+        })
     }
 
     /// Read table `main` for `family`. `ip` leaves out the words that a filter names, so this asks for
@@ -2851,7 +2878,7 @@ mod imp {
             claim_policy_routing(families, if_name)
         }
 
-        fn inspect(&self, family: Family, if_name: &str) -> Result<Leftovers, HostNetError> {
+        fn inspect(&self, family: Family, if_name: &str) -> Result<Leftovers, Refused> {
             inspect_policy_table(family, if_name)
         }
 
@@ -4221,6 +4248,8 @@ mod tests {
         fail_addr_add: std::cell::Cell<bool>,
         fail_addr_del: std::cell::Cell<bool>,
         table_dump: &'static [u8],
+        /// Nobody can read table 52 for a look under the lease already held.
+        fail_inspect: bool,
         /// Table `main`, for IPv4 and IPv6, and whether nobody can read it.
         main_dumps: [&'static str; 2],
         fail_main: bool,
@@ -4345,11 +4374,11 @@ mod tests {
             Ok((imp::PolicyLease::fake(), left))
         }
 
-        fn inspect(&self, family: Family, if_name: &str) -> Result<imp::Leftovers, HostNetError> {
+        fn inspect(&self, family: Family, if_name: &str) -> Result<imp::Leftovers, imp::Refused> {
             self.log
                 .borrow_mut()
                 .push(format!("inspect {}", family.flag()));
-            imp::check_policy_table(family, if_name, true, self.table_dump, "")
+            imp::check_policy_table(family, if_name, !self.fail_inspect, self.table_dump, "")
         }
 
         fn main_routes(
@@ -5733,8 +5762,9 @@ mod tests {
     /// why it does not, and how to remove it alone.
     #[test]
     fn only_marked_routes_on_the_own_tun_are_taken_over() {
-        let check =
-            |family, dump: &str| imp::check_policy_table(family, "tun0", true, dump.as_bytes(), "");
+        let check = |family, dump: &str| {
+            imp::check_policy_table(family, "tun0", true, dump.as_bytes(), "").map_err(|r| r.error)
+        };
         let nets =
             |nets: &[&str]| -> Vec<IpNet> { nets.iter().map(|n| n.parse().unwrap()).collect() };
         let v4 = "0.0.0.0/1 dev tun0 proto 82 scope link \n\
@@ -7249,17 +7279,28 @@ mod tests {
         }
     }
 
-    /// IPv6 comes up late, and its rules cannot go in. If a crashed run left IPv6 routes, or nobody could
-    /// look for them, an apply asks for another try, also for a node without any IPv6 route. The text must
-    /// not say which way the traffic goes: the rules of that run can be there or not.
+    /// IPv6 comes up late, and its rules cannot go in. If a crashed run left IPv6 routes, or nobody can tell,
+    /// an apply asks for another try, also for a node without any IPv6 route. The error says why, but not
+    /// which way the traffic goes: the rules of that run can be there or not.
+    ///
+    /// If no route in the table goes to the TUN, that run left nothing. A node without an IPv6 route has
+    /// nothing to wait for then, whatever else stops the rules.
     #[test]
     fn ipv6_leftovers_are_tried_again_without_an_ipv6_route() {
         let left: &[u8] = b"::/1 dev tun0 proto 82 metric 1024 pref medium\n\
                             8000::/1 dev tun0 proto 82 metric 1024 pref medium\n";
+        let unmarked: &[u8] = b"2001:db8:7::/48 dev tun0 metric 1024 pref medium\n";
         let other: &[u8] = b"2001:db8::/32 dev lan0 metric 1024 pref medium\n";
         let mut v4_only = exit_routes();
         v4_only.routed_v6.clear();
-        for (dump, known) in [(left, true), (other, false)] {
+        let stay = "IPv6 routes of an earlier run are still on the TUN interface";
+        let unknown = "it is not known whether an earlier run left IPv6 routes";
+        for (dump, fail_inspect, state, why) in [
+            (left, false, Some(stay), "permission denied"),
+            (unmarked, false, Some(unknown), "2001:db8:7::/48 dev tun0"),
+            (b"", true, Some(unknown), "cannot inspect IPv6 table 52"),
+            (other, false, None, ""),
+        ] {
             for wanted in [&v4_only, &exit_routes()] {
                 let mut host = LinuxHostNet::new();
                 let ok = FakeIp {
@@ -7271,19 +7312,27 @@ mod tests {
                 let failing = FakeIp {
                     policy_v6: true,
                     fail_rule_pref: Some("5250"),
+                    fail_inspect,
                     table_dump: dump,
                     ..FakeIp::default()
                 };
                 failing.policy.set(true);
                 for _ in 0..2 {
-                    let error = host.apply_routes_with(wanted, true, &failing).unwrap_err();
+                    let result = host.apply_routes_with(wanted, true, &failing);
+                    if state.is_none() && wanted.routed_v6.is_empty() {
+                        result.unwrap();
+                        continue;
+                    }
+                    let error = result.unwrap_err();
                     assert!(error.routes_in_place() && error.should_retry(), "{error}");
                     let error = error.to_string();
-                    let part = match known {
-                        true => "IPv6 routes of an earlier run are still on the TUN interface",
-                        false => "it is not known whether an earlier run left IPv6 routes",
+                    let Some(state) = state else {
+                        assert!(error.contains("goes around the exit node"), "{error}");
+                        continue;
                     };
-                    assert!(error.contains(part), "{error}");
+                    for part in [state, why] {
+                        assert!(error.contains(part), "no {part} in: {error}");
+                    }
                     assert!(!error.contains("goes around"), "{error}");
                     assert!(!error.contains("does not go"), "{error}");
                 }
@@ -8874,8 +8923,8 @@ mod tests {
                 Ok((imp::PolicyLease::fake(), left))
             }
 
-            fn inspect(&self, family: Family, _: &str) -> Result<imp::Leftovers, HostNetError> {
-                self.call(|s| Ok(Self::stale(s, family)))
+            fn inspect(&self, family: Family, _: &str) -> Result<imp::Leftovers, imp::Refused> {
+                Ok(self.call(|s| Ok(Self::stale(s, family)))?)
             }
 
             fn main_routes(
