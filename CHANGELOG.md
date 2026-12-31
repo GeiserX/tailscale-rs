@@ -75,6 +75,32 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.75.0](https://github.com/GeiserX/tailscale-rs/compare/v0.74.0...v0.75.0) (2026-12-31)
+
+
+### Features
+
+* **tls:** renew a certificate when the CA says so ([cd9dbf1](https://github.com/GeiserX/tailscale-rs/commit/cd9dbf1ab0f698e63294e8cb86e3fd731a3a7a52))
+
+
+### Bug Fixes
+
+* **dns:** do not guess between two interfaces with one address ([b58b38a](https://github.com/GeiserX/tailscale-rs/commit/b58b38a3a24d8a3476c67ee731bef3c75105c34b))
+* **dns:** keep a question for a local DNS server on its network ([80dc89f](https://github.com/GeiserX/tailscale-rs/commit/80dc89f4dfc6444c6ebe80804b58b07d069af642))
+* **linux:** do not wait for IPv6 because of a route on another interface ([4531961](https://github.com/GeiserX/tailscale-rs/commit/4531961995ce9b307807ca856c75f1bb1471fd9c))
+* **linux:** give a command only if it fits no other route ([b7ff5b6](https://github.com/GeiserX/tailscale-rs/commit/b7ff5b6a70a8d57eec45e507aeedfdbe033264ed))
+* **linux:** give no command if ip shows no protocols ([4fbfaf3](https://github.com/GeiserX/tailscale-rs/commit/4fbfaf3e7387548be2321098d94aa791617656f5))
+* **linux:** give no command that can remove a route of the node ([450dfdb](https://github.com/GeiserX/tailscale-rs/commit/450dfdb408b39a56f7627a7141cb87332b5a8cee))
+* **linux:** let the last look at the IPv6 table count ([35a66e0](https://github.com/GeiserX/tailscale-rs/commit/35a66e0d3d3671480e2fe308803b0cf0e4a516d0))
+* **linux:** look at the main table again after a stop ([bb06254](https://github.com/GeiserX/tailscale-rs/commit/bb062540b23a2bcb8937e30e27f8126e95ef54e2))
+* **linux:** name no command that can hit a next hop object ([a34e94f](https://github.com/GeiserX/tailscale-rs/commit/a34e94fe180a27569a826afaf9869ccd0297c6d6))
+* **linux:** take over the routes that a crash left in the main table ([8fa44b8](https://github.com/GeiserX/tailscale-rs/commit/8fa44b8bf876eafb12fc9e9e8c2baabb9a78b6a3))
+* **linux:** try late IPv6 rules again after a crash without IPv6 routes ([96d7196](https://github.com/GeiserX/tailscale-rs/commit/96d7196f13cc9ec1c3dcb7e19145879b2a2026d9))
+* **tls:** ask again whether the name is ours after the stored certificate is read ([83ecc58](https://github.com/GeiserX/tailscale-rs/commit/83ecc586b7c4a293249a6682992ca73c6fbf2042))
+* **tls:** hold the lock of a name until its certificate is on disk ([fc00f4d](https://github.com/GeiserX/tailscale-rs/commit/fc00f4daddec6379f98cdac44827ee2fc633d057))
+* **tls:** keep a rate limit and a due renewal when a stored certificate is taken ([478be30](https://github.com/GeiserX/tailscale-rs/commit/478be30e155c441e5e1bfef104f046efaccd6e1b))
+* **tls:** leave time for a renewal, and do not wait for names of others ([98c1c75](https://github.com/GeiserX/tailscale-rs/commit/98c1c753088a015a45e387e4d7d3b68408b6fd9f))
+
 ## [0.74.0](https://github.com/GeiserX/tailscale-rs/compare/v0.73.0...v0.74.0) (2026-12-31)
 
 
