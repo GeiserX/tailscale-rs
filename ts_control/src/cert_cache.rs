@@ -611,7 +611,7 @@ impl CertCache {
 
     /// Keep the certificates and the ACME account key in `dir` too, so that a restart orders no new
     /// certificate. [`Config::cert_dir`](crate::Config::cert_dir) tells what is in the folder. Nothing is
-    /// read or created before the first certificate is needed.
+    /// read before the first certificate is needed, and nothing is made before the first order.
     ///
     /// Two caches of one process with the same folder place one order for a name. Two processes can each
     /// place one if they start at the same time.
@@ -829,7 +829,7 @@ impl CertCache {
                 Stored::Unusable(why) => tracing::warn!(
                     domain = %domain,
                     why,
-                    "the stored TLS certificate cannot be used; ordering a new one"
+                    "the stored TLS certificate cannot be used"
                 ),
                 Stored::Usable(bundle) => {
                     let leaf = &bundle.certified.cert[0];
@@ -3738,6 +3738,106 @@ mod tests {
                 assert!(matches!(err, CertError::Io(_)), "{err}");
             }
             assert_eq!(rig.ca.calls(), 1);
+        }
+
+        /// The background renewal takes a certificate that another node has stored meanwhile.
+        #[tokio::test]
+        async fn a_renewal_takes_a_newer_stored_certificate() {
+            let rig = Rig::new("renewal-stored");
+            let cache = rig.start();
+            rig.get(&cache).await.unwrap();
+            rig.clock.advance(TimeDelta::days(61));
+            rig.get(&cache).await.unwrap();
+
+            let other = rig.start();
+            rig.get(&other).await.unwrap();
+            assert!(other.renew_due_domains(&rig.ca).await[0].1.is_ok());
+            let newer = rig.get(&other).await.unwrap();
+            assert_eq!(rig.ca.calls(), 2);
+
+            let renewed = cache.renew_due_domains(&rig.ca).await;
+            assert!(matches!(&renewed[..], [(_, Ok(()))]), "{renewed:?}");
+            assert_eq!(rig.ca.calls(), 2, "no order of its own");
+            let used = rig.get(&cache).await.unwrap();
+            assert_eq!(used.cert_chain_pem, newer.cert_chain_pem);
+        }
+
+        /// The background renewal orders nothing while the file cannot be used safely, and waits before it tries
+        /// again. The certificate in memory stays.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_file_that_cannot_be_read_stops_the_renewal() {
+            let rig = Rig::new("renewal-link");
+            let cache = rig.start();
+            let first = rig.get(&cache).await.unwrap();
+            let elsewhere = rig.dir.join("elsewhere");
+            std::fs::rename(rig.file(), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, rig.file()).unwrap();
+            rig.clock.advance(TimeDelta::days(61));
+            rig.get(&cache).await.unwrap();
+
+            let renewed = cache.renew_due_domains(&rig.ca).await;
+            assert!(
+                matches!(&renewed[..], [(_, Err(CertError::Io(_)))]),
+                "{renewed:?}"
+            );
+            assert_eq!(rig.ca.calls(), 1);
+            assert_eq!(cache.consecutive_failures(NAME), 1);
+            let used = rig.get(&cache).await.unwrap();
+            assert_eq!(used.cert_chain_pem, first.cert_chain_pem);
+        }
+
+        /// A stored certificate that is older than the one in memory, for example from a backup, does not
+        /// replace it.
+        #[tokio::test]
+        async fn an_older_stored_certificate_does_not_replace_a_newer_one() {
+            let rig = Rig::new("older");
+            let cache = rig.start();
+            rig.get(&cache).await.unwrap();
+            let old = text(&rig.file());
+            rig.clock.advance(TimeDelta::days(61));
+            rig.get(&cache).await.unwrap();
+            assert!(cache.renew_due_domains(&rig.ca).await[0].1.is_ok());
+            let newer = rig.get(&cache).await.unwrap();
+            std::fs::write(rig.file(), old).unwrap();
+
+            // The caller wants more than is left, so the file is read and an order follows, which fails.
+            rig.clock.advance(TimeDelta::days(1));
+            rig.ca.set_fail(true);
+            let long = Duration::from_secs(90 * 24 * 60 * 60);
+            let err = cache.get_or_issue(NAME, Some(long), &rig.ca).await;
+            assert!(matches!(err, Err(CertError::Acme(_))), "{err:?}");
+            let used = rig.get(&cache).await.unwrap();
+            assert_eq!(used.cert_chain_pem, newer.cert_chain_pem);
+        }
+
+        /// Control withdraws the name during the order, and gives it back later. The certificate counts for
+        /// the limits of the CA, so it is stored, and nothing is ordered again.
+        #[tokio::test]
+        async fn a_certificate_is_stored_when_the_name_is_withdrawn_during_the_order() {
+            struct Withdraws<'a>(&'a FakeIssuer, AtomicBool);
+            impl CertIssuer for Withdraws<'_> {
+                fn issue(
+                    &self,
+                    domain: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    self.1.store(false, Ordering::SeqCst);
+                    self.0.issue(domain)
+                }
+                fn owns(&self, _: &str) -> bool {
+                    self.1.load(Ordering::SeqCst)
+                }
+            }
+            let rig = Rig::new("withdrawn-late");
+            let ca = Withdraws(&rig.ca, AtomicBool::new(true));
+            let refused = rig.start().get_or_issue(NAME, None, &ca).await;
+            assert!(
+                matches!(refused, Err(CertError::NotCertDomain(_))),
+                "{refused:?}"
+            );
+            rig.get(&rig.start()).await.unwrap();
+            assert_eq!(rig.ca.calls(), 1, "the stored one");
         }
 
         /// Two nodes of one process with the same folder, and two callers of each, place one order.
