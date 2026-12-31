@@ -101,6 +101,49 @@ Record breaking or significant changes here. All dates are UTC.
 * **tls:** keep a rate limit and a due renewal when a stored certificate is taken ([478be30](https://github.com/GeiserX/tailscale-rs/commit/478be30e155c441e5e1bfef104f046efaccd6e1b))
 * **tls:** leave time for a renewal, and do not wait for names of others ([98c1c75](https://github.com/GeiserX/tailscale-rs/commit/98c1c753088a015a45e387e4d7d3b68408b6fd9f))
 
+<!-- changelog.d -->
+### Change details
+
+* **tls:** A node now asks the CA when to renew a certificate (ACME Renewal Information, RFC 9773). It
+  renews at a random time in the window that the CA names, so it also replaces a certificate that the CA
+  must revoke. Without an answer, it renews after two thirds of the lifetime, as before. The order names
+  the old certificate, so Let's Encrypt does not count it for its rate limits.
+  Go asks once per certificate and process. This node asks again when the CA says so, one hour to one day
+  later. The CA can also want a renewal before two thirds of the lifetime. Then, unlike Go, the node waits
+  until the certificate is 24 hours old, or a tenth of its lifetime if that is shorter. Without this limit,
+  a faulty CA could make a node order without end. If the window ends with the certificate, the node
+  renews the same time before that end, so that it can try again after an error.
+* **tls:** `CertIssuer` has two new methods with defaults, `renew` and `renewal_info`. An issuer of your
+  own works as before.
+* **tls:** A caller can stop waiting while its new certificate is written. The next caller now waits for
+  that write and orders nothing. A stored certificate no longer ends a rate limit of the CA.
+* **dns:** With an exit node in use and LAN access on, a DNS server on the local network is asked outside the
+  tunnel. Such a question no longer follows the host to another network. It is held to the address and the
+  interface that the host uses for the server. This is so for UDP, TCP and HTTPS. If the routes lead out of
+  another interface, the node does not ask the server. Go follows the routes of the host there.
+  If you select an exit node while a question to such a server is under way, that question now ends. A kept
+  HTTPS connection from before is not used again.
+* **linux:** On a kernel without policy routing, a node in TUN mode now takes over the routes that a crash
+  left in the table `main` on a persistent TUN interface. Before, they stayed until somebody removed them.
+  * The node marks its routes in `main` with the protocol number 82, as it does in table 52. A stop deletes
+    only routes with this number. A route of somebody else on the same interface stays, also with the same
+    destination and another metric. A route with the same destination and metric as one that the node needs
+    is replaced, as before.
+  * **Before you upgrade:** version 0.74 and older set no number in `main`. If such a version crashed, the
+    first start of this one can log a warning for each route that is left. If one command removes only that
+    route, the warning has it. Use it only before the node starts, or while it is stopped. The node starts
+    all the same.
+  * The `ip` program of BusyBox does not show the number. With it, old routes in `main` stay as before.
+  * If a crashed node used an exit node on such a kernel, the host stays off the network, and the next node
+    cannot reach its control server. The start now logs an error that says so. It names the routes, with
+    a command for each one where that is safe.
+  * `ts_host_net::check_old_exit_routes` is new. It does this check.
+* **linux:** If IPv6 comes up late on the TUN interface after a crash, and the IPv6 policy rules cannot be
+  set, the node now tries again also when it has no IPv6 route itself. It does so if IPv6 routes of the crashed
+  node are left on the interface, or if the node cannot tell. The error says why the rules are missing. It no
+  longer says which way the IPv6 traffic goes, because that is not known then.
+<!-- /changelog.d -->
+
 ## [0.74.0](https://github.com/GeiserX/tailscale-rs/compare/v0.73.0...v0.74.0) (2026-12-31)
 
 
