@@ -1869,6 +1869,7 @@ mod imp {
             let left = match ops.inspect(Family::V6, if_name) {
                 Ok(left) => left,
                 Err(refused) => {
+                    // Routes that an earlier look found stay known, so that a stop takes them out.
                     if refused.tun_is_clear {
                         self.left_v6 = Some(Vec::new());
                     }
@@ -7558,6 +7559,62 @@ mod tests {
         )
         .unwrap();
         host.apply_routes_with(&v4_only, true, &failing).unwrap();
+    }
+
+    /// What the last look at table 52 said counts, not an earlier one. Only routes that are known to be there
+    /// stay known, so that a stop takes them out.
+    #[test]
+    fn a_later_look_at_the_ipv6_table_can_say_that_it_is_not_known() {
+        let left: &[u8] = b"::/1 dev tun0 proto 82 metric 1024 pref medium\n";
+        let unmarked: &[u8] = b"2001:db8:7::/48 dev tun0 metric 1024 pref medium\n";
+        let other: &[u8] = b"2001:db8::/32 dev lan0 metric 1024 pref medium\n";
+        let mut v4_only = exit_routes();
+        v4_only.routed_v6.clear();
+        let fake = |dump, fail_inspect| {
+            let fake = FakeIp {
+                policy_v6: true,
+                fail_rule_pref: Some("5250"),
+                fail_inspect,
+                table_dump: dump,
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            fake
+        };
+        let started = || {
+            let mut host = LinuxHostNet::new();
+            let ok = FakeIp::default();
+            ok.policy.set(true);
+            host.apply_routes_with(&v4_only, false, &ok).unwrap();
+            host
+        };
+        for (dump, fail_inspect) in [(unmarked, false), (b"", true)] {
+            let mut host = started();
+            host.apply_routes_with(&v4_only, true, &fake(other, false))
+                .unwrap();
+            let error = host
+                .apply_routes_with(&v4_only, true, &fake(dump, fail_inspect))
+                .unwrap_err();
+            assert!(error.should_retry(), "{error}");
+            assert!(error.to_string().contains("it is not known"), "{error}");
+            // And back.
+            host.apply_routes_with(&v4_only, true, &fake(other, false))
+                .unwrap();
+        }
+        let mut host = started();
+        for fake in [fake(left, false), fake(b"", true)] {
+            let error = host
+                .apply_routes_with(&v4_only, true, &fake)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("are still on the TUN"), "{error}");
+        }
+        let stop = fake(b"", true);
+        host.teardown_routes_with(&stop);
+        assert!(
+            stop.take()
+                .contains(&"route-del tun0 ::/1 table 52".to_owned())
+        );
     }
 
     /// A partial failure while adding late IPv6 rules rolls back only the IPv6 rules, keeps
