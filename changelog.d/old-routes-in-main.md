@@ -9,7 +9,8 @@
     route, the warning has it. The node starts all the same.
   * The `ip` program of BusyBox does not show the number. With it, old routes in `main` stay as before.
   * If a crashed node used an exit node on such a kernel, the host stays off the network, and the next node
-    cannot reach its control server. The start now logs an error that says so, with the commands that help.
+    cannot reach its control server. The start now logs an error that says so. It names the routes, with
+    a command for each one where that is safe.
   * `ts_host_net::check_old_exit_routes` is new. It does this check.
 * **linux:** If IPv6 comes up late on the TUN interface after a crash, and the IPv6 policy rules cannot be
   set, the node now tries again also when it has no IPv6 route itself. It does so if IPv6 routes of the crashed

@@ -338,9 +338,9 @@ IPv4 and 1024 for IPv6. Nothing in the log says so, and a stop does not bring th
 If the node that crashed used an exit node on such a kernel, its routes in `main` still send all traffic of the
 host into the interface that nobody reads. The next node cannot reach its control server then, so it does not
 get as far as taking the routes over. The host stays off the network, and no traffic goes around the exit
-node. The start logs an error with the commands that remove these routes. With BusyBox it names the routes
-without commands. After you remove them, the traffic of the host leaves directly until the node uses the exit
-node again.
+node. The start logs an error that names these routes, with a command for each one where that is safe. With
+BusyBox it gives no command. After you remove the routes, the traffic of the host leaves directly until the
+node uses the exit node again.
 
 After a refusal because of table 52, the node still takes its own address off the interface. If that was the
 only IPv4 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit

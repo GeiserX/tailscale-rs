@@ -939,7 +939,7 @@ pub fn clean_up_dns() -> Result<(), HostNetError> {
 }
 
 /// Log an error if the routes of an exit node from a crashed run are in the main route table of Linux,
-/// with the commands that remove them. They can keep the next node from its control server. `if_name` is
+/// with a command for each one where that is safe. They can keep the next node from its control server. `if_name` is
 /// the TUN of that node. Nothing changes on the host. This does nothing on other systems, and nothing
 /// while a node runs in the same network namespace.
 ///
