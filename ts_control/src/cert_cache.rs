@@ -19,6 +19,9 @@
 //!   limit. The orders for these renewals have no rate limit at Let's Encrypt, so a CA that asks for the
 //!   renewal of each new certificate would otherwise make the node order without end. The price is that
 //!   a certificate that is revoked on its first day is replaced up to a day later.
+//! - **A limit for late renewals**: a window can end at the same time as the certificate. The renewal is
+//!   at least 24 hours before that end, or 1/10 of the lifetime if that is shorter, so there is time to
+//!   try again after an error. Go has no such limit.
 //! - **Background refresh**: a background task wakes at the earliest renewal or retry time (at
 //!   most [`CERT_REFRESH_INTERVAL`] = 1 hour, matching Go `feature/acme/refresh.go:24`) only while
 //!   at least one listener is watching a domain (no idle timer on nodes without TLS listeners,
@@ -194,11 +197,11 @@ impl CertValidity {
         Ok(self.not_before + renewal_offset)
     }
 
-    /// The earliest time that the CA can choose for the renewal: 24 hours after the start, or 1/10 of
-    /// the lifetime if that is shorter. See the limit for early renewals in the module docs.
-    fn earliest_renewal(&self) -> DateTime<Utc> {
+    /// 24 hours, or 1/10 of the lifetime if that is shorter. The CA cannot choose a renewal so near to the
+    /// start or the end of the certificate. See the two limits in the module docs.
+    fn margin(&self) -> TimeDelta {
         let tenth = self.not_after.signed_duration_since(self.not_before) / 10;
-        self.not_before + tenth.min(TimeDelta::hours(24))
+        tenth.min(TimeDelta::hours(24))
     }
 
     /// Decide whether this certificate should be renewed at `now`.
@@ -966,7 +969,6 @@ impl CertCache {
     fn request_question(&self, domain: &str) {
         let needed = |state: &CacheState| {
             !state.watched.contains_key(domain)
-                && !state.lookups.contains(domain)
                 && state
                     .entries
                     .get(domain)
@@ -1089,11 +1091,9 @@ impl CertCache {
         advice.failures = 0;
         let wait = info.retry_after.unwrap_or(RENEWAL_INFO_PAUSE);
         advice.wait = Some(Hold::new(&*self.clock, clamp(wait)));
-        let renew_at = if time < by_age {
-            time.max(entry.validity.earliest_renewal())
-        } else {
-            time
-        };
+        // `by_age` exists, so the lifetime is not negative and the limits are in order.
+        let (validity, margin) = (entry.validity, entry.validity.margin());
+        let renew_at = time.clamp(validity.not_before + margin, validity.not_after - margin);
         if renew_at < entry.renew_at.min(by_age) {
             tracing::info!(
                 domain,
@@ -1308,19 +1308,23 @@ impl CertCache {
 
     /// Time until the background loop should next wake up, capped at [`CERT_REFRESH_INTERVAL`].
     ///
-    /// Returns `None` when no domain is watched or waiting on a requested renewal (so no idle timer
-    /// runs on nodes without TLS listeners, matching Go `feature/acme/refresh.go:33-35`).
+    /// Returns `None` when no domain is watched, waiting on a requested renewal or waiting for a question
+    /// to the CA (so no idle timer runs on nodes without TLS listeners, matching Go
+    /// `feature/acme/refresh.go:33-35`).
     pub fn next_wakeup_delay(&self) -> Option<Duration> {
         self.next_wakeup_delay_for(&|_| true)
     }
 
     /// [`Self::next_wakeup_delay`] over the domains `owns` accepts. A domain another loop owns
-    /// never wakes this one early; with none of its own, the loop checks again at
-    /// [`CERT_REFRESH_INTERVAL`].
+    /// never wakes this one early; with a listener but none of its own, the loop checks again at
+    /// [`CERT_REFRESH_INTERVAL`]. A domain without a listener that `owns` does not accept gives no timer:
+    /// [`Self::wake_loops`] or the next lookup of the name wakes the loop.
     fn next_wakeup_delay_for(&self, owns: &dyn Fn(&str) -> bool) -> Option<Duration> {
         let now = self.clock.now();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.asking().next()?;
+        if state.watched.is_empty() && !state.asking().any(|domain| owns(domain)) {
+            return None;
+        }
 
         let mut earliest: Option<Duration> = None;
         for domain in state.asking() {
@@ -4990,16 +4994,44 @@ mod tests {
             assert_eq!(orders.iter().collect::<BTreeSet<_>>().len(), orders.len());
         }
 
-        /// A short certificate can be renewed early after a tenth of its life.
+        /// The limits for early and late renewals of a short certificate are a tenth of its life.
         #[test]
-        fn the_limit_for_early_renewals_fits_the_lifetime() {
+        fn the_limits_for_renewals_fit_the_lifetime() {
             for (lifetime, limit) in [(24 * 90, 24), (24 * 6, 14), (10, 1)] {
                 let validity = CertValidity {
                     not_before: start(),
                     not_after: start() + TimeDelta::hours(lifetime),
                 };
-                let got = (validity.earliest_renewal() - start()).num_hours();
-                assert_eq!(got, limit, "{lifetime} hours");
+                assert_eq!(validity.margin().num_hours(), limit, "{lifetime} hours");
+            }
+        }
+
+        /// The window ends with the certificate. The renewal is early enough to try again after an error, and the
+        /// order still names the old certificate.
+        #[tokio::test]
+        async fn a_window_at_the_very_end_leaves_time_for_the_renewal() {
+            // The lifetime, and how long before its end the renewal is.
+            for (lifetime, margin) in [
+                (TimeDelta::days(90), TimeDelta::hours(24)),
+                (TimeDelta::hours(160), TimeDelta::hours(16)),
+            ] {
+                let end = start() + lifetime;
+                for length in [TimeDelta::milliseconds(500), margin] {
+                    let (clock, cache, ca) = rig();
+                    let old = make_bundle_with(NAME, start(), end, 7, true);
+                    cache.insert(NAME, old.clone()).unwrap();
+                    let _watched = cache.resolver_for(NAME, ca.clone()).unwrap();
+                    ca.answers(move |_| window(end - length, end));
+                    while ca.orders().is_empty() && clock.now() <= end {
+                        clock.advance(TimeDelta::minutes(30));
+                        ask(&cache, &ca).await;
+                        cache.renew_due_domains(ca.as_ref()).await;
+                    }
+                    let left = end - clock.now();
+                    let want = margin - TimeDelta::minutes(30);
+                    assert_eq!(left, want, "{lifetime}, a window of {length}");
+                    assert_eq!(ca.orders(), [Some(id(&old))]);
+                }
             }
         }
 
@@ -5136,6 +5168,46 @@ mod tests {
                 clock.advance(TimeDelta::hours(4));
             }
             assert!(renew_at(&cache) < day(21));
+        }
+
+        /// A lookup before control has answered can leave a question or a renewal for a name without a listener.
+        /// If control does not give the node that name, no timer runs for it. If control does, the loop goes on
+        /// with it at once, and also after a later lookup.
+        #[tokio::test(start_paused = true)]
+        async fn a_name_that_is_not_ours_gives_no_timer() {
+            for (what, age) in [("question", 1), ("renewal", 61)] {
+                for later in [false, true] {
+                    let (clock, cache, ca) = rig();
+                    clock.advance(TimeDelta::days(age));
+                    let live = Arc::new(Ca {
+                        clock: clock.clone(),
+                        answer: Mutex::new(Box::new(|_| Ok(None))),
+                        asked: Mutex::default(),
+                        orders: Mutex::default(),
+                        allowed: AtomicBool::new(false),
+                        silent: AtomicBool::new(false),
+                    });
+                    let done = || live.asked() + live.orders().len();
+                    let _loop = cache.spawn_renewal_loop(live.clone());
+                    settle().await;
+                    // `ca` goes by the cached netmap, and `live` by the one of control.
+                    cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+                    settle().await;
+                    let delay = cache.next_wakeup_delay_for(&|d| live.owns(d));
+                    assert_eq!(delay, None, "{what}");
+                    assert_eq!(done(), 0, "{what}: not ours");
+
+                    live.allowed.store(true, Ordering::SeqCst);
+                    if later {
+                        cache.get_or_issue(NAME, None, ca.as_ref()).await.unwrap();
+                    } else {
+                        cache.wake_loops();
+                    }
+                    settle().await;
+                    assert!(done() > 0, "{what}: ours now, later {later}");
+                    assert_eq!(cache.next_wakeup_delay(), None, "{what}: done");
+                }
+            }
         }
 
         /// The CA is not asked for a certificate that is due, has expired or was replaced, and a late answer for a
