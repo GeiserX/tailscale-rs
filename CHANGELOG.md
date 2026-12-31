@@ -103,6 +103,52 @@ Record breaking or significant changes here. All dates are UTC.
 * **tls:** order a new certificate if the stored one ends before it begins ([8fc9f46](https://github.com/GeiserX/tailscale-rs/commit/8fc9f465677f07ad372862a8f6bd0f664278a059))
 * **tls:** use the certificate folder in a node that is started ([952a81b](https://github.com/GeiserX/tailscale-rs/commit/952a81bf302b00e2eb766d44048990c1600d2e99))
 
+<!-- changelog.d -->
+### Change details
+
+* **acme:** If the CA limits the request for a new nonce at the end of the ten minutes of an order, the
+  error is now `CertError::RateLimited` with the wait. Before, the error was the last server error,
+  without the wait, and the next call could ask the CA up to about ten seconds too early.
+* **tls:** After a restart, the certificate names of the network map that the node restores from
+  `Config::netmap_cache_dir` count before control answers, as in Go. Before, `Device::listen_tls`,
+  `Device::get_certificate` and `Device::cert_pair` failed with `CertError::NoNetmap` until control sent
+  the first map. A map of another node key, or of an expired one, does not count. Until control answers,
+  only a certificate that is stored in `Config::cert_dir` is given out. Without one the error is still
+  `NoNetmap`, and no order starts. A renewal that is due starts with the first map of control.
+  `Device::cert_domains` stays empty until then.
+* **tls:** With the new `Config::cert_dir`, a node keeps its TLS certificates and its ACME account key on
+  disk, so a restart no longer orders a new certificate. Let's Encrypt gives 5 certificates per 7 days for
+  the same names. `tsnet::Server` uses `certs` in its state directory, as Go does, and
+  the account key that Go wrote there. The default for `Config` is still memory only, and the first order
+  then writes a warning.
+* **tls:** A node now uses one ACME account for all its orders. Before, each order made a new account, also
+  each renewal.
+* **control:** The node tells control which exit node it uses, and each change of it.
+* **control:** The admin console now shows more of the host, as for Go's client: the model of a Linux
+  device, whether it runs a desktop, and the variant of its processor that the program was built for. It
+  also knows Synology, QNAP, TrueNAS, Unraid, OpenWrt and other systems by name and version, the version
+  of Windows, Windows Server, and Azure.
+* **control:** `Config::program` says what the program is that runs the node: how it is packaged,
+  whether it can update itself, and whether it keeps the state of the node encrypted. The default is a
+  program that embeds the library, as before.
+  With `auto_update_apply`, a node now tells control that it allows updates only if
+  `ProgramInfo::can_update` is set too, because the library has no updater. A node with a TUN device no
+  longer calls itself a userspace node.
+* **control:** The admin console now shows that a node with `block_incoming` refuses incoming connections.
+* **linux:** If one of `iptables` and `ip6tables` is missing and the other one does not answer in time,
+  the node now chooses iptables, as Go does. Before, it chose nftables, as on a host without iptables.
+* **linux:** With the host firewall rules of the node, its UDP port is now reachable from `100.64.0.0/10`
+  outside the tunnel, as in a normal start of Go. Before, these rules refused a peer that has such an
+  address from its provider. A ChromeOS VM was refused too, on a host that drops incoming traffic by
+  default. The rules for all other ports are the same as before.
+* **control:** Control now hears when the host refuses the node's routes or addresses, and when a
+  distribution upgrade turned off the apt source of Tailscale. The admin console can show both.
+* **control:** `Config::tailnet` names the tailnet that the node should join, as in Go's `ipn.Prefs`.
+  With `required:` in front, the control server refuses a login to another tailnet.
+  `tsnet::Server::tailnet` takes the ID of the tailnet, and `Server::up` returns an error if the node is
+  in another one.
+<!-- /changelog.d -->
+
 ## [0.73.0](https://github.com/GeiserX/tailscale-rs/compare/v0.72.1...v0.73.0) (2026-12-30)
 
 
