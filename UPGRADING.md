@@ -19,8 +19,9 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   `UnknownTailnet`. If your own `StateStore` encrypts what it writes, implement `is_encrypted`.
 - With the `acme` feature, set `Config::cert_dir` to a folder that stays. Otherwise each new start that needs a
   TLS certificate still orders a new one, and Let's Encrypt gives 5 per 7 days for the same names.
-  `tsnet::Server` sets it to `certs` in its state directory, also in the default one. The first start with the folder orders one
-  more certificate. Private keys of old names stay in the folder.
+  `tsnet::Server` sets it to `certs` in its state directory, also in the default one. The first start with
+  the folder orders one more certificate. Private keys of old names stay in the folder. The C library, the
+  Python `Device` and Elixir have no option for the folder yet.
 
 ### Data that the node sends to the control server
 
