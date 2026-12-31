@@ -12,7 +12,7 @@ use ts_host_net::{
     HostDns, HostNetError, HostRoutes, LinuxNetfilter, NetfilterMode, check_old_exit_routes,
     host_net,
 };
-use ts_test_util::{firewall_rules, in_new_netns, log_messages, sh};
+use ts_test_util::{firewall_rules, in_new_netns, log_messages, sh, try_sh};
 
 /// A LAN with a default route, and an interface that stands for the TUN.
 fn links() {
@@ -909,6 +909,9 @@ fn root_a_start_after_a_crash_takes_over_only_its_own_routes_in_main() {
         "-4 route add 203.0.113.0/24 dev ts0 proto static metric 50",
         "-4 route add 198.51.100.0/24 dev ts0 proto static metric 50",
         "-4 route add 10.9.0.0/16 dev ts0",
+        // The words that name this one also name the next one, so it gets no command.
+        "-4 route add 10.11.0.0/16 dev ts0 proto static",
+        "-4 route add 10.11.0.0/16 dev ts0 proto static metric 50",
         "-6 route add 2001:db8:9::/48 dev ts0 proto static metric 100",
         "-6 route add fd7a:115c:a1e0::/48 dev ts0 proto static metric 100",
         "-6 route add 2001:db8:7::/48 dev ts0",
@@ -945,12 +948,15 @@ fn root_a_start_after_a_crash_takes_over_only_its_own_routes_in_main() {
             "{seen}"
         );
     }
-    // Each foreign route is named once, with a command that removes it and no other.
+    // Each foreign route is named once, with a command that removes it and no other. A second run of the
+    // command finds nothing.
     host.apply_routes(&wanted).unwrap();
     drop(guard);
     let messages = messages.lock().unwrap().clone();
     let commands = remove_commands(&messages);
-    assert_eq!(commands.len(), foreign.len(), "{messages:?}");
+    assert_eq!(commands.len(), foreign.len() - 1, "{messages:?}");
+    let by_hand = messages.iter().filter(|m| m.contains("remove it by hand"));
+    assert_eq!(by_hand.count(), 1, "{messages:?}");
     for command in &commands {
         let table = main_table();
         sh(command);
@@ -958,9 +964,11 @@ fn root_a_start_after_a_crash_takes_over_only_its_own_routes_in_main() {
         let gone: Vec<_> = table.lines().filter(|l| !rest.contains(l)).collect();
         assert_eq!(gone.len(), 1, "{command}: {gone:?}");
         assert!(!gone[0].contains(" proto 82 "), "{command}: {gone:?}");
+        try_sh(command).unwrap_err();
+        assert_eq!(main_table(), rest, "{command}");
     }
     for route in foreign {
-        sh(&format!("ip {route}"));
+        sh(&format!("ip {}", route.replace(" add ", " replace ")));
     }
     assert_eq!(main_table(), complete);
     host.teardown();
