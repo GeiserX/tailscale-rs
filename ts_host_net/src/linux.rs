@@ -1872,6 +1872,8 @@ mod imp {
                     // Routes that an earlier look found stay known, so that a stop takes them out.
                     if refused.tun_is_clear {
                         self.left_v6 = Some(Vec::new());
+                    } else if self.left_v6.as_ref().is_some_and(Vec::is_empty) {
+                        self.left_v6 = None;
                     }
                     return self.v6_rules_failed(&refused.error);
                 }
@@ -2500,7 +2502,7 @@ mod imp {
     pub(super) fn check_main_table(family: Family, if_name: &str, dump: &str) -> MainRoutes {
         let routes = read_routes(dump);
         let mut found = MainRoutes::default();
-        if !shows_protocols(dump) {
+        if !shows_protocols(family, &routes) {
             return found;
         }
         for route in &routes {
@@ -2532,15 +2534,17 @@ mod imp {
         found
     }
 
-    /// Whether the `ip` that printed `dump` of table `main` shows the protocol of a route. The one of BusyBox
-    /// never does. The routes that the kernel sets for the addresses of the host have one, so a dump of
-    /// iproute2 says `proto` somewhere.
-    fn shows_protocols(dump: &str) -> bool {
-        dump.split_whitespace().any(|word| word == "proto")
+    /// Whether the `ip` that printed these `routes` of table `main` shows the protocol of a route. The one of
+    /// BusyBox never does. The routes that the kernel sets for the addresses of the host have one, so iproute2
+    /// prints one somewhere. An IPv6 table can be without such a route, but there iproute2 prints `pref` for
+    /// each one, and BusyBox does not.
+    fn shows_protocols(family: Family, routes: &[ShownRoute<'_>]) -> bool {
+        let shown = |key| routes.iter().any(|route| route.value(key).is_some());
+        shown("proto") || family == Family::V6 && shown("pref")
     }
 
     /// The halves of the default route that a crashed node left in `main`, as in [`old_exit_routes`], in
-    /// a dump of that table: what to say about them, with the commands that remove them.
+    /// a dump of that table: what to say about each, with a command that removes it if one is safe.
     fn exit_routes_in_main(family: Family, if_name: &str, dump: &str) -> Vec<String> {
         let routes = read_routes(dump);
         let old = routes.iter().filter(|route| {
@@ -2549,7 +2553,7 @@ mod imp {
             half && route.kind.is_none() && (marked || route.goes_to(if_name))
         });
         old.map(|route| {
-            let remove = match shows_protocols(dump) {
+            let remove = match shows_protocols(family, &routes) {
                 true => route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes),
                 false => by_hand(family, MAIN_ROUTE_TABLE),
             };
@@ -2731,6 +2735,7 @@ mod imp {
         /// Whether the kernel can delete `other` for a command with this destination and `words`
         /// (`fib_table_delete`, `ip6_route_del`). It takes the first route that has all of them, so what the
         /// command does not name can be anything. Only the source and the type of service must be the same.
+        /// For IPv6 it takes one with a next hop object without a look at the interface and the gateway.
         fn hit_by(
             &self,
             words: &[(&'static str, &str)],
@@ -2739,14 +2744,15 @@ mod imp {
         ) -> bool {
             let [dst, select, _] = self.key(family);
             let [other_dst, other_select, metric] = other.key(family);
+            let any_hop = family == Family::V6 && other.value("nhid").is_some();
             dst == other_dst
                 && select == other_select
                 && words.iter().all(|&(key, value)| match key {
                     // The number 0 stands for any metric.
                     "metric" => value == "0" || metric == value,
                     "proto" => other.value("proto").unwrap_or("boot") == value,
-                    "dev" => other.goes_to(value),
-                    "via" => other.multipath || other.value("via") == Some(value),
+                    "dev" => any_hop || other.goes_to(value),
+                    "via" => any_hop || other.multipath || other.value("via") == Some(value),
                     "nhid" => other.value("nhid") == Some(value),
                     _ => true,
                 })
@@ -6194,12 +6200,43 @@ mod tests {
 
     /// The user can run a command late or two times. So there is one only if its words match no other route
     /// of the table: the kernel takes any metric and any protocol for one that is not named.
+    ///
+    /// For IPv6, it takes a route with a next hop object also if the command names another interface.
     #[test]
     fn a_command_that_can_hit_another_route_is_not_given() {
         let hops = "proto static \n\tnexthop dev tun0 weight 1 \n\tnexthop dev lan0 weight 1 ";
         let first = "10.9.0.0/16 dev tun0 proto static scope link";
         let command = Some("ip -4 route del 10.9.0.0/16 dev tun0 proto static table main");
+        let first_v6 = "2001:db8:9::/48 dev tun0 proto static metric 100 pref medium";
+        let command_v6 =
+            Some("ip -6 route del 2001:db8:9::/48 dev tun0 proto static metric 100 table main");
         for (route, next, remove) in [
+            (
+                first_v6,
+                "2001:db8:9::/48 nhid 10 via fe80::1 dev lan0 proto static metric 100 pref medium",
+                None,
+            ),
+            (
+                "2001:db8:9::/48 via fe80::2 dev tun0 proto static metric 100 pref medium",
+                "2001:db8:9::/48 nhid 10 via fe80::1 dev lan0 proto static metric 100 pref medium",
+                None,
+            ),
+            (
+                first_v6,
+                "2001:db8:9::/48 nhid 10 via fe80::1 dev lan0 proto static metric 200 pref medium",
+                command_v6,
+            ),
+            (
+                first_v6,
+                "2001:db8:9::/48 via fe80::1 dev lan0 proto static metric 100 pref medium",
+                command_v6,
+            ),
+            // For IPv4 it refuses the one with the object.
+            (
+                first,
+                "10.9.0.0/16 nhid 10 via 192.0.2.1 dev lan0 proto static metric 50",
+                command,
+            ),
             // The same route with a metric is next in line.
             (
                 first,
@@ -6244,14 +6281,18 @@ mod tests {
             ),
         ] {
             let dump = format!("{route}\n{next}\n");
-            let found = imp::check_main_table(Family::V4, "tun0", &dump);
+            let (family, flag) = match route.contains("2001:") {
+                true => (Family::V6, "-6"),
+                false => (Family::V4, "-4"),
+            };
+            let found = imp::check_main_table(family, "tun0", &dump);
             let text = &found.other[0].text;
             match remove {
                 Some(remove) => assert!(text.contains(&format!("`{remove}`")), "{dump}{text}"),
                 None => {
                     assert!(!text.contains("route del"), "{dump}{text}");
                     assert!(
-                        text.contains("route show table main` and remove it by hand"),
+                        text.contains(&format!("`ip {flag} route show table main` and remove it")),
                         "{dump}{text}"
                     );
                 }
@@ -6424,6 +6465,22 @@ mod tests {
             assert!(text.contains("remove it by hand"), "{text}");
             assert!(!text.contains("route del"), "{text}");
         }
+    }
+
+    /// On a host without IPv6 on its LAN, an old version can have left the only routes of the table. They have
+    /// no protocol, but `ip` would show one. The name of an interface says nothing about that.
+    #[test]
+    fn an_ipv6_table_with_unmarked_routes_only_still_gives_commands() {
+        let dump = "::/1 dev proto metric 1024 pref medium\n";
+        let command = "`ip -6 route del ::/1 dev proto proto boot metric 1024 table main`";
+        let found = imp::check_main_table(Family::V6, "proto", dump);
+        assert!(found.other[0].text.contains(command), "{found:?}");
+        let read = |_| Ok(dump.to_owned());
+        let (text, _) = imp::look_for_exit_routes("proto", &[Family::V6], read);
+        assert!(text.unwrap().contains(command));
+        // The same from BusyBox.
+        let dump = "::/1 dev proto  metric 1024 \n";
+        assert_eq!(imp::check_main_table(Family::V6, "proto", dump).other, []);
     }
 
     /// `ip -6 route show` can fail on a kernel without IPv6. That is no reason for a warning at each start.
