@@ -2305,7 +2305,7 @@ mod imp {
     ) -> Result<(), HostNetError> {
         if let Err(error) = &claim {
             if error.kind() == ErrorKind::AddrInUse {
-                tracing::info!("a node runs in this network namespace; its DNS settings stay");
+                tracing::info!("a node runs in this network namespace; its settings stay");
                 return Ok(());
             }
             tracing::warn!(%error, "cannot see whether a node runs in this network namespace");
