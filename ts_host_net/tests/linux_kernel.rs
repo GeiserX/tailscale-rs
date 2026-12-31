@@ -452,8 +452,12 @@ fn kernel_changes<T>(work: impl FnOnce() -> T) -> (T, String) {
     // The kernel reports each change. A route of the test marks the begin and the end.
     let changes = |marker: &str| {
         let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            sh(&format!("ip route replace {marker} dev lan0 table 99"));
+        // The kernel does not report a route that is already there. The monitor may still start at the
+        // first one, so each has another metric.
+        for metric in 1.. {
+            sh(&format!(
+                "ip route add {marker} dev lan0 table 99 metric {metric}"
+            ));
             std::thread::sleep(Duration::from_millis(50));
             let seen = std::fs::read_to_string(&log).unwrap();
             if seen.contains(marker) {
@@ -461,6 +465,7 @@ fn kernel_changes<T>(work: impl FnOnce() -> T) -> (T, String) {
             }
             assert!(Instant::now() < end, "no {marker} in:\n{seen}");
         }
+        unreachable!("the loop has no end");
     };
     changes("203.0.113.1");
     let result = work();
