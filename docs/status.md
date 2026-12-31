@@ -84,7 +84,8 @@ These are features that are currently implemented:
     - Taildrop send and receive over a direct path, including waiting for received files
     - HTTPS certificates through ACME DNS-01 (`listen_tls`, `get_certificate`, feature `acme`). A
       certificate is renewed when the CA says so (ACME Renewal Information), or else at two thirds of
-      its lifetime, and a running TLS listener serves the new one without a restart
+      its lifetime, and a running TLS listener serves the new one without a restart. After a restart
+      with a certificate that is past two thirds, the node renews at once, while Go asks the CA first
     - Tailscale Serve: the stored config in Go's `ipn.ServeConfig` shape (`set_serve_config`), and the
       `Tailscale-User-*` identity headers on proxied requests
     - Tailscale Funnel, the client leg (`listen_funnel`)
