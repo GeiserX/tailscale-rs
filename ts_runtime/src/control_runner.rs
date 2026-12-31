@@ -2191,18 +2191,18 @@ impl AcmeSetDnsIssuer {
 }
 
 #[cfg(feature = "acme")]
-impl ts_control::CertIssuer for AcmeSetDnsIssuer {
-    fn issue(
+type CertFuture<'a, T> =
+    core::pin::Pin<Box<dyn Future<Output = Result<T, ts_control::CertError>> + Send + 'a>>;
+
+#[cfg(feature = "acme")]
+impl AcmeSetDnsIssuer {
+    /// Order a certificate for `domain`, in the place of the one with the ID `replaces`.
+    fn order(
         &self,
         domain: &str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn core::future::Future<Output = Result<ts_control::CertBundle, ts_control::CertError>>
-                + Send
-                + '_,
-        >,
-    > {
-        let domain = domain.to_string();
+        replaces: Option<&str>,
+    ) -> CertFuture<'_, ts_control::CertBundle> {
+        let (domain, replaces) = (domain.to_string(), replaces.map(str::to_owned));
         Box::pin(async move {
             // An order needs control for its TXT record. Before control has answered, it could only fail, and
             // count for the limits of the CA. A stored certificate needs no order.
@@ -2210,9 +2210,26 @@ impl ts_control::CertIssuer for AcmeSetDnsIssuer {
                 return Err(ts_control::CertError::NoNetmap);
             }
             let keys = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let issued = issue_cert_pair_inner(&self.config, &keys, &domain).await?;
+            let replaces = replaces.as_deref();
+            let issued = issue_cert_pair_inner(&self.config, &keys, &domain, replaces).await?;
             Ok(ts_control::CertBundle::from(issued))
         })
+    }
+}
+
+#[cfg(feature = "acme")]
+impl ts_control::CertIssuer for AcmeSetDnsIssuer {
+    fn issue(&self, domain: &str) -> CertFuture<'_, ts_control::CertBundle> {
+        self.order(domain, None)
+    }
+
+    fn renew(&self, domain: &str, replaces: &str) -> CertFuture<'_, ts_control::CertBundle> {
+        self.order(domain, Some(replaces))
+    }
+
+    fn renewal_info(&self, cert_id: &str) -> CertFuture<'_, Option<ts_control::RenewalInfo>> {
+        let cert_id = cert_id.to_string();
+        Box::pin(async move { ts_control::acme::renewal_info(&acme_directory()?, &cert_id).await })
     }
 
     /// A domain control lists in this node's `CertDomains`, or the wildcard over one while the node
@@ -2241,17 +2258,16 @@ struct RenewalIssuer(AcmeSetDnsIssuer);
 
 #[cfg(feature = "acme")]
 impl ts_control::CertIssuer for RenewalIssuer {
-    fn issue(
-        &self,
-        domain: &str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn core::future::Future<Output = Result<ts_control::CertBundle, ts_control::CertError>>
-                + Send
-                + '_,
-        >,
-    > {
+    fn issue(&self, domain: &str) -> CertFuture<'_, ts_control::CertBundle> {
         self.0.issue(domain)
+    }
+
+    fn renew(&self, domain: &str, replaces: &str) -> CertFuture<'_, ts_control::CertBundle> {
+        self.0.renew(domain, replaces)
+    }
+
+    fn renewal_info(&self, cert_id: &str) -> CertFuture<'_, Option<ts_control::RenewalInfo>> {
+        self.0.renewal_info(cert_id)
     }
 
     fn owns(&self, domain: &str) -> bool {
@@ -2266,6 +2282,13 @@ const ACME_DIRECTORY: &str = ts_control::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
 /// A closed port of this host, so that no test of this crate can reach a real CA, also by mistake.
 #[cfg(all(feature = "acme", test))]
 const ACME_DIRECTORY: &str = "https://127.0.0.1:1/directory";
+
+#[cfg(feature = "acme")]
+fn acme_directory() -> Result<url::Url, ts_control::CertError> {
+    ACME_DIRECTORY.parse().map_err(|e| {
+        ts_control::CertError::Acme(format!("parsing Let's Encrypt directory URL: {e}"))
+    })
+}
 
 /// Shared issuance core for [`AcmeSetDnsIssuer`]: load (or generate) the
 /// ACME account key, target Let's Encrypt production, and run one DNS-01 issuance, returning the
@@ -2283,6 +2306,7 @@ async fn issue_cert_pair_inner(
     config: &ts_control::Config,
     keys: &ts_keys::NodeState,
     name: &str,
+    replaces: Option<&str>,
 ) -> Result<ts_control::acme::IssuedCert, ts_control::CertError> {
     let account_key = match (keys.acme_account_key.as_deref(), &config.cert_cache) {
         (Some(der), _) => ts_control::acme::AcmeAccountKey::from_pkcs8(der)?,
@@ -2290,10 +2314,9 @@ async fn issue_cert_pair_inner(
         // Not in a running node: its control runner sets the cache.
         (None, None) => ts_control::acme::AcmeAccountKey::generate()?.0,
     };
-    let directory = ACME_DIRECTORY.parse().map_err(|e| {
-        ts_control::CertError::Acme(format!("parsing Let's Encrypt directory URL: {e}"))
-    })?;
-    ts_control::issue_cert_pair_via_setdns(config, keys, name, &account_key, &directory).await
+    let directory = acme_directory()?;
+    ts_control::renew_cert_pair_via_setdns(config, keys, name, replaces, &account_key, &directory)
+        .await
 }
 
 /// Read what an earlier run left on disk, in the order enforcement needs: open the stored
@@ -4565,7 +4588,9 @@ mod cert_owner_tests {
     use tokio::sync::watch;
     use ts_control::CertIssuer as _;
 
-    use super::{ACME_DIRECTORY, AcmeSetDnsIssuer, CertScope, issue_cert_pair_inner};
+    use super::{
+        ACME_DIRECTORY, AcmeSetDnsIssuer, CertScope, RenewalIssuer, issue_cert_pair_inner,
+    };
 
     /// An order that a test starts with a good account key ends on this host.
     #[tokio::test]
@@ -4579,9 +4604,24 @@ mod cert_owner_tests {
             ..Default::default()
         };
         let keys = ts_keys::NodeState::generate();
-        let order = issue_cert_pair_inner(&config, &keys, "self.example.ts.net");
+        let order = issue_cert_pair_inner(&config, &keys, "self.example.ts.net", None);
         let order = tokio::time::timeout(core::time::Duration::from_secs(5), order).await;
         assert!(order.expect("it ends at once").is_err());
+
+        // The question for the renewal time goes to the same place, also through the issuer of the loop.
+        let (_scope, scope) = watch::channel(CertScope::default());
+        let keys = Arc::new(std::sync::RwLock::new(Arc::new(keys)));
+        let issuer = RenewalIssuer(AcmeSetDnsIssuer {
+            config,
+            keys,
+            scope,
+        });
+        let answer = issuer.renewal_info("a.b");
+        let answer = tokio::time::timeout(core::time::Duration::from_secs(5), answer).await;
+        assert!(matches!(
+            answer.expect("it ends at once"),
+            Err(ts_control::CertError::Io(_))
+        ));
     }
 
     /// The runtime's issuer owns its `CertDomains` and the wildcard over each (Go

@@ -2617,8 +2617,8 @@ impl Device {
     /// **`min_validity`.** Matches Go's `CertPairWithValidity` (`feature/acme/cert.go:175-181`):
     /// reuses the cached certificate when it has at least `min_validity` of its lifetime
     /// remaining, or renews synchronously otherwise. When `min_validity` is `None` (or zero),
-    /// returns the cached valid certificate and triggers background renewal if it is past 2/3 of
-    /// its lifetime.
+    /// returns the cached valid certificate and triggers background renewal if it is past the time that
+    /// the CA named for it, or past 2/3 of its lifetime if the CA named none.
     ///
     /// Fail-closed: returns a [`ts_control::CertError`] (never a self-signed or partial pair) on any
     /// ACME/HTTP failure. SaaS-only: a self-hosted control plane may 501 on set-dns, surfaced as
@@ -2639,8 +2639,8 @@ impl Device {
     ///
     /// With the `acme` feature, obtains (or reuses from cache) a real Let's Encrypt cert and
     /// backs the acceptor with a dynamic [`ts_control::DomainCertResolver`], so background
-    /// renewals at 2/3 of lifetime take effect for new handshakes without restarting the listener
-    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Handshakes fail, as in Go, while control
+    /// renewals, at the time that the CA names or at 2/3 of lifetime, take effect for new handshakes
+    /// without restarting the listener (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Handshakes fail, as in Go, while control
     /// does not let this node hold a certificate for `cfg.name`: it must be one of the
     /// [`cert_domains`](Self::cert_domains), or the wildcard of one if the node may use wildcards.
     ///
