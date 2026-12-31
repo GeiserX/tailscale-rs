@@ -449,7 +449,7 @@ mod tests {
         let config = crate::Config::default();
         let keystate = ts_keys::NodeState::generate();
         let (account_key, _der) = crate::acme::AcmeAccountKey::generate().expect("generate");
-        let directory = url::Url::parse(crate::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY).unwrap();
+        let directory = "http://127.0.0.1:1/dir".parse().unwrap();
 
         let err = issue_certificate_via_setdns(
             &config,

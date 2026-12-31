@@ -537,6 +537,9 @@ impl CacheState {
     }
 }
 
+/// The held lock of a domain. Work that goes on without its caller keeps a copy.
+pub(crate) type DomainGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 /// Normalize a domain key by trimming any trailing dot (RFC 6066 §3 / Go `feature/acme/cert.go:97`)
 /// and lowercasing ASCII, since DNS names are case-insensitive. Cache, watcher, retry and lock keys
 /// all use this form, so case-only variants share one entry.
@@ -742,7 +745,7 @@ impl CertCache {
         // Acquire the per-domain lock and re-check in case another concurrent caller just issued
         // or renewed the certificate (Go `feature/acme/cert.go:347-363`).
         let lock = self.domain_lock(domain);
-        let _guard = lock.lock().await;
+        let guard: DomainGuard = Arc::new(lock.lock_owned().await);
 
         // Ownership can change while the lock is awaited (control revokes a capability): check it
         // again before the cache too, which another caller may have filled meanwhile.
@@ -774,7 +777,7 @@ impl CertCache {
         }
 
         self.check_rate_limit(domain)?;
-        let bundle = self.issue(domain, issuer).await?;
+        let bundle = self.issue(domain, issuer, &guard).await?;
         // An order takes a while. Control can withdraw the name before it ends.
         if !issuer.owns(domain) {
             return Err(CertError::NotCertDomain(domain.to_string()));
@@ -785,7 +788,12 @@ impl CertCache {
 
     /// Call `issuer` for `domain`, and remember a rate limit that it reports. The caller holds the
     /// lock of the domain, so whoever waits for it sees the limit.
-    async fn issue(&self, domain: &str, issuer: &dyn CertIssuer) -> Result<CertBundle, CertError> {
+    async fn issue(
+        &self,
+        domain: &str,
+        issuer: &dyn CertIssuer,
+        guard: &DomainGuard,
+    ) -> Result<CertBundle, CertError> {
         // Both callers checked that an earlier limit is over. Without this, a wall clock that is set
         // back could make it active again.
         self.state
@@ -808,7 +816,7 @@ impl CertCache {
         // Whatever happens to it next: the order counts for the limits of the CA.
         #[cfg(feature = "acme")]
         if let (Ok(bundle), Some(store)) = (&result, &self.store)
-            && let Err(e) = store.save(domain, bundle).await
+            && let Err(e) = store.save(domain, bundle, guard).await
         {
             tracing::warn!(
                 domain = %domain,
@@ -816,6 +824,8 @@ impl CertCache {
                 "cannot store the new TLS certificate; it is used until this node stops"
             );
         }
+        #[cfg(not(feature = "acme"))]
+        let _ = guard;
         if let Err(CertError::RateLimited {
             retry_after,
             detail,
@@ -1240,9 +1250,9 @@ impl CertCache {
         // certificate meanwhile, a lock timeout must not record a failure against it.
         let seen_gen = self.entry_generation(domain);
         let lock = self.domain_lock(domain);
-        let Some(_guard) = (match deadline {
-            Some(d) => tokio::time::timeout_at(d, lock.lock()).await.ok(),
-            None => Some(lock.lock().await),
+        let Some(guard) = (match deadline {
+            Some(d) => tokio::time::timeout_at(d, lock.lock_owned()).await.ok(),
+            None => Some(lock.lock_owned().await),
         }) else {
             let err = CertError::Acme(format!(
                 "certificate renewal timed out after {}s waiting for the domain lock",
@@ -1251,6 +1261,7 @@ impl CertCache {
             self.log_renewal_failure_if_generation(domain, seen_gen, &err);
             return Err(err);
         };
+        let guard: DomainGuard = Arc::new(guard);
 
         // Re-check under the domain lock in case demand disappeared, the issuer no longer owns the
         // domain (control revoked it during the wait), or a concurrent synchronous call already
@@ -1284,7 +1295,7 @@ impl CertCache {
             }
         }
 
-        let result = match self.issue(domain, issuer).await {
+        let result = match self.issue(domain, issuer, &guard).await {
             // Control withdrew the name during the order. That is no failure to back off from.
             Ok(_) if !issuer.owns(domain) => return Ok(()),
             Ok(bundle) => self.store_bundle(domain, bundle, Origin::Ordered),
@@ -3955,6 +3966,50 @@ mod tests {
                 assert!(cache.renew_due_domains(&rig.ca).await.is_empty());
                 assert_eq!(rig.ca.calls(), 1);
             }
+        }
+
+        /// A caller that leaves while its certificate is written does not let the next one start: that one would
+        /// read the old file and order again.
+        #[test]
+        fn the_lock_of_a_name_lasts_until_the_file_is_written() {
+            use futures_util::FutureExt as _;
+
+            // The one thread for files is busy from the order on, so the write has to wait.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            struct Busy<'a>(&'a Rig, Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+            impl CertIssuer for Busy<'_> {
+                fn issue(
+                    &self,
+                    domain: &str,
+                ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+                {
+                    let busy = self.1.lock().unwrap().take().unwrap();
+                    drop(tokio::task::spawn_blocking(move || busy.recv()));
+                    self.0.ca.issue(domain)
+                }
+            }
+            runtime.block_on(async {
+                let rig = Rig::new("write");
+                let (release, busy) = std::sync::mpsc::channel();
+                let ca = Busy(&rig, Mutex::new(Some(busy)));
+                let cache = rig.start();
+                let mut call = Box::pin(cache.get_or_issue(NAME, None, &ca));
+                while rig.ca.calls() == 0 {
+                    assert!((&mut call).now_or_never().is_none());
+                    tokio::task::yield_now().await;
+                }
+                drop(call);
+                let lock = cache.domain_lock(NAME);
+                assert!(!rig.file().exists());
+                assert!(lock.try_lock().is_err(), "the write is still to come");
+
+                release.send(()).unwrap();
+                rig.get(&cache).await.unwrap();
+                assert_eq!(rig.ca.calls(), 1, "the next caller finds the file");
+            });
         }
 
         /// Two nodes of one process with the same folder, and two callers of each, place one order.

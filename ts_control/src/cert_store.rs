@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 use crate::{
     acme::AcmeAccountKey,
     cert::{CertError, certified_key_from_pem},
-    cert_cache::{CertBundle, parse_cert_validity},
+    cert_cache::{CertBundle, DomainGuard, parse_cert_validity},
     private_file,
 };
 
@@ -55,7 +55,7 @@ pub(crate) struct CertStore {
     /// One order at a time for a name, also for two nodes of this process.
     pub(crate) domain_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while the account key is read or made, so that two first orders make one.
-    account: tokio::sync::Mutex<()>,
+    account: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CertStore {
@@ -76,7 +76,7 @@ impl CertStore {
         let store = Arc::new(Self {
             dir: dir.clone(),
             domain_locks: Mutex::default(),
-            account: tokio::sync::Mutex::new(()),
+            account: Arc::default(),
         });
         stores.insert(dir, Arc::downgrade(&store));
         store
@@ -92,22 +92,33 @@ impl CertStore {
         Ok(judge(domain, &text, now))
     }
 
-    /// Replace the certificate of `domain`. The old file stays until the new one is complete.
-    pub(crate) async fn save(&self, domain: &str, bundle: &CertBundle) -> Result<(), CertError> {
+    /// Replace the certificate of `domain`. The old file stays until the new one is complete. The write goes on
+    /// if the caller stops waiting, and it holds `guard`, the lock of the domain, until it ends.
+    pub(crate) async fn save(
+        &self,
+        domain: &str,
+        bundle: &CertBundle,
+        guard: &DomainGuard,
+    ) -> Result<(), CertError> {
         let path = self.path(domain)?;
         let text = Zeroizing::new(format!(
             "{}\n{}",
             bundle.key_pem.trim_end(),
             bundle.cert_chain_pem
         ));
-        blocking(move || write(&path, &text)).await?;
+        let guard = Arc::clone(guard);
+        blocking(move || {
+            let _guard = guard;
+            write(&path, &text)
+        })
+        .await?;
         Ok(())
     }
 
     /// The account key of this folder, a new one if there is none or the file is damaged. A complete key that
     /// this node cannot use is an error. Its file stays, because it can be the only copy.
     pub(crate) async fn account_key(&self) -> Result<AcmeAccountKey, CertError> {
-        let _one = self.account.lock().await;
+        let one = Arc::clone(&self.account).lock_owned().await;
         let path = self.dir.join(ACCOUNT_KEY_FILE);
         let from = path.clone();
         if let Some(text) = blocking(move || read(&from)).await? {
@@ -131,8 +142,13 @@ impl CertStore {
         }
         let (key, der) = AcmeAccountKey::generate()?;
         let text = account_key_to_pem(&Zeroizing::new(der));
-        // Before the first request with it. Otherwise each start would make a new account.
-        blocking(move || write(&path, &text)).await?;
+        // Before the first request with it. Otherwise each start would make a new account. The write goes on
+        // if the caller stops waiting, so it holds the lock.
+        blocking(move || {
+            let _one = one;
+            write(&path, &text)
+        })
+        .await?;
         Ok(key)
     }
 
@@ -456,6 +472,41 @@ mod tests {
         assert_ne!(store.account_key().await.unwrap().public_xy(), public);
         assert_ne!(std::fs::read_to_string(&file).unwrap(), first);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A caller that leaves while the new key is written does not let the next one make another key.
+    #[test]
+    fn the_lock_of_the_account_key_lasts_until_the_file_is_written() {
+        use futures_util::FutureExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = scratch("account-write");
+            let store = CertStore::open(&dir);
+            let mut call = Box::pin(store.account_key());
+            assert!((&mut call).now_or_never().is_none(), "it reads");
+
+            // The one thread for files is busy after the read, so the write has to wait.
+            let (started, start) = tokio::sync::oneshot::channel();
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                busy.recv()
+            });
+            start.await.unwrap();
+            assert!((&mut call).now_or_never().is_none(), "it writes");
+            drop(call);
+            assert!(store.account.try_lock().is_err());
+
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            let key = store.account_key().await.unwrap().public_xy();
+            assert_eq!(store.account_key().await.unwrap().public_xy(), key);
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
     }
 
     /// A program that moves here from Go keeps its account: Go writes the key as SEC1, with the curve
