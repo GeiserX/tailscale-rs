@@ -8,7 +8,7 @@
 //!
 //! ## What we answer
 //!
-//! The request DNS bytes are fed through the **same** [`decide`] used by the local MagicDNS
+//! The request DNS bytes are fed through the **same** rules ([`decide_for_peer`]) as used by the local MagicDNS
 //! responder, so authoritative MagicDNS records (peer names, control-pushed `ExtraRecords`, PTR)
 //! are answered locally here.
 //!
@@ -105,7 +105,7 @@ use crate::{
         UpstreamTarget, plan_scheduled_upstreams,
     },
     magic_dns::{
-        ClientTransport, Decision, DnsView, RecursivePlan, cap_doh_response, decide,
+        ClientTransport, Decision, DnsView, RecursivePlan, cap_doh_response, decide_for_peer,
         default_resolvers, encode_formerr_header,
     },
     overlay_dialer::OverlayDialer,
@@ -582,7 +582,7 @@ pub(crate) fn dns_source_allowed(
 ///
 /// - Malformed query => `FORMERR` (we still answer something parseable to the peer, never hang).
 /// - Filtered name => `REFUSED` (Go `ExitNodeFilteredSet`).
-/// - Authoritative answer => returned as-is from [`decide`].
+/// - Authoritative answer => returned as-is from [`decide_for_peer`].
 /// - Any query to a node that is neither an exit node nor an App Connector => `403`, before all of these
 ///   (fail-closed, no leak).
 /// - Recursive forward => forwarded over the overlay via [`forward_query`].
@@ -706,7 +706,7 @@ async fn host_forward(resolver: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
 /// The server-side decision for a DoH query: either a complete response (authoritative answer,
 /// `REFUSED`, or `FORMERR`) or a request to forward over the overlay.
 ///
-/// Unlike [`decide`], this also applies the two exit-node-server rules: the
+/// Unlike [`decide_for_peer`], this also applies the two exit-node-server rules: the
 /// [`ExitNodeFilteredSet`][DnsConfig::exit_node_filters] (`REFUSED`) and the recursive-egress gate
 /// (`REFUSED` unless `forward_exit_egress`; the handler has answered `403` before). With a
 /// `host_resolver`, it is the one upstream for every name forwarded (Go's resolver order). Pure (no
@@ -751,7 +751,7 @@ fn on_host(resolver: SocketAddr) -> ScheduledUpstream {
     }
 }
 
-/// RCODE 2. [`decide`] answers it only for an off-tailnet name it has no upstream for.
+/// RCODE 2. [`decide_for_peer`] answers it only for an off-tailnet name it has no upstream for.
 const RCODE_SERVFAIL: u8 = 2;
 
 fn server_decide(
@@ -803,7 +803,7 @@ fn server_decide(
         return ServerDecision::Reply(refused());
     }
 
-    match decide(view, query) {
+    match decide_for_peer(view, query) {
         // `decide` drops only a message shorter than a DNS header, and `decode_query` has already
         // accepted this one, so this arm is unreachable. Answer FORMERR rather than hang the peer.
         None => ServerDecision::Reply(encode_formerr_header(query_flags, decoded.id)),
@@ -1583,7 +1583,7 @@ mod tests {
             "QR|AA|RD|RA|AD|CD|FORMERR, not a bare QR|FORMERR"
         );
         assert_eq!(resp.len(), 12, "no question section");
-        let magic = match decide(&view(&[]), &query) {
+        let magic = match crate::magic_dns::decide(&view(&[]), &query) {
             Some(Decision::Reply(resp)) => resp,
             _ => panic!("MagicDNS answers FORMERR for the same bytes"),
         };
@@ -2441,6 +2441,32 @@ mod tests {
                 assert_eq!(doh_rcode(&response), 0, "an App Connector always answers");
             }
         }
+    }
+
+    /// `accept_dns` is about the DNS of the node itself. Its peers get their answers without it too, from
+    /// the server of the host and for names of the tailnet. The names that control filters stay refused.
+    #[tokio::test]
+    async fn peers_get_dns_from_a_node_that_does_not_accept_it() {
+        let dns = PeerDns::start().await;
+        let (server, _task) = host_resolver(|| {}).await;
+        let resolver = watch::channel(Some(server)).1.into();
+        for (filtered, rcode) in [(false, 0), (true, 5)] {
+            dns.view_tx.send_modify(|view| {
+                let view = Arc::make_mut(view);
+                view.accept_dns = false;
+                let names = filtered.then(|| "app.example.com".to_owned());
+                view.cfg.exit_node_filtered_set = names.into_iter().collect();
+            });
+            let response = dns.ask_with(DOH_PEER, &resolver, || true, None).await;
+            assert_eq!(doh_rcode(&response), rcode, "filtered: {filtered}");
+        }
+        let mut view = view_with_peer();
+        view.accept_dns = false;
+        let tailnet = query_for(1, &["host", "user", "ts", "net"]);
+        let ServerDecision::Reply(answer) = server_decide(&view, &tailnet, true, None) else {
+            panic!("a name of the tailnet was forwarded");
+        };
+        assert_eq!(rcode(&answer), 0);
     }
 
     /// A listener that closes each connection, and how many there were.

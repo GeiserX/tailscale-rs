@@ -8,3 +8,5 @@
   * A default route in `advertise_routes` is dropped with a warning. Use `advertise_exit_node`.
   * Any other node answers the DNS questions of peers with the HTTP status 403, also for names of the tailnet. An
     App Connector answers as before.
+* **exit node:** A node with `accept_dns` off now answers the DNS questions of its peers, as a Go node does.
+  Before, it refused them.

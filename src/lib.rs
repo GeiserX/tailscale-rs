@@ -2154,10 +2154,10 @@ impl Device {
     /// never reported to control. When `false`, the MagicDNS responder ignores the control-pushed DNS
     /// configuration and answers every query `REFUSED` (mirroring Go applying an empty `dns.Config`
     /// when `CorpDNS` is off), so the node can join the tailnet for connectivity without taking over
-    /// its DNS. The change is applied immediately to the netstack responder and the peerAPI DoH server
-    /// that shares its view; flipping it back to `true` restores serving from the still-current config
-    /// (the config is only gated at the read site, never destroyed), so the OFF→ON restore is
-    /// automatic.
+    /// its DNS. The change is applied immediately to the netstack responder. Flipping it back to `true`
+    /// restores serving from the still-current config (the config is only gated at the read site, never
+    /// destroyed), so the OFF→ON restore is automatic. The peerAPI DoH server answers the peers of an
+    /// exit node either way, as in Go.
     ///
     /// In TUN mode the in-datapath responder honors this setting immediately, and the DNS settings
     /// of the host are removed or installed again to match.
