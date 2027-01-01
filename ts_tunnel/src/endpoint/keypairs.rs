@@ -166,6 +166,13 @@ impl Keypairs {
         }
     }
 
+    /// Whether a keypair in any slot may still receive at `now`.
+    pub(super) fn any_receives(&self, now: Clocks) -> bool {
+        let slots = [&self.current, &self.previous, &self.next];
+        let mut keypairs = slots.into_iter().flatten();
+        keypairs.any(|keypair| !keypair.recv.expired(now))
+    }
+
     /// Retire all three (wireguard-go `ZeroAndFlushAll`, `device/peer.go:361-377`).
     pub(super) fn clear(&mut self, ids: &mut IdMap) {
         retire(ids, self.current.take());

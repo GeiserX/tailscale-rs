@@ -96,9 +96,10 @@ const fn padding_size(len: usize, mtu: usize) -> usize {
 
 /// A reading of the monotonic and the wall clock, to judge the age of a keypair.
 ///
-/// An [`Instant`] does not count the time the system slept on Linux, Android and Apple systems.
-/// On it alone, a node that slept past [`REJECT_AFTER_TIME`] would keep sending under keys its peer
-/// has already dropped.
+/// An [`Instant`] does not count the time the system slept on Linux and Android
+/// (`CLOCK_MONOTONIC`) and on Apple systems (`CLOCK_UPTIME_RAW`). On Windows it does
+/// (`QueryPerformanceCounter`). On an [`Instant`] alone, a node that slept past
+/// [`REJECT_AFTER_TIME`] would keep sending under keys its peer has already dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Clocks {
     pub(crate) mono: Instant,

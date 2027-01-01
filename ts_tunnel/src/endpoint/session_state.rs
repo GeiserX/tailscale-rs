@@ -15,7 +15,10 @@ use ts_keys::NodePublicKey;
 use ts_time::TimeRange;
 
 use super::{Endpoint, EndpointState, HANDSHAKE_RETRANSMIT_COALESCE, Peer, TimerKind};
-use crate::{PeerId, session::REJECT_AFTER_TIME};
+use crate::{
+    PeerId,
+    session::{Clocks, REJECT_AFTER_TIME},
+};
 
 /// The WireGuard session state of a peer (Go `ipn.PeerWireGuardState`, `ipn/backend.go:531-545`).
 ///
@@ -32,6 +35,10 @@ pub enum PeerWireGuardState {
     Established,
     /// The session's keys may no longer be used: 180 s passed since they were derived, a rekey was
     /// given up, or this node's private key changed.
+    ///
+    /// If the system slept in that time, the peer gets here at the latest when the next initiation
+    /// goes out. Without one, it can stay [`Established`](Self::Established) for up to 180 s after
+    /// the wake.
     Expired,
 }
 
@@ -110,7 +117,17 @@ impl Peer {
 
     /// An initiation goes out (Go `noteSessionHandshakeStarted`): a peer with a usable session
     /// stays established while it rekeys.
+    ///
+    /// If all its keypairs are too old, the session expires first. The timer for that does not count
+    /// the time the system slept on every platform ([`Clocks`]), so after a sleep it is late. Go
+    /// leaves the state at established until that timer fires.
     pub(super) fn note_handshake_started(&mut self, endpoint: &EndpointState) {
+        if self.session_state.current == PeerWireGuardState::Established
+            && !self.keypairs.any_receives(Clocks::now())
+        {
+            self.timers.cancel(TimerKind::SessionExpired);
+            self.session_expired(endpoint);
+        }
         if self.session_state.current != PeerWireGuardState::Established {
             self.note_session_state(endpoint, PeerWireGuardState::Handshake);
         }
