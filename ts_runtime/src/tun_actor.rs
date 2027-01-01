@@ -10205,7 +10205,9 @@ pub(crate) mod tests {
                 .ask(AttachHostForTest {
                     host,
                     if_name: "tun0".into(),
-                    self_node: fixture_node(),
+                    // Without the attribute, macOS folds the peer routes into `100.64.0.0/10`,
+                    // unless another interface of the test host is in that range.
+                    self_node: super::node_with_one_cgnat(Some(false)),
                 })
                 .await
                 .unwrap();
