@@ -48,6 +48,13 @@ fn initiate(ep: &mut Endpoint) -> Vec<PacketMut> {
     packets(out.to_peers)
 }
 
+/// The system slept for `by`: only the wall clock counted it.
+fn sleep(ep: &mut Endpoint, by: Duration) {
+    for keypair in ep.peers.get_mut(&ID).unwrap().keypairs.all_mut() {
+        keypair.sleep(by);
+    }
+}
+
 /// Both ends of a session, from the first packet to the end of the idle peer.
 #[test]
 fn a_session_is_established_expires_after_180_s_and_ends_after_540_s() {
@@ -104,6 +111,44 @@ fn giving_up_depends_on_whether_there_were_keys() {
             .dispatch_events(Instant::now() + Duration::from_secs(7));
         assert_eq!(a.take(), [end], "had keys: {keys}");
     }
+}
+
+/// The system sleeps past the end of the session. The timer does not count that time where the
+/// monotonic clock does not, so the next initiation reports the end, once.
+#[test]
+fn a_session_that_ended_during_a_sleep_expires_before_the_next_handshake() {
+    let mut pair = Pair::new(None);
+    pair.handshake();
+    let a = Heard::by(&mut pair.a);
+    sleep(&mut pair.a, Duration::from_secs(200));
+    let init = pair.a_sends();
+    assert_eq!(a.take(), [Expired, Handshake]);
+    let timers = &pair.a.peers[&ID].timers;
+    assert!(!timers.is_pending(TimerKind::SessionExpired));
+    // Later than the first initiation by more than B's limit for one peer.
+    let answer = pair
+        .b
+        .recv_from_at(None, init, Instant::now() + REKEY_TIMEOUT);
+    pair.a.recv(packets(answer.to_peers));
+    assert_eq!(a.take(), [Established]);
+}
+
+/// The same with a rekey in flight: the old keys still worked when it began, and its retransmit
+/// reports the end.
+#[test]
+fn a_rekey_in_flight_during_a_sleep_expires_the_session_at_its_retransmit() {
+    let mut pair = Pair::new(None);
+    pair.handshake();
+    let a = Heard::by(&mut pair.a);
+    sleep(&mut pair.a, Duration::from_secs(130));
+    pair.a_sends();
+    assert!(pair.a.peers[&ID].handshake.is_active());
+    assert_eq!(a.take(), [], "the old keys still work");
+
+    sleep(&mut pair.a, Duration::from_secs(70));
+    pair.a
+        .dispatch_events(Instant::now() + Duration::from_secs(7));
+    assert_eq!(a.take(), [Expired, Handshake]);
 }
 
 /// A new private key expires the session of an active peer (`device/peer.go:395-417`) and does
