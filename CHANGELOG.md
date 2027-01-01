@@ -75,6 +75,17 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.75.1](https://github.com/GeiserX/tailscale-rs/compare/v0.75.0...v0.75.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **dns:** ask a local DNS server on the interface of the route ([05cda4c](https://github.com/GeiserX/tailscale-rs/commit/05cda4c8860d1479755e6672f9ccbb0bd3542f69))
+* **linux:** keep the address although a route of the start stays ([8544bf1](https://github.com/GeiserX/tailscale-rs/commit/8544bf1ba4ac2e9250b18f3389c8256d1d9a85ff))
+* **linux:** keep the host closed when a start fails after a crash ([53756c6](https://github.com/GeiserX/tailscale-rs/commit/53756c684748a2bea411a37469b5b33dbdf980fb))
+* **linux:** leave the old routes also where the start knows less ([64b9fcd](https://github.com/GeiserX/tailscale-rs/commit/64b9fcde12c7ce497a866a19df145431410d0c43))
+* **netns:** keep the scope id in the lookup of a route ([58cfeaa](https://github.com/GeiserX/tailscale-rs/commit/58cfeaa5923cd44a6245cf1c40b868b04c1efe43))
+
 ## [0.75.0](https://github.com/GeiserX/tailscale-rs/compare/v0.74.0...v0.75.0) (2026-12-31)
 
 
