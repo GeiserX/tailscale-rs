@@ -80,6 +80,15 @@ fn leaves() -> [usize; 2] {
     counted()
 }
 
+/// Ends the sender of [`leaves_during`], also after a panic. Otherwise the scope waits for it forever.
+struct EndOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for EndOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// What `work` returns, and how many packets leave while it runs.
 fn leaves_during<T>(work: impl FnOnce() -> T) -> (T, [usize; 2]) {
     count();
@@ -91,9 +100,8 @@ fn leaves_during<T>(work: impl FnOnce() -> T) -> (T, [usize; 2]) {
                 std::thread::sleep(Duration::from_micros(300));
             }
         });
-        let result = work();
-        end.store(true, Ordering::Relaxed);
-        result
+        let _end = EndOnDrop(&end);
+        work()
     });
     (result, counted())
 }
