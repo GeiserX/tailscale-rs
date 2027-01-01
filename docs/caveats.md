@@ -264,7 +264,8 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
 - **Names as in netstack mode.** `dial` and `query_dns` ask the node's own MagicDNS, with
   the tailnet's records, routes and DNS servers. With `accept_dns` off, `dial` finds only the names
   of nodes. A Linux host that cannot split DNS is an exception. If the node can reach no default DNS
-  server of the tailnet there, it asks the DNS servers of the host for names outside the tailnet. While
+  server of the tailnet there, it asks the DNS servers of the host for names outside the tailnet. That
+  depends on the routes: if a server that it can reach does not answer, the name fails. While
   an exit node is selected, it asks such a server only through the tunnel, or directly on the local
   network if LAN access is on.
 - **Not available:** `listen_service` and `register_fallback_tcp_handler`.
