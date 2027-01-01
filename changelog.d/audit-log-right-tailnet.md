@@ -6,8 +6,9 @@
     does not bring them back.
   * `AuditLogger::enqueue` and `AuditLogger::start` now wait while another logger of the same store loads or
     saves.
-  * `AuditLogger::flush_and_stop` lets a send that is under way finish. Before, it cancelled the send and
-    repeated it, so an admin could see the record twice.
+  * `AuditLogger::flush_and_stop` waits for a send that is under way, up to its timeout. Before, it always
+    cancelled the send and repeated it, so an admin could see the record twice. A send that is not done at the
+    timeout still ends there, and the record is sent again after the next start.
   * The error for a corrupt queue file names only the line and the column. Before, it could quote what a user
     wrote. The `source` of `AuditStorageError::Corrupt` is now always of the category `Data`, so its `is_eof()`
     and `is_syntax()` are false.
