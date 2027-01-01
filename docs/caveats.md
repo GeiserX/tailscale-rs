@@ -351,9 +351,32 @@ node uses the exit node again.
 Use a command from such an error or warning only before the node starts, or while it is stopped. Later it can
 remove a route of the node, and then the traffic for that destination leaves the host directly.
 
-After a refusal because of table 52, the node still takes its own address off the interface. If that was the
-only IPv4 address there, Linux deletes all IPv4 routes that go to this interface, also those of a crashed exit
-node. IPv4 traffic then leaves the host directly. The IPv6 routes stay.
+#### A start that fails after a crash
+
+If a start fails on such an interface, for example because of a route in table 52, its stop takes out only what
+this start added. The routes, the policy rules and the firewall rules of the crashed node stay, and so does the
+address if the interface had it before. This is the same after each further start that fails.
+
+If the crashed node used an exit node, **the host then stays off the network, and this is on purpose**. Its
+routes still send the traffic into the interface, where no node reads it. Without them the traffic would leave
+the host directly. This is also so if the new node uses no exit node, because its start did not get far enough
+to take the routes out. `throw` routes stay too, so the local network is in reach if it was before.
+
+The log says so when the failed start stops. There are two ways to end it:
+
+- Remove the reason, which the error names, and start the node again. No traffic leaves the host directly in
+  between.
+- To go online without the exit node, run `ip link set dev <interface> down`, with the name of the TUN
+  interface from the log. Linux then takes out all routes to this interface, for IPv4 and IPv6, and the traffic
+  leaves the host directly. The next start can use the interface again.
+
+The log gives this command only if it is sure that the routes are from this library and that the interface is
+persistent. The `ip` program of BusyBox does not show either. If the node cannot read the routes, the log says
+that it does not know whether they are there.
+
+A program that uses `ts_host_net` directly has to call `HostNet::address_was_there` before the first apply, if
+the interface had the address. Otherwise the stop takes the address off, and Linux can delete the IPv4 routes
+with it.
 
 ### macOS: one node in TUN mode
 

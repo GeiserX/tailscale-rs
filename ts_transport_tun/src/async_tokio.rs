@@ -13,6 +13,7 @@ pub struct AsyncTunTransport {
     /// The `tun-rs` device managing the TUN network interface.
     device: AsyncDevice,
     mtu: usize,
+    had_address: bool,
 }
 
 impl fmt::Debug for AsyncTunTransport {
@@ -56,11 +57,18 @@ impl AsyncTunTransport {
         };
         #[cfg(windows)]
         configure(&tun, mtu, config.prefix)?;
+        #[cfg(not(target_os = "linux"))]
+        let had_address = false;
+        #[cfg(target_os = "linux")]
+        let mut had_address = false;
         #[cfg(target_os = "linux")]
         if let ipnet::IpNet::V4(net) = config.prefix {
+            let address = net.addr().into();
+            // If nobody can tell, it counts as there, so that nobody takes it off.
+            had_address = !tun.addresses().is_ok_and(|there| !there.contains(&address));
             tun.add_address_v4(net.addr(), net.prefix_len())?;
             // The call above does not tell whether the kernel took the address.
-            if !tun.addresses()?.contains(&net.addr().into()) {
+            if !tun.addresses()?.contains(&address) {
                 return Err(io::Error::from(ErrorKind::AddrNotAvailable).into());
             }
         }
@@ -68,7 +76,14 @@ impl AsyncTunTransport {
         Ok(Self {
             device: tun,
             mtu: mtu as _,
+            had_address,
         })
+    }
+
+    /// Whether the interface had its IPv4 address before this call to [`Self::new`]. That can only be on
+    /// Linux, where a persistent TUN outlives its program. `true` also if nobody can tell.
+    pub fn had_address(&self) -> bool {
+        self.had_address
     }
 
     /// Reports the name of the TUN device.

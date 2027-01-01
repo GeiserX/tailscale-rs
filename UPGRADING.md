@@ -19,6 +19,19 @@ The log names the server, the interface and the reason. For a server over HTTPS,
 in the subnet of the server, and let it use an address of that interface. On Windows, let only that interface
 have the address that the host uses for the server.
 
+### Linux: a start that fails after a crash
+
+This is about a node in TUN mode on a persistent TUN interface. If a node with an exit node crashes there and
+the next start fails, the host now stays off the network. This is on purpose. Before, the stop of the failed
+start opened the host, and its traffic left directly, without the exit node.
+
+To end it, remove the reason that the error names, and start the node again. To go online without the exit
+node, run the command from the log: `ip link set dev <interface> down`. See
+[docs/caveats.md](docs/caveats.md#a-start-that-fails-after-a-crash).
+
+If your program uses `ts_host_net` directly, call the new `HostNet::address_was_there` before the first
+`apply_routes` when the interface had the address of the node before.
+
 ## 0.75.0
 
 Your code does not have to change for this version.

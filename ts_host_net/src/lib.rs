@@ -425,8 +425,20 @@ pub trait HostNet: Send + Sync {
         ""
     }
 
+    /// The TUN had [`HostRoutes::self_v4`] before this node started. Call it before the first
+    /// [`apply_routes`](Self::apply_routes). If that start then fails, [`teardown`](Self::teardown) leaves
+    /// the address. On Linux, an interface that loses its last IPv4 address also loses its IPv4 routes, and
+    /// those of an exit node from a run that crashed can still be there. Nothing to do on other systems.
+    fn address_was_there(&mut self) {}
+
     /// Reverse everything previously installed via `apply_*`, as far as the host lets it. On Linux
-    /// this includes [`HostRoutes::self_v4`], also after an apply that failed.
+    /// this includes [`HostRoutes::self_v4`].
+    ///
+    /// If no apply has put the routes in ([`HostNetError::routes_in_place`]), the start has failed. Then on
+    /// Linux only what this node itself put on the host goes. The address stays after
+    /// [`address_was_there`](Self::address_was_there), and so do the routes, the policy rules and the
+    /// firewall rules of a run that crashed on the same interface. If that run used an exit node, the host
+    /// stays off the network. The log says so, and how to end it.
     ///
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
     /// do not call it on an async worker thread.

@@ -3121,7 +3121,7 @@ impl TunActor {
         // fatal, as Go's router creation and first `router.Set(nil)` are (v1.106.0
         // `wgengine/userspace.go:580-584`). `apply_*` wait for the programs they start, so they
         // go through [`off_worker`].
-        let host = match ts_host_net::host_net() {
+        let host = match host_net_for(&device) {
             Ok(h) => h,
             Err(e) => {
                 stop_on_start_failure(ctx, "host networking is unavailable", &e);
@@ -3355,6 +3355,17 @@ fn stop_on_start_failure<R: kameo::Reply>(
 ) {
     tracing::error!(error = %error, "{what}; stopping the runtime");
     ctx.stop();
+}
+
+/// The host networking for `device`. It has to know whether this start added the address.
+fn host_net_for(
+    device: &AsyncTunTransport,
+) -> Result<Box<dyn ts_host_net::HostNet>, ts_host_net::HostNetError> {
+    let mut host = ts_host_net::host_net()?;
+    if device.had_address() {
+        host.address_was_there();
+    }
+    Ok(host)
 }
 
 /// Whether the routes of an apply are in the host: it succeeded, or only something next to the
@@ -13319,3 +13330,7 @@ pub(crate) mod tests {
         assert!(!is_self_disco(&v4_short, self_disco));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "failed_start_tests.rs"]
+mod failed_start_tests;
