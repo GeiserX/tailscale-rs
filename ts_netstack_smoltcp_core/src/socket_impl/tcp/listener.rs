@@ -988,6 +988,8 @@ mod tests {
 
         fn assert_reclaimed(&mut self) {
             assert!(matches!(self.accept(), Response::WouldBlock { .. }));
+            // A reset goes out first.
+            self.stack.poll_device_io(Instant::ZERO, &mut self.dev);
             self.stack.drain_tcp_closes(self.stack.next_orphan_sweep);
             assert!(
                 !self.stack.socket_set.iter().any(|(h, _)| h == self.handle),
@@ -1351,7 +1353,13 @@ mod tests {
             stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None),
             Response::WouldBlock { .. }
         ));
-        stack.drain_tcp_closes(stack.next_orphan_sweep);
+        let (net, _phy) = crate::Pipe::unbounded();
+        let mut dev = crate::PipeDev {
+            pipe: net,
+            medium: smoltcp::phy::Medium::Ip,
+            mtu: 1500,
+        };
+        stack.poll_device_io(Instant::ZERO, &mut dev);
         assert!(!stack.socket_set.iter().any(|(h, _)| h == handle));
     }
 
