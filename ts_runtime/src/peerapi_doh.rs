@@ -40,7 +40,8 @@
 //!
 //! ## Which peers we answer at all
 //!
-//! Before any of that: a peerAPI DNS query is refused `403` unless the querying peer would be
+//! Before any of that: a node that is neither an exit node nor an App Connector refuses every peerAPI
+//! DNS query with `403`. Any other node refuses one unless the querying peer would be
 //! accepted by the live packet filter for TCP port 53 to an off-tailnet destination — Go's
 //! `isPeerAPIDNSAllowed` (`ipn/ipnlocal/peerapi.go`), evaluated once per connection in
 //! [`dns_source_allowed`]. It is a gate on *which peers*, orthogonal to the divergence above about
@@ -51,10 +52,12 @@
 //!
 //! - **Exit-node filtered set** ([`DnsConfig::exit_node_filters`]): a name in control's
 //!   `ExitNodeFilteredSet` is `REFUSED` before anything else (Go `dnsConfigForNetmap`'s filter).
-//! - **Recursive egress is gated** ([`Env::forward_exit_egress`]): a query that `decide` would
-//!   forward to a real upstream resolver only proceeds when this node has explicitly opted into
-//!   exit egress. Otherwise it is `REFUSED` — **fail-closed**. This is the same anti-leak opt-in
-//!   that governs the TCP exit path: a cloud exit node (default `forward_exit_egress == false`)
+//! - **Recursive egress is gated** ([`Env::exit_node_offer`]): a query that `decide` would
+//!   forward to a real upstream resolver only proceeds while this node offers to be an exit node and
+//!   has explicitly opted into exit egress, or while it is an App Connector. Any other node has answered
+//!   `403` by then — **fail-closed**. This is the
+//!   same anti-leak opt-in that governs the TCP exit path: a cloud exit node (default
+//!   `forward_exit_egress == false`)
 //!   never resolves a peer's public name through its real host resolver, so the cloud host's real
 //!   IP can't leak. A residential node that sets `forward_exit_egress = true` opts into serving
 //!   recursion. That recursion goes to the exit host's own resolver over a host socket when one is
@@ -336,7 +339,7 @@ pub(crate) async fn handle_conn(
     judged: impl Fn() -> Option<Arc<DnsView>>,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
-    forward_exit_egress: bool,
+    exit_node_offer: impl Fn() -> bool,
     host_resolver: &PeerDnsResolver,
     app_connector: Option<&crate::app_connector::AppConnector>,
 ) -> std::io::Result<()> {
@@ -365,6 +368,14 @@ pub(crate) async fn handle_conn(
     // `Send`, and this task is spawned.
     let filter = filter_rx.borrow().clone();
 
+    // Go `ipn/ipnlocal/peerapi.go:826-832`: only an exit node and an App Connector answer peers. Any
+    // other node refuses the question, also one for a name of the tailnet.
+    let allow_recursive = app_connector.is_some() || exit_node_offer();
+    if !allow_recursive {
+        tracing::debug!(src = %stream.peer, "peerapi doh: 403, neither an exit node nor an App Connector");
+        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
+    }
+
     // The source gate, run once for this connection *before* anything is resolved — Go's
     // `handleDNSQuery` answering `403` when `isPeerAPIDNSAllowed` says no.
     let src = stream.peer;
@@ -381,9 +392,6 @@ pub(crate) async fn handle_conn(
     // so that a change takes effect for requests sent on already-accepted connections.
     let exit_proxy = host_resolver.exit_proxy.as_ref();
     let host_resolver = host_resolver.current();
-    // An App Connector also answers recursive DNS for authorized peers (Go
-    // `ipn/ipnlocal/peerapi.go:827`, `OfferingExitNode() || OfferingAppConnector()`).
-    let allow_recursive = forward_exit_egress || app_connector.is_some();
     let asked = query.clone();
     let view = view.for_peers(exit_proxy);
     let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
@@ -575,8 +583,9 @@ pub(crate) fn dns_source_allowed(
 /// - Malformed query => `FORMERR` (we still answer something parseable to the peer, never hang).
 /// - Filtered name => `REFUSED` (Go `ExitNodeFilteredSet`).
 /// - Authoritative answer => returned as-is from [`decide`].
-/// - Recursive forward when `forward_exit_egress` is false => `REFUSED` (fail-closed, no leak).
-/// - Recursive forward when enabled => forwarded over the overlay via [`forward_query`].
+/// - Any query to a node that is neither an exit node nor an App Connector => `403`, before all of these
+///   (fail-closed, no leak).
+/// - Recursive forward => forwarded over the overlay via [`forward_query`].
 ///
 /// A forwarded answer is **never** marked `TC` for size on this path. We are the DoH *server*, and
 /// the peer that POSTed the query is the one holding the datagram budget: it runs its own
@@ -699,8 +708,9 @@ async fn host_forward(resolver: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Unlike [`decide`], this also applies the two exit-node-server rules: the
 /// [`ExitNodeFilteredSet`][DnsConfig::exit_node_filters] (`REFUSED`) and the recursive-egress gate
-/// (`REFUSED` unless `forward_exit_egress`). With a `host_resolver`, it is the one upstream for
-/// every name forwarded (Go's resolver order). Pure (no I/O) so all three are unit-testable.
+/// (`REFUSED` unless `forward_exit_egress`; the handler has answered `403` before). With a
+/// `host_resolver`, it is the one upstream for every name forwarded (Go's resolver order). Pure (no
+/// I/O) so all three are unit-testable.
 enum ServerDecision {
     Reply(Vec<u8>),
     Forward {
@@ -1831,6 +1841,7 @@ mod tests {
             exit_node: None,
             exit_node_allow_lan_access: false,
             forward_routes: vec![],
+            advertise_exit_node: false,
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],
             forward_all_ports: false,
@@ -2265,14 +2276,14 @@ mod tests {
             connector: Option<&crate::app_connector::AppConnector>,
         ) -> Vec<u8> {
             let resolver = watch::channel(Some(resolver)).1.into();
-            self.ask_with(src, &resolver, false, connector).await
+            self.ask_with(src, &resolver, || false, connector).await
         }
 
         async fn ask_with(
             &self,
             src: Ipv4Addr,
             resolver: &PeerDnsResolver,
-            forward_exit_egress: bool,
+            exit_node_offer: impl Fn() -> bool,
             connector: Option<&crate::app_connector::AppConnector>,
         ) -> Vec<u8> {
             let ask = self.post(src, DOH_ADDR.parse().unwrap());
@@ -2304,7 +2315,7 @@ mod tests {
                     || judged.clone(),
                     &view_rx,
                     &self.filter,
-                    forward_exit_egress,
+                    exit_node_offer,
                     resolver,
                     connector,
                 )
@@ -2359,8 +2370,8 @@ mod tests {
     }
 
     /// With `forward_exit_egress` off, an App Connector resolves a peer's name with this host's
-    /// resolver and learns the address. An unknown source gets 403 and teaches nothing. Without a
-    /// connector the name is refused.
+    /// resolver and learns the address. An unknown source gets 403 and teaches nothing. So does every
+    /// peer without a connector.
     #[tokio::test]
     async fn an_app_connector_resolves_for_an_authorized_peer_and_learns() {
         let mut dns = PeerDns::start().await;
@@ -2378,13 +2389,57 @@ mod tests {
         assert_eq!(connector.routes(&[]), learned);
 
         let response = dns.ask(DOH_PEER, resolver, None).await;
-        assert_eq!(doh_rcode(&response), 5, "REFUSED");
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
 
         // The newest view knows the peer, but not the one in which the connection came in.
         for judged in [Some(Arc::default()), None] {
             dns.judged = Some(judged);
             let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
             assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        }
+    }
+
+    /// A peer gets DNS answers from an exit node only while the node offers to be one. A default route in
+    /// the table of the forwarder is not enough, and neither is the permission to let traffic out.
+    #[tokio::test]
+    async fn a_peer_gets_dns_only_while_the_node_offers_an_exit_node() {
+        use ts_forwarder::RouteTable;
+        let dns = PeerDns::start().await;
+        let (resolver, _task) = host_resolver(|| {}).await;
+        let resolver = watch::channel(Some(resolver)).1.into();
+        let connector = crate::app_connector::tests::connector(&["app.example.com"], &[]);
+        let exit = || RouteTable::new(["0.0.0.0/0", "::/0"].map(|r| r.parse().unwrap()));
+        let subnet = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+
+        for egress in [true, false] {
+            let config = ts_control::Config {
+                forward_exit_egress: egress,
+                ..Default::default()
+            };
+            let (env, _prefs) = crate::Env::new_with_runtime_txs(
+                ts_keys::NodeState::generate(),
+                watch::channel(false).1,
+                crate::env::ForwarderConfig::from_control_config(&config),
+            );
+            // As the server has it: made once, before the changes.
+            let offer = env.exit_node_offer();
+            for (routes, is_exit) in [
+                (subnet.clone(), false),
+                (exit().offer_exit_node(false), false),
+                (exit(), true),
+                (exit().offer_exit_node(false), false),
+            ] {
+                env.forward_routes.update(routes);
+                let response = dns.ask_with(DOH_PEER, &resolver, &offer, None).await;
+                if egress && is_exit {
+                    assert_eq!(doh_rcode(&response), 0);
+                } else {
+                    assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+                }
+                let connector = Some(&connector);
+                let response = dns.ask_with(DOH_PEER, &resolver, &offer, connector).await;
+                assert_eq!(doh_rcode(&response), 0, "an App Connector always answers");
+            }
         }
     }
 
@@ -2454,7 +2509,9 @@ mod tests {
             let resolver = resolver_with(egress, connector, proxied.then_some(proxy));
             let before = count();
             let connector = connector.then_some(&app);
-            let response = dns.ask_with(DOH_PEER, &resolver, egress, connector).await;
+            let response = dns
+                .ask_with(DOH_PEER, &resolver, || egress, connector)
+                .await;
             assert_eq!(doh_rcode(&response), RCODE_SERVFAIL);
             from_host.push(count() - before);
         }
@@ -2506,7 +2563,7 @@ mod tests {
             dns.view_tx.send_modify(|view| {
                 Arc::make_mut(view).cfg.resolvers = vec![resolver(ip)];
             });
-            let response = dns.ask_with(DOH_PEER, &behind, true, None).await;
+            let response = dns.ask_with(DOH_PEER, &behind, || true, None).await;
             assert_eq!(doh_rcode(&response), RCODE_SERVFAIL, "{ip}");
             let expected = through.then(|| format!("CONNECT {ip}:443 HTTP/1.1"));
             assert_eq!(asked.try_recv().ok(), expected, "{ip}");
@@ -2538,14 +2595,14 @@ mod tests {
         // One that is asked over HTTPS does not get it through the proxy either.
         set_host_resolver("8.8.8.8:53".parse().unwrap());
         let resolver = resolver_with(true, false, Some(proxy));
-        let response = dns.ask_with(DOH_PEER, &resolver, true, None).await;
+        let response = dns.ask_with(DOH_PEER, &resolver, || true, None).await;
         assert_eq!(doh_rcode(&response), RCODE_SERVFAIL);
         assert_eq!(through_proxy.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         set_host_resolver(server);
         for (proxied, rcode, questions) in [(true, RCODE_SERVFAIL, 0), (false, 0, 1)] {
             let resolver = resolver_with(true, false, proxied.then_some(proxy));
-            let response = dns.ask_with(DOH_PEER, &resolver, true, None).await;
+            let response = dns.ask_with(DOH_PEER, &resolver, || true, None).await;
             assert_eq!(
                 asked.load(std::sync::atomic::Ordering::SeqCst),
                 questions,
@@ -2565,6 +2622,7 @@ mod tests {
         let addr: SocketAddr = "100.64.0.2:4242".parse().unwrap();
         let config = ts_control::Config {
             forward_exit_egress: true,
+            advertise_exit_node: true,
             ..Default::default()
         };
         let peerapi = crate::peerapi::Server {

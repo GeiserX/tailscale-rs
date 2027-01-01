@@ -2194,9 +2194,10 @@ impl Device {
     /// prefixes to control (so it is granted the subnet-router role for them) AND starts forwarding
     /// them on the data path, applied together so the two never disagree.
     ///
-    /// Duplicates and prefixes that are never forwarded are dropped, as for the configuration. This
-    /// sets the explicit subnet prefixes only; it does not
-    /// affect the exit-node advertisement. Open forwarded flows that no advertised route covers any more
+    /// Duplicates and prefixes that are never forwarded are dropped, as for the configuration. So are
+    /// the default routes `0.0.0.0/0` and `::/0`, which Go accepts here: the call succeeds without them,
+    /// and only a warning in the log says so. To offer an exit node, call
+    /// [`set_advertise_exit_node`](Self::set_advertise_exit_node), which this call does not change. Open forwarded flows that no advertised route covers any more
     /// end at once, also while control cannot be reached. A TCP connection is reset.
     pub async fn set_advertise_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
         self.runtime
