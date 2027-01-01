@@ -622,10 +622,11 @@ pub fn encode_response(
 /// RA and AD back; [`encode_response`] clears AD.
 ///
 /// The body is laid out exactly as [`encode_response`] lays it out, with one difference: nothing is
-/// dropped to fit 512 bytes. Go does not truncate a local answer. Its caller sets TC when the
-/// message is larger than the client's UDP limit and still sends the whole message
-/// (`checkResponseSizeAndSetTC`, net/dns/resolver/forwarder.go), and a TCP client gets every
-/// record. Apply that size check to the result before sending it over UDP.
+/// dropped to fit 512 bytes. Go does not truncate a local answer here. Its caller replaces a
+/// message larger than the client's UDP limit with a short one that has TC set
+/// (`checkResponseSizeAndSetTC`, net/dns/resolver/forwarder.go, since 581b1bda6 on Go's main
+/// branch; v1.106.0 sets TC and sends the whole message), and a TCP client gets every record.
+/// Apply that size check to the result before sending it over UDP.
 ///
 /// The caller must check transport size limits. If the answer count itself exceeds the
 /// 16-bit ANCOUNT field, this infallible API sets TC and omits excess records. Go returns

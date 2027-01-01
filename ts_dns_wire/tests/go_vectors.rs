@@ -301,7 +301,7 @@ fn legacy_encoder_matches_go_for_rd_only_queries_and_clears_ad() {
 }
 
 /// Go does not drop an answer to fit 512 bytes: the 540-byte reply to a 255-byte name keeps its
-/// record, and the caller only sets TC on it for a UDP client without EDNS. The legacy encoder
+/// record, and only the caller truncates it, for a UDP client without EDNS. The legacy encoder
 /// keeps its 512-byte cap: it drops the record and sets TC.
 #[test]
 fn near_maximal_name_answer_is_not_truncated_like_go() {

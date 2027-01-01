@@ -1883,7 +1883,9 @@ revision does not re-derive them.
   `set_tc_if_over_client_limit`; #395 then corrected *which* answers it applies to, so this node
   sets TC on the same answers a Go node does and not on others; #380 stopped a 4096-byte answer Go
   marks truncated being relayed as though it fit; #387 answered the TCP retry a truncated answer
-  forces; and #397 stopped an oversized delegated DoH answer killing the TCP client. The
+  forces; and #397 stopped an oversized delegated DoH answer killing the TCP client. Go's main
+  branch has since replaced the oversized answer with a minimal one (`581b1bda6`, not in v1.106.0),
+  and so does this node (`truncated_response`). The
   pre-existing `MAX_UPSTREAM_RESPONSE` (4096) relay cap stays the separate bound it always was.
 
 - **Peer relay** (`disco` 0x04–0x09, `net/udprelay`, `feature/relayserver`; capver 120/121, i.e.
