@@ -3,9 +3,9 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
-## Next version
+## 0.75.1
 
-Your code does not have to change for this version.
+Your code does not have to change for this version, unless it uses `ts_host_net` directly.
 
 This is about an exit node with LAN access, and a DNS server on the local network. The node now asks the
 system which interface its route to the server uses. Some hosts can get no answer from that server where they
