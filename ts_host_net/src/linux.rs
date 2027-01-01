@@ -348,6 +348,8 @@ pub(crate) struct InstalledRoutes {
     /// Installed prefixes that another program can have deleted. The next apply adds those that it
     /// needs again. Until that works they stay installed, so that a delete does not miss them.
     unverified: Vec<IpNet>,
+    /// Those of an earlier run, until the start has worked. An apply that fails leaves them.
+    from_before: Vec<IpNet>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
@@ -422,7 +424,11 @@ impl InstalledRoutes {
         if let Some(e) = refused {
             // The halves of an exit route that is no longer wanted go all the same.
             let mut keep = self.prefixes.clone();
-            keep.retain(|net| !crate::is_exit_route(net) || required.contains(net));
+            keep.retain(|net| {
+                !crate::is_exit_route(net)
+                    || required.contains(net)
+                    || self.from_before.contains(net)
+            });
             drop(Self::remove_except(
                 &self.if_name,
                 &mut self.prefixes,
@@ -737,6 +743,8 @@ mod imp {
         /// The routes that a crashed run left.
         pub(super) own: Vec<IpNet>,
         pub(super) other: Vec<OtherRoute>,
+        /// The prefix of each route, whoever it is from, that `ip route replace` by this node replaces.
+        pub(super) there: Vec<IpNet>,
     }
 
     /// A route on the TUN interface that does not count as one of this node.
@@ -778,10 +786,13 @@ mod imp {
     struct Found {
         /// The interface had the node's IPv4 address ([`HostNet::address_was_there`]).
         address: bool,
-        /// The routes of a crashed run into the TUN. Its policy rules and firewall rules belong to them.
+        /// The routes into the TUN, as a rule of a crashed run. Its policy rules and firewall rules belong
+        /// to them.
         tun: Vec<IpNet>,
         /// Its `throw` routes.
         throws: Vec<IpNet>,
+        /// [`MainRoutes::there`]. Those that the node needs are in `tun` too.
+        main: Vec<IpNet>,
     }
 
     impl Found {
@@ -831,9 +842,14 @@ mod imp {
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
         /// The addresses on the interface.
         fn addrs(&self, if_name: &str) -> Result<Vec<IpNet>, HostNetError>;
-        /// The table with routes of an exit node that a node left on the TUN, for each IP version that has
-        /// some.
-        fn exit_routes(&self, if_name: &str) -> Result<Vec<(Family, &'static str)>, HostNetError>;
+        /// The table with routes of an exit node that a node left on the TUN, if there is one.
+        fn exit_table(
+            &self,
+            family: Family,
+            if_name: &str,
+        ) -> Result<Option<&'static str>, HostNetError>;
+        /// Whether another node is known to run in this network namespace.
+        fn other_node_runs(&self) -> bool;
         /// Whether `if_name` is known to be a TUN that outlives its node.
         fn is_persistent(&self, if_name: &str) -> bool;
     }
@@ -1341,7 +1357,7 @@ mod imp {
                     }
                 }
             } else if !policy_routing {
-                self.take_over_main(routes, v6_usable, ops);
+                self.take_over_main(routes, v6_usable, ops)?;
             }
             Ok(policy_routing)
         }
@@ -1357,8 +1373,23 @@ mod imp {
         ///
         /// Every other route stays and is no reason to refuse the start: `main` belongs to the host. The
         /// log names those on the TUN once.
-        fn take_over_main(&mut self, routes: &HostRoutes, v6_usable: bool, ops: &impl IpOps) {
+        ///
+        /// A start that fails must not take out what was there. So before the first good apply, each route on
+        /// the TUN for a prefix that the node needs counts as found, whoever it is from: the node puts its own
+        /// one in its place.
+        ///
+        /// # Errors
+        ///
+        /// Before the first good apply, if the node has routes of an exit node and nobody can tell which are
+        /// there already. Nothing has changed then.
+        fn take_over_main(
+            &mut self,
+            routes: &HostRoutes,
+            v6_usable: bool,
+            ops: &impl IpOps,
+        ) -> Result<(), HostNetError> {
             let if_name = &routes.if_name;
+            let required = expand_all_routes(routes, v6_usable);
             for family in Family::ALL {
                 if self.main_taken_over.contains(&family) || family == Family::V6 && !v6_usable {
                     continue;
@@ -1366,44 +1397,78 @@ mod imp {
                 if self.policy_lease.is_none() {
                     match ops.claim(&[], if_name) {
                         Ok((lease, _)) => self.policy_lease = Some(lease),
-                        Err(error) => return self.main_failed(if_name, &error),
+                        Err(error) => {
+                            self.main_failed(if_name, &error);
+                            if self.before_start.is_none() {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
+                let claimed = self.policy_lease.is_some();
                 let found = match ops.main_routes(family, if_name) {
                     Ok(found) => found,
                     Err(error) => {
-                        self.main_failed(if_name, &error);
+                        let exit = required.iter().any(|net| {
+                            crate::is_exit_route(net)
+                                && net.addr().is_ipv6() == (family == Family::V6)
+                        });
+                        if exit && self.before_start.is_some() {
+                            return Err(HostNetError::Route(format!(
+                                "cannot read the main table, so it is not known whether the routes of an \
+                                 exit node from an earlier run are still there: {error}"
+                            )));
+                        }
+                        if claimed {
+                            self.main_failed(if_name, &error);
+                        }
                         continue;
                     }
                 };
-                self.main_taken_over.push(family);
-                if !found.own.is_empty() {
-                    tracing::info!(
-                        %if_name,
-                        routes = found.own.len(),
-                        "took over the routes that an earlier run left in the main table"
-                    );
+                if claimed {
+                    self.main_taken_over.push(family);
+                    if !found.own.is_empty() {
+                        tracing::info!(
+                            %if_name,
+                            routes = found.own.len(),
+                            "took over the routes that an earlier run left in the main table"
+                        );
+                    }
+                    if let Some(before) = &mut self.before_start {
+                        before.add(&found.own, &[]);
+                    }
+                    for net in found.own {
+                        self.installed_routes.record(if_name, net);
+                    }
+                    let installed = self.installed_routes.installed();
+                    for route in found.other {
+                        // The apply puts its own route in the place of this one, but not if it has taken
+                        // one over for this prefix. Then both stay.
+                        if route
+                            .replaced_by
+                            .is_some_and(|net| required.contains(&net) && !installed.contains(&net))
+                        {
+                            continue;
+                        }
+                        tracing::warn!("{}", route.text);
+                    }
                 }
                 if let Some(before) = &mut self.before_start {
-                    before.add(&found.own, &[]);
-                }
-                for net in found.own {
-                    self.installed_routes.record(if_name, net);
-                }
-                let required = expand_all_routes(routes, v6_usable);
-                let installed = self.installed_routes.installed();
-                for route in found.other {
-                    // The apply puts its own route in the place of this one, but not if it has taken one
-                    // over for this prefix. Then both stay.
-                    if route
-                        .replaced_by
-                        .is_some_and(|net| required.contains(&net) && !installed.contains(&net))
-                    {
-                        continue;
-                    }
-                    tracing::warn!("{}", route.text);
+                    before.main.extend(found.there);
                 }
             }
+            if let Some(before) = &mut self.before_start {
+                for net in before.main.clone() {
+                    if required.contains(&net) && !self.installed_routes.installed().contains(&net)
+                    {
+                        before.add(&[net], &[]);
+                        self.installed_routes.record(if_name, net);
+                        // Not with our mark yet.
+                        self.installed_routes.doubt(net);
+                    }
+                }
+            }
+            Ok(())
         }
 
         /// Log why old routes in `main` stay. Every apply tries again, so the same reason is logged only
@@ -1501,6 +1566,9 @@ mod imp {
             ops: &impl IpOps,
         ) -> Result<(), HostNetError> {
             let policy_routing = self.claim_with(routes, v6_usable, ops)?;
+            let before = self.before_start.as_ref();
+            self.installed_routes.from_before =
+                before.map_or(Vec::new(), |found| found.tun.clone());
             let exit = routes.routed.iter().any(|net| net.prefix_len() == 0)
                 || routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
             let mut added_rules = false;
@@ -2141,7 +2209,7 @@ mod imp {
         ///
         /// After a start that failed, only what that start put there goes.
         pub(super) fn teardown_routes_with(&mut self, ops: &impl IpOps) {
-            let found = self.before_start.take();
+            let mut found = self.before_start.take();
             let started_on = self.own_v4.clone().filter(|_| found.is_some());
             let replaced = found.as_ref().map(|found| self.leave_found(found));
             self.delete_rules(ops);
@@ -2157,6 +2225,29 @@ mod imp {
             if let Err(error) = self.settle_throws_in_doubt(ops) {
                 tracing::warn!(%error, "a throw route may still be there");
             }
+            if let (Some((if_name, own_v4)), Some(found)) = (&started_on, &mut found) {
+                self.restore_found(if_name, found, &replaced.unwrap_or_default(), ops);
+                let left = Family::ALL.map(|family| ops.exit_table(family, if_name));
+                // Linux deletes the IPv4 routes of an interface with its last IPv4 address. So that stays as
+                // long as there can be routes of the crashed run. Those of this node can go with it.
+                let v4 = |net: &IpNet| net.addr().is_ipv4();
+                let exit_stays = !matches!(left[Family::V4.index()], Ok(None))
+                    && !self.installed_routes.installed().iter().any(v4);
+                let is_last = || {
+                    let addrs = ops.addrs(if_name);
+                    !addrs.is_ok_and(|there| there.iter().any(|net| v4(net) && net != own_v4))
+                };
+                if (exit_stays || found.tun.iter().any(v4)) && is_last() {
+                    found.address = true;
+                    self.own_v4 = None;
+                }
+                // The routes of a node that runs are no leftovers.
+                if (self.policy_lease.is_some() || !ops.other_node_runs())
+                    && let Some(text) = failed_start_text(if_name, &left, ops)
+                {
+                    tracing::error!("{text}");
+                }
+            }
             self.address.teardown(|iface, net| ops.addr_del(iface, net));
             if let Some((iface, net)) = &self.own_v4 {
                 match ops.addr_del(iface, net) {
@@ -2169,15 +2260,11 @@ mod imp {
             self.applied_throws.clear();
             self.pending_throw_restores.clear();
             self.fallback_throws.clear();
-            if let (Some((if_name, _)), Some(found)) = (&started_on, &found) {
-                self.restore_found(if_name, found, &replaced.unwrap_or_default(), ops);
-                if let Some(text) = failed_start_text(if_name, ops) {
-                    tracing::error!("{text}");
-                }
-            }
-            if found.is_some() {
-                self.before_start = Some(Found::default());
-            }
+            // The next apply is a new start. What it finds then, it has to look for, but not the address.
+            self.before_start = found.map(|found| Found {
+                address: found.address,
+                ..Found::default()
+            });
             if self.installed_routes.is_empty()
                 && self.throw_routes.is_empty()
                 && self.throws_in_doubt.is_empty()
@@ -2654,6 +2741,17 @@ mod imp {
     pub(super) fn check_main_table(family: Family, if_name: &str, dump: &str) -> MainRoutes {
         let routes = read_routes(dump);
         let mut found = MainRoutes::default();
+        let replaced = |route: &ShownRoute<'_>| {
+            let [_, other, metric] = route.key(family);
+            matches!(
+                (family, other, metric),
+                (Family::V4, "0", "0") | (Family::V6, "all", "1024")
+            )
+        };
+        let there = routes.iter().filter(|route| {
+            route.goes_to(if_name) && route.value("proto") != Some("kernel") && replaced(route)
+        });
+        found.there = there.filter_map(|route| route.net(family)).collect();
         if !shows_protocols(family, &routes) {
             return found;
         }
@@ -2668,11 +2766,6 @@ mod imp {
                 }
                 Err(reason) => reason,
             };
-            let [_, other, metric] = route.key(family);
-            let replaced = matches!(
-                (family, other, metric),
-                (Family::V4, "0", "0") | (Family::V6, "all", "1024")
-            );
             // The node can put its own route in the place of this one before somebody uses the command.
             let own = format!("{} dev {if_name} proto {ROUTE_PROTO}", route.dst);
             let words = route.remove_words(MAIN_ROUTE_TABLE);
@@ -2685,7 +2778,7 @@ mod imp {
                 false => route.how_to_remove(family, MAIN_ROUTE_TABLE, &routes),
             };
             found.other.push(OtherRoute {
-                replaced_by: route.net(family).filter(|_| replaced),
+                replaced_by: route.net(family).filter(|_| replaced(route)),
                 text: with_time_of_use(format!(
                     "the route `{}` in the main table goes to the TUN interface, but does not count as a \
                      route of this node: {reason}. It stays. If nobody needs it, {remove}",
@@ -2768,11 +2861,21 @@ mod imp {
         (text, result)
     }
 
-    /// What to say when a start has failed and the exit routes of a crashed run stay on `if_name`.
-    fn failed_start_text(if_name: &str, ops: &impl IpOps) -> Option<String> {
-        let left = match ops.exit_routes(if_name) {
-            Ok(left) => left,
-            Err(error) => {
+    /// What to say when a start has failed and the exit routes of a crashed run stay on `if_name`. `left`
+    /// has the table with them for IPv4 and IPv6 ([`IpOps::exit_table`]).
+    fn failed_start_text(
+        if_name: &str,
+        left: &[Result<Option<&'static str>, HostNetError>; 2],
+        ops: &impl IpOps,
+    ) -> Option<String> {
+        let only = match left {
+            [Ok(None), Ok(None)] => return None,
+            [Ok(Some(_)), Ok(Some(_))] => "",
+            [Ok(Some(_)), Ok(None)] => " for IPv4",
+            [Ok(None), Ok(Some(_))] => " for IPv6",
+            [Ok(Some(_)), Err(_)] => " for IPv4, and perhaps for IPv6,",
+            [Err(_), Ok(Some(_))] => " for IPv6, and perhaps for IPv4,",
+            [Err(error), _] | [_, Err(error)] => {
                 return Some(format!(
                     "the start failed, and it is not known whether {if_name} still has the exit node routes \
                      of an earlier run that crashed: {error}. If so, this host stays off the network on \
@@ -2780,18 +2883,13 @@ mod imp {
                 ));
             }
         };
-        let only = match left.as_slice() {
-            [] => return None,
-            [(Family::V4, _)] => " for IPv4",
-            [(Family::V6, _)] => " for IPv6",
-            _ => "",
-        };
         let way_out = if ops.is_persistent(if_name) {
             format!("run `ip link set dev {if_name} down`")
         } else {
-            let show = left
-                .iter()
-                .map(|(family, table)| format!("`ip {} route show table {table}`", family.flag()));
+            let show = Family::ALL.iter().zip(left).filter_map(|(family, table)| {
+                let table = table.as_ref().ok()?.as_ref()?;
+                Some(format!("`ip {} route show table {table}`", family.flag()))
+            });
             let show: Vec<_> = show.collect();
             format!("remove them by hand. To see them: {}", show.join(" and "))
         };
@@ -2804,19 +2902,37 @@ mod imp {
         ))
     }
 
-    /// Whether the exit routes of a node are on `if_name`, in a dump of a route table.
-    pub(super) fn has_own_exit_routes(family: Family, if_name: &str, dump: &str) -> bool {
-        read_routes(dump).iter().any(|route| {
-            route.kind.is_none()
-                && own_tun_route(route, family, if_name, "0.71")
-                    .is_ok_and(|net| crate::is_exit_route(&net))
-        })
+    /// Whether the exit routes of a node are on `if_name`, in a dump of a route table. An error if there are
+    /// some, but `ip` does not show who added them.
+    pub(super) fn has_own_exit_routes(
+        family: Family,
+        if_name: &str,
+        dump: &str,
+    ) -> Result<bool, HostNetError> {
+        let routes = read_routes(dump);
+        let exit = |net: IpNet| crate::is_exit_route(&net);
+        let to_tun = |route: &&ShownRoute<'_>| route.kind.is_none() && route.goes_to(if_name);
+        let mut halves = routes.iter().filter(to_tun);
+        if (halves.clone())
+            .any(|route| own_tun_route(route, family, if_name, "0.71").is_ok_and(exit))
+        {
+            return Ok(true);
+        }
+        if !shows_protocols(family, &routes)
+            && halves.any(|route| route.net(family).is_some_and(exit))
+        {
+            return Err(HostNetError::Route(format!(
+                "`ip` does not show who added the routes to {if_name}"
+            )));
+        }
+        Ok(false)
     }
 
     /// Whether `ip -details link show` describes a TUN that outlives the program that reads it.
     pub(super) fn shows_persistent_tun(shown: &str) -> bool {
         let words: Vec<_> = shown.split_whitespace().collect();
-        words.contains(&"tun") && words.windows(2).any(|pair| pair == ["persist", "on"])
+        let has = |wanted: &[&str]| words.windows(wanted.len()).any(|found| found == wanted);
+        has(&["tun", "type", "tun"]) && has(&["persist", "on"])
     }
 
     fn old_exit_routes_text(found: &[String]) -> String {
@@ -3235,43 +3351,50 @@ mod imp {
             Ok(parse_addrs(&String::from_utf8_lossy(&output.stdout)))
         }
 
-        fn exit_routes(&self, if_name: &str) -> Result<Vec<(Family, &'static str)>, HostNetError> {
-            let mut found = Vec::new();
-            let mut result = Ok(());
-            for &family in main_table_families(std::path::Path::new("/proc/net/if_inet6")) {
-                for table in [TAILSCALE_ROUTE_TABLE, MAIN_ROUTE_TABLE] {
-                    let argv = [family.flag(), "route", "show", "table", table];
-                    let error = match ip(argv) {
-                        Ok(shown) if shown.status.success() => {
-                            let dump = String::from_utf8_lossy(&shown.stdout);
-                            if has_own_exit_routes(family, if_name, &dump) {
-                                found.push((family, table));
-                                break;
-                            }
-                            continue;
-                        }
-                        Ok(shown) => {
-                            let stderr = String::from_utf8_lossy(&shown.stderr);
-                            if stderr.contains("FIB table does not exist") {
-                                continue;
-                            }
-                            HostNetError::Route(ip_failure(&argv.map(str::to_owned), &shown))
-                        }
-                        Err(error) => error,
-                    };
-                    result = result.and(Err(error));
+        fn exit_table(
+            &self,
+            family: Family,
+            if_name: &str,
+        ) -> Result<Option<&'static str>, HostNetError> {
+            if !main_table_families(std::path::Path::new("/proc/net/if_inet6")).contains(&family) {
+                return Ok(None);
+            }
+            let mut result = Ok(None);
+            for table in [TAILSCALE_ROUTE_TABLE, MAIN_ROUTE_TABLE] {
+                let argv = [family.flag(), "route", "show", "table", table];
+                let found = ip(argv).and_then(|shown| {
+                    let stderr = String::from_utf8_lossy(&shown.stderr);
+                    if shown.status.success() {
+                        let dump = String::from_utf8_lossy(&shown.stdout);
+                        has_own_exit_routes(family, if_name, &dump)
+                    } else if stderr.contains("FIB table does not exist") {
+                        Ok(false)
+                    } else {
+                        let failure = ip_failure(&argv.map(str::to_owned), &shown);
+                        Err(HostNetError::Route(failure))
+                    }
+                });
+                match found {
+                    Ok(true) => return Ok(Some(table)),
+                    Ok(false) => {}
+                    Err(error) => result = result.and(Err(error)),
                 }
             }
-            // What is known to be there is worth more than a table that cannot be read.
-            if found.is_empty() {
-                result?;
-            }
-            Ok(found)
+            result
+        }
+
+        fn other_node_runs(&self) -> bool {
+            #[cfg(target_os = "linux")]
+            return claim_namespace().is_err_and(|error| error.kind() == ErrorKind::AddrInUse);
+            #[cfg(not(target_os = "linux"))]
+            false
         }
 
         fn is_persistent(&self, if_name: &str) -> bool {
-            ip(["-details", "link", "show", "dev", if_name])
-                .is_ok_and(|shown| shows_persistent_tun(&String::from_utf8_lossy(&shown.stdout)))
+            ip(["-details", "link", "show", "dev", if_name]).is_ok_and(|shown| {
+                shown.status.success()
+                    && shows_persistent_tun(&String::from_utf8_lossy(&shown.stdout))
+            })
         }
     }
 
@@ -4139,6 +4262,7 @@ mod tests {
             prefixes: vec![old, other],
             refused: Vec::new(),
             unverified: Vec::new(),
+            from_before: vec![],
         };
         let desired = routes(vec![new_v4, new_v4]);
         let calls = RefCell::new(Vec::new());
@@ -4196,6 +4320,7 @@ mod tests {
             prefixes: vec![old],
             refused: Vec::new(),
             unverified: Vec::new(),
+            from_before: vec![],
         };
         let mut removed = Vec::new();
         let result = installed.apply(
@@ -4242,6 +4367,7 @@ mod tests {
             prefixes: vec![net],
             refused: Vec::new(),
             unverified: Vec::new(),
+            from_before: vec![],
         };
         installed
             .apply(
@@ -4830,11 +4956,25 @@ mod tests {
             Ok(self.addrs.iter().map(|a| a.parse().unwrap()).collect())
         }
 
-        fn exit_routes(&self, if_name: &str) -> Result<Vec<(Family, &'static str)>, HostNetError> {
+        fn exit_table(
+            &self,
+            family: Family,
+            if_name: &str,
+        ) -> Result<Option<&'static str>, HostNetError> {
             let dump = String::from_utf8_lossy(self.table_dump);
-            let mut found = Family::ALL.map(|family| (family, "52")).to_vec();
-            found.retain(|(family, _)| imp::has_own_exit_routes(*family, if_name, &dump));
-            Ok(found)
+            if imp::has_own_exit_routes(family, if_name, &dump)? {
+                return Ok(Some("52"));
+            }
+            if self.fail_main {
+                return Err(HostNetError::Route("no answer".into()));
+            }
+            let main = self.main_dumps[family.index()];
+            let found = imp::has_own_exit_routes(family, if_name, main)?;
+            Ok(found.then_some("main"))
+        }
+
+        fn other_node_runs(&self) -> bool {
+            self.fail_claim
         }
 
         fn is_persistent(&self, _: &str) -> bool {
@@ -5500,6 +5640,14 @@ mod tests {
             routed: vec!["0.0.0.0/0".parse().unwrap()],
             routed_v6: vec!["::/0".parse().unwrap()],
             ..HostRoutes::default()
+        }
+    }
+
+    /// [`exit_routes`] with an address, which a stop takes off.
+    fn exit_routes_and_address() -> HostRoutes {
+        HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            ..exit_routes()
         }
     }
 
@@ -6330,6 +6478,7 @@ mod tests {
         assert!(imp::shows_persistent_tun(&tun("on")));
         for other in [
             &tun("off"),
+            &tun("on").replace("type tun", "type tap"),
             "7: ts0: <UP> mtu 1500\n    link/ether 02:00:00:00:00:01\n    dummy addrgenmode eui64",
             "7: ts0: <POINTOPOINT,MULTICAST,NOARP,UP> mtu 1500 qdisc noop qlen 500\n    link/[65534]",
             "",
@@ -6734,7 +6883,11 @@ mod tests {
     fn routes_in_main_stay_while_nobody_can_tell_whose_they_are() {
         let main_dumps = ["10.9.0.0/16 dev tun0 proto 82 scope link\n", ""];
         let del = "route-del tun0 10.9.0.0/16 table main".to_owned();
-        for (fail_claim, fail_main) in [(true, false), (false, true)] {
+        let mut no_exit = exit_routes();
+        no_exit.routed = vec!["10.8.0.0/16".parse().unwrap()];
+        for (fail_claim, fail_main, wanted) in
+            [(true, false, &exit_routes()), (false, true, &no_exit)]
+        {
             let failing = FakeIp {
                 fail_claim,
                 fail_main,
@@ -6744,7 +6897,7 @@ mod tests {
             let mut host = LinuxHostNet::new();
             let (guard, messages) = ts_test_util::log_messages();
             for _ in 0..2 {
-                failing.apply(&mut host, &exit_routes(), false).unwrap();
+                failing.apply(&mut host, wanted, false).unwrap();
             }
             drop(guard);
             let messages = std::mem::take(&mut *messages.lock().unwrap());
@@ -6753,15 +6906,239 @@ mod tests {
                 .filter(|m| m.contains("cannot take over old routes"));
             assert_eq!(said.count(), 1, "{messages:?}");
             assert!(!failing.take().contains(&del));
-            assert_eq!(host.tracked().0.len(), 2);
 
             let works = FakeIp {
                 main_dumps,
                 ..FakeIp::default()
             };
-            works.apply(&mut host, &exit_routes(), false).unwrap();
+            works.apply(&mut host, wanted, false).unwrap();
             assert!(works.take().contains(&del));
         }
+    }
+
+    /// The first start of a node with an exit node, and nobody can read `main`. The routes of an exit node
+    /// can be there already. If the start replaced them and then failed, it would take them out.
+    #[test]
+    fn a_start_that_cannot_read_main_changes_nothing() {
+        let fake = FakeIp {
+            fail_main: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        for _ in 0..2 {
+            let error = fake
+                .apply(&mut host, &exit_routes_and_address(), false)
+                .unwrap_err();
+            assert!(!error.routes_in_place());
+            let error = error.to_string();
+            assert!(error.contains("cannot read the main table"), "{error}");
+            assert!(!error.contains("around the exit node"), "{error}");
+        }
+        let (guard, messages) = ts_test_util::log_messages();
+        fake.teardown(&mut host);
+        drop(guard);
+        let changes = ["probe", "claim", "main -4", "main -4"];
+        // The address too: nobody knows whether the routes need it.
+        assert_eq!(fake.take(), changes);
+        let messages = messages.lock().unwrap().join("\n");
+        assert!(
+            messages.contains("it is not known whether tun0"),
+            "{messages}"
+        );
+        assert!(host.left_behind().is_empty(), "{:?}", host.left_behind());
+
+        // A node that already has its routes in keeps them, and goes on.
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &exit_routes_and_address(), false)
+            .unwrap();
+        let fake = FakeIp {
+            fail_main: true,
+            ..FakeIp::default()
+        };
+        host.apply_routes_with(&exit_routes_and_address(), true, &fake)
+            .unwrap();
+    }
+
+    /// Without policy routing, a route to the TUN for a prefix that the node needs was there before the
+    /// start, and not with our mark, or `ip` does not show one. A start that fails does not take it out.
+    /// The address of the start stays with it, and the log does not say more than it knows.
+    #[test]
+    fn a_failed_start_leaves_what_was_in_main() {
+        let busybox = "default via 192.0.2.1 dev lan0 \n\
+                       0.0.0.0/1 dev tun0 scope link \n\
+                       128.0.0.0/1 dev tun0 scope link \n";
+        let marked = "default via 192.0.2.1 dev lan0 proto static \n\
+                      0.0.0.0/1 dev tun0 proto 82 scope link \n\
+                      128.0.0.0/1 dev tun0 proto 82 scope link \n";
+        let mut wanted = exit_routes_and_address();
+        wanted.routed = ["10.7.0.0/16", "0.0.0.0/0", "10.8.0.0/16"]
+            .map(|net| net.parse().unwrap())
+            .into();
+        let mut no_exit = wanted.clone();
+        no_exit.routed.remove(1);
+        for (dump, fail_claim, says) in [
+            (busybox, false, "it is not known whether tun0"),
+            (marked, false, "off the network for IPv4 on purpose"),
+            // Another node runs, perhaps the one whose routes these are.
+            (busybox, true, ""),
+            (marked, true, ""),
+        ] {
+            // The second list is for a second apply before the stop. The routes count for it too.
+            for lists in [[&wanted, &wanted], [&no_exit, &wanted], [&wanted, &no_exit]] {
+                let fake = FakeIp {
+                    main_dumps: [dump, ""],
+                    fail_claim,
+                    fail_routes: vec!["10.8.0.0/16"].into(),
+                    ..FakeIp::default()
+                };
+                let mut host = LinuxHostNet::new();
+                let (guard, messages) = ts_test_util::log_messages();
+                for routes in lists {
+                    fake.apply(&mut host, routes, false).unwrap_err();
+                }
+                fake.teardown(&mut host);
+                drop(guard);
+                let mut gone = fake.take();
+                gone.retain(|call| call.contains("-del"));
+                let own = "route-del tun0 10.7.0.0/16 table main";
+                assert_eq!(gone, [own, own], "{dump}");
+                let messages = messages.lock().unwrap().join("\n");
+                let said = messages.contains("the start failed");
+                assert_eq!(said, !says.is_empty(), "{messages}");
+                assert!(messages.contains(says), "{messages}");
+            }
+        }
+        // A start that works has its own ones there, and its stop takes them out.
+        let fake = FakeIp {
+            main_dumps: [busybox, ""],
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &wanted, false).unwrap();
+        assert!(host.has_exit_routes_with(false));
+        fake.take();
+        fake.teardown(&mut host);
+        let gone = fake.take();
+        for net in ["0.0.0.0/1", "128.0.0.0/1"] {
+            assert!(gone.contains(&format!("route-del tun0 {net} table main")));
+        }
+        assert!(
+            gone.iter().any(|call| call.starts_with("addr-del tun0")),
+            "{gone:?}"
+        );
+    }
+
+    /// A second apply before the first good one wants no exit node any more, and a route from the first try
+    /// is refused again. The exit routes of the crashed run stay.
+    #[test]
+    fn a_second_try_of_a_start_leaves_the_exit_routes() {
+        let fake = FakeIp {
+            table_dump: b"0.0.0.0/1 dev tun0 proto 82 scope link\n\
+                          128.0.0.0/1 dev tun0 proto 82 scope link\n",
+            late_route: Some("10.8.0.0/16").into(),
+            fail_route_del: Some("10.8.0.0/16").into(),
+            ..FakeIp::default()
+        };
+        let nets = ["0.0.0.0/1", "128.0.0.0/1"];
+        *fake.table52.borrow_mut() = nets.map(|net| (net.to_owned(), "unicast")).into();
+        let left = fake.kernel();
+        let mut host = LinuxHostNet::new();
+        let mut wanted = exit_routes();
+        wanted.routed.push("10.8.0.0/16".parse().unwrap());
+        fake.apply(&mut host, &wanted, true).unwrap_err();
+        wanted.routed.retain(|net| net.prefix_len() != 0);
+        fake.late_route.set(None);
+        fake.fail_routes.borrow_mut().push("10.8.0.0/16");
+        fake.apply(&mut host, &wanted, true).unwrap_err();
+        fake.fail_route_del.set(None);
+        fake.teardown(&mut host);
+        assert_eq!(fake.kernel(), left);
+        let calls = fake.take();
+        for net in nets {
+            assert!(
+                !calls.contains(&format!("route-del tun0 {net} table 52")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    /// The start is refused, so nobody has looked at the routes of the crashed run. The address stays if the
+    /// interface had it, also for a second start of the same [`LinuxHostNet`], and if Linux would delete
+    /// IPv4 routes of the exit node with it. Without them it goes, and also if there is another address.
+    #[test]
+    fn a_refused_start_keeps_the_address_for_the_routes() {
+        let foreign = "10.0.0.0/8 dev tun0 scope link\n";
+        let v4 = format!("0.0.0.0/1 dev tun0 proto 82 scope link\n{foreign}");
+        const OWN: &str = "100.64.0.1/32";
+        for (dump, addrs, was_there, goes) in [
+            (foreign, &[OWN][..], false, true),
+            (foreign, &[OWN], true, false),
+            (&v4, &[OWN], false, false),
+            (&v4, &[OWN], true, false),
+            (&v4, &[OWN, "fd7a::1/128"], false, false),
+            (&v4, &[OWN, "192.0.2.3/32"], false, true),
+            (&v4, &[OWN, "192.0.2.3/32"], true, false),
+        ] {
+            let fake = FakeIp {
+                addrs,
+                table_dump: dump.to_owned().leak().as_bytes(),
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            if was_there {
+                crate::HostNet::address_was_there(&mut host);
+            }
+            for n in 1..=2 {
+                fake.apply(&mut host, &exit_routes_and_address(), true)
+                    .unwrap_err();
+                fake.teardown(&mut host);
+                let calls = fake.take();
+                let gone = calls.iter().any(|call| call.starts_with("addr-del tun0"));
+                assert_eq!(gone, goes, "{dump}: start {n}");
+            }
+        }
+    }
+
+    /// The start fails because another node runs. Its routes are no leftovers.
+    #[test]
+    fn a_failed_start_does_not_say_that_a_running_node_crashed() {
+        for (fail_claim, says) in [(true, false), (false, true)] {
+            let fake = FakeIp {
+                table_dump: b"0.0.0.0/1 dev tun0 proto 82 scope link\n\
+                              10.0.0.0/8 dev tun0 scope link\n",
+                fail_claim,
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            fake.apply(&mut host, &exit_routes(), true).unwrap_err();
+            let (guard, messages) = ts_test_util::log_messages();
+            fake.teardown(&mut host);
+            drop(guard);
+            let messages = messages.lock().unwrap().join("\n");
+            assert_eq!(messages.contains("run crashed"), says, "{messages}");
+        }
+    }
+
+    /// An IP version whose routes nobody can read is not one without routes.
+    #[test]
+    fn a_failed_start_says_what_it_does_not_know() {
+        let fake = FakeIp {
+            table_dump: b"0.0.0.0/1 dev tun0 proto 82 scope link\n\
+                          10.0.0.0/8 dev tun0 scope link\n",
+            fail_main: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &exit_routes(), true).unwrap_err();
+        let (guard, messages) = ts_test_util::log_messages();
+        fake.teardown(&mut host);
+        drop(guard);
+        let messages = messages.lock().unwrap().join("\n");
+        assert!(
+            messages.contains("off the network for IPv4, and perhaps for IPv6, on purpose"),
+            "{messages}"
+        );
     }
 
     /// Before the node contacts control, it names the halves of the default route that a crash left in
@@ -9580,6 +9957,8 @@ mod tests {
             policy_v6: bool,
             calls: Cell<usize>,
             hang: Cell<Option<Hang>>,
+            /// Nobody could read table `main`.
+            main_unread: Cell<bool>,
         }
 
         impl Model {
@@ -9656,9 +10035,10 @@ mod tests {
                     });
                     Ok(imp::MainRoutes {
                         own: routes.map(|((_, net), _)| *net).collect(),
-                        other: Vec::new(),
+                        ..Default::default()
                     })
                 })
+                .inspect_err(|_| self.main_unread.set(true))
             }
 
             fn route_add_new(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
@@ -9728,6 +10108,10 @@ mod tests {
             fn addr_del(&self, _: &str, net: &IpNet) -> Result<(), HostNetError> {
                 self.call(|s| {
                     s.addrs.remove(net);
+                    if !s.addrs.iter().any(|net| net.addr().is_ipv4()) {
+                        s.routes
+                            .retain(|(_, net), kind| net.addr().is_ipv6() || *kind != "tun");
+                    }
                     Ok(())
                 })
             }
@@ -9736,8 +10120,22 @@ mod tests {
                 self.call(|s| Ok(s.addrs.iter().copied().collect()))
             }
 
-            fn exit_routes(&self, _: &str) -> Result<Vec<(Family, &'static str)>, HostNetError> {
-                Ok(Vec::new())
+            fn exit_table(
+                &self,
+                family: Family,
+                _: &str,
+            ) -> Result<Option<&'static str>, HostNetError> {
+                let state = self.state.borrow();
+                let mut exit = state.routes.iter().filter(|((_, net), kind)| {
+                    **kind == "tun"
+                        && crate::is_exit_route(net)
+                        && net.addr().is_ipv6() == (family == Family::V6)
+                });
+                Ok(exit.next().map(|_| if self.policy { "52" } else { "main" }))
+            }
+
+            fn other_node_runs(&self) -> bool {
+                false
             }
 
             fn is_persistent(&self, _: &str) -> bool {
@@ -9816,6 +10214,7 @@ mod tests {
                         policy_v6: kind.policy_v6,
                         calls: Cell::new(0),
                         hang: Cell::new(None),
+                        main_unread: Cell::new(false),
                     },
                     v6: kind.v6[0],
                 }
@@ -10104,7 +10503,7 @@ mod tests {
         #[test]
         fn a_start_after_a_crash_gets_the_host_right() {
             let (mut hung, mut failed) = (0, 0);
-            for kind in KINDS.into_iter().filter(|kind| kind.policy && kind.v6[1]) {
+            for kind in KINDS.into_iter().filter(|kind| kind.v6[1]) {
                 for from in WANTS {
                     for to in WANTS {
                         // The crash comes during an update.
@@ -10136,6 +10535,12 @@ mod tests {
                             };
                             let (mut node, result, crashed) = start();
                             let why = format!("{kind:?}: {from:?}, a crash, {to:?}, {hang:?}");
+                            if in_place(&result) && node.model.main_unread.get() {
+                                // Without an exit node the start goes on, and the log says it.
+                                assert!(!to.exit, "{why}");
+                                finish(node, kind, Some(to), &why);
+                                return start().0.model.calls.get();
+                            }
                             assert!(
                                 retries(&result) || is_right(&node, kind, to),
                                 "{why}: {:?}",
@@ -10155,15 +10560,36 @@ mod tests {
                                 );
                                 return calls;
                             }
-                            for n in 1..=2 {
-                                node.stop(None);
-                                let mut left = node.state();
+                            let same = |node: &Node, why: &str| {
+                                let (mut left, mut crashed) = (node.state(), crashed.clone());
+                                if node.model.main_unread.get() {
+                                    // Without an exit node the start went on. Then only the routes of the
+                                    // crashed one have to stay.
+                                    for state in [&mut left, &mut crashed] {
+                                        state.routes.retain(|(_, net), _| net.prefix_len() == 1);
+                                        state.addrs.retain(|net| net.addr().is_ipv4());
+                                    }
+                                }
                                 // A crash can come before all rules are in. Then the start adds them.
                                 left.rules.retain(|rule| {
                                     crashed.rules.contains(rule) || crashed.rules.len() == 8
                                 });
-                                assert_eq!(left, crashed, "{why}, failed start {n}");
-                                if in_place(&again(&mut node)) {
+                                assert_eq!(left, crashed, "{why}");
+                            };
+                            // A second try before the stop, perhaps for other routes.
+                            for second in [WANTS[0], WANTS[3], WANTS[5]] {
+                                let mut node = start().0;
+                                if !in_place(&node.apply(second, Some(hang))) {
+                                    node.stop(None);
+                                    same(&node, &format!("{why}, failed try for {second:?}"));
+                                    failed += 1;
+                                }
+                            }
+                            for n in 1..=2 {
+                                node.stop(None);
+                                same(&node, &format!("{why}, failed start {n}"));
+                                // The same [`LinuxHostNet`] again. It knows that the address was there.
+                                if in_place(&node.apply(to, Some(hang))) {
                                     break;
                                 }
                                 failed += 1;

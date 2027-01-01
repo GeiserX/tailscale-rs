@@ -8562,7 +8562,7 @@ pub(crate) mod tests {
         assert_eq!(udp_payload(&pkt).len(), 12 + question.len());
     }
 
-    mod host_dns_reconcile_tests {
+    pub(crate) mod host_dns_reconcile_tests {
         use std::{
             collections::VecDeque,
             sync::{Arc, Mutex},
@@ -8971,7 +8971,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn state_update(
+        pub(crate) fn state_update(
             node: Option<ts_control::Node>,
             dns: Option<DnsConfig>,
         ) -> Arc<StateUpdate> {
@@ -9049,7 +9049,7 @@ pub(crate) mod tests {
 
         /// [`spawn_tun_actor_with_health`] with the given TUN device config.
         #[allow(clippy::type_complexity)]
-        async fn spawn_tun_actor_with_config(
+        pub(crate) async fn spawn_tun_actor_with_config(
             accept_dns: bool,
             tun_config: TunConfig,
         ) -> (

@@ -32,6 +32,9 @@ node, run the command from the log: `ip link set dev <interface> down`. See
 If your program uses `ts_host_net` directly, call the new `HostNet::address_was_there` before the first
 `apply_routes` when the interface had the address of the node before.
 
+On a kernel without policy routing, a node with an exit node now refuses to start if `ip route show table main`
+fails. Before, it started and wrote a warning to the log.
+
 ## 0.75.0
 
 Your code does not have to change for this version.

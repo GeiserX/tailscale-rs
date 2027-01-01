@@ -69,8 +69,8 @@ pub struct HostRoutes {
     /// Name of the TUN interface routes are steered into (e.g. `utun9`).
     pub if_name: String,
     /// This node's own tailnet IPv4 address, as a host prefix. The device comes with it. On Linux
-    /// [`HostNet::teardown`] takes it off the interface, which can outlive the node, also if no apply
-    /// succeeded.
+    /// [`HostNet::teardown`] takes it off the interface, which can outlive the node. After a start that
+    /// failed it can stay, see there.
     pub self_v4: Ipv4Net,
     /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
     /// apply and rolls it back.
@@ -435,10 +435,14 @@ pub trait HostNet: Send + Sync {
     /// this includes [`HostRoutes::self_v4`].
     ///
     /// If no apply has put the routes in ([`HostNetError::routes_in_place`]), the start has failed. Then on
-    /// Linux only what this node itself put on the host goes. The address stays after
-    /// [`address_was_there`](Self::address_was_there), and so do the routes, the policy rules and the
-    /// firewall rules of a run that crashed on the same interface. If that run used an exit node, the host
-    /// stays off the network. The log says so, and how to end it.
+    /// Linux the routes and policy rules that were there before stay, as those of a run that crashed on the
+    /// same interface. The address stays after [`address_was_there`](Self::address_was_there), or if it is the
+    /// last IPv4 address there and the old IPv4 routes can need it. If the crashed run used an exit node, the
+    /// host stays off the network. The log says so, and how to end it.
+    ///
+    /// The firewall rules of the crashed run do not always stay: a start takes them out or replaces them
+    /// before the routes go in. Those that it added stay with the routes, and with them the UDP port can
+    /// stay open.
     ///
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
     /// do not call it on an async worker thread.

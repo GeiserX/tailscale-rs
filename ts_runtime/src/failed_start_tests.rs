@@ -299,15 +299,23 @@ async fn root_a_refused_start_after_a_crash_lets_nothing_out() {
 
 /// From here on `ip` fails for these arguments.
 fn refuse(pattern: &str) {
+    let case = format!("case \"$*\" in {pattern}) echo no >&2; exit 2;; esac");
+    replace_ip(&format!("{case}\nexec ip \"$@\""));
+}
+
+/// From here on `ip` is this script, in which `ip` is the real one.
+fn replace_ip(script: &str) {
     let real = sh("which -a ip");
     let real = real.lines().find(|path| !path.starts_with("/usr/local/"));
     if !sh("mount").contains(" /usr/local/sbin ") {
         sh("mount -t tmpfs tmpfs /usr/local/sbin");
     }
     let program = "/usr/local/sbin/ip";
+    let real = real.unwrap();
+    let script = script.replace("exec ip ", &format!("exec {real} "));
     let script = format!(
-        "#!/bin/sh\ncase \"$*\" in {pattern}) echo no >&2; exit 2;; esac\nexec {} \"$@\"\n",
-        real.unwrap()
+        "#!/bin/sh\n{}\n",
+        script.replace("=ip ", &format!("={real} "))
     );
     std::fs::write(program, script).unwrap();
     std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -457,4 +465,132 @@ async fn root_a_failed_start_takes_out_only_what_it_did() {
     Node::open(&wanted(100)).stop();
     assert_eq!(leaves(), CLOSED);
     assert_eq!(state(), before);
+}
+
+/// Without policy routing, the old routes are in the main table. The start knows less than usual about them:
+/// `ip` does not show who added a route, or does not show the table at all.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn root_a_start_that_cannot_tell_whose_the_routes_are_lets_nothing_out() {
+    if !in_new_netns(
+        "tun_actor::failed_start_tests::root_a_start_that_cannot_tell_whose_the_routes_are_lets_nothing_out",
+    ) {
+        return;
+    }
+    links();
+    let no_rules = "'-4 rule'*|'-6 rule'*";
+    let last = "'-6 route replace 2001:db8:101::'*";
+
+    // As the `ip` of BusyBox.
+    refuse(no_rules);
+    crash();
+    replace_ip(&format!(
+        "case \"$*\" in {no_rules}|{last}) exit 2;; *'route show'*) ;; *) exec ip \"$@\";; esac\n\
+         real=ip \n\
+         shown=$($real \"$@\") || exit\n\
+         echo \"$shown\" | sed 's/ proto [^ ]*//; s/ pref [^ ]*//'"
+    ));
+    let (_, log) = starts_fail(&wanted(101), &state(), "no protocols");
+    assert!(
+        log.contains("it is not known whether ts0 still has"),
+        "{log}"
+    );
+    refuse(no_rules);
+    start_works(&wanted(101), "no protocols");
+
+    sh("ip -4 addr flush dev ts0");
+    let before = crash();
+    refuse(&format!("{no_rules}|*'route show table main'*"));
+    let (error, log) = starts_fail(&wanted(101), &before, "no table");
+    assert!(error.contains("cannot read the main table"), "{error}");
+    assert!(
+        log.contains("it is not known whether ts0 still has"),
+        "{log}"
+    );
+    refuse(no_rules);
+    start_works(&wanted(101), "no table");
+}
+
+/// The IPv4 routes of a crashed node are there, but its address is not. Each failed start brings the address,
+/// and would take the routes along with it.
+#[tokio::test]
+#[ignore = "needs root"]
+async fn root_a_failed_start_leaves_its_address_for_old_routes() {
+    if !in_new_netns(
+        "tun_actor::failed_start_tests::root_a_failed_start_leaves_its_address_for_old_routes",
+    ) {
+        return;
+    }
+    links();
+    let foreign = "10.9.0.0/16 dev ts0 table 52";
+    for refused in [true, false] {
+        crash();
+        let routes = sh("ip -4 route show table 52 dev ts0");
+        sh("ip -4 addr flush dev ts0");
+        assert_eq!(leaves(), [SENT, 0]);
+        for route in routes.lines() {
+            let route = route.trim_end().trim_end_matches(" linkdown");
+            sh(&format!("ip -4 route add {route} dev ts0 table 52"));
+        }
+        if refused {
+            sh(&format!("ip -4 route add {foreign}"));
+        } else {
+            // The start looks at the routes, and its last one is refused.
+            refuse("'-6 route replace 2001:db8:101::'*");
+        }
+        assert_eq!(leaves(), CLOSED);
+        for n in 1..=3 {
+            let (node, failed) = Node::start(&wanted(101));
+            assert!(failed.is_some(), "start {n}");
+            let ((), during) = leaves_during(|| node.stop());
+            assert_eq!(during, CLOSED, "the stop of start {n}");
+            assert_eq!(leaves(), CLOSED, "after start {n}");
+        }
+        match refused {
+            true => drop(sh(&format!("ip -4 route del {foreign}"))),
+            false => refuse("never"),
+        }
+        start_works(&wanted(101), "the next start");
+    }
+}
+
+/// The whole way through [`TunActor`], which stops when its start fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_failed_start_of_the_actor_lets_nothing_out() {
+    use super::tests::{
+        fixture_node,
+        host_dns_reconcile_tests::{spawn_tun_actor_with_config, state_update},
+    };
+
+    if !in_new_netns(
+        "tun_actor::failed_start_tests::root_a_failed_start_of_the_actor_lets_nothing_out",
+    ) {
+        return;
+    }
+    links();
+    let foreign = "10.9.0.0/16 dev ts0 table 52";
+    for crashed in [false, true] {
+        let leaves_then = if crashed {
+            crash();
+            CLOSED
+        } else {
+            sh("ip addr add 100.64.0.1/32 dev ts0");
+            OPEN
+        };
+        sh(&format!("ip -4 route add {foreign}"));
+        let before = state();
+        let config = ts_control::TunConfig {
+            name: Some("ts0".to_owned()),
+            mtu: None,
+        };
+        let (actor, _env, _prefs, _dns, _router, _shutdown) =
+            spawn_tun_actor_with_config(true, config).await;
+        drop(actor.tell(state_update(Some(fixture_node()), None)).await);
+        actor.wait_for_shutdown().await;
+        assert_eq!(leaves(), leaves_then, "after a crash: {crashed}");
+        assert_eq!(state(), before, "after a crash: {crashed}");
+        sh(&format!("ip -4 route del {foreign}"));
+        sh("ip -4 addr flush dev ts0");
+    }
 }

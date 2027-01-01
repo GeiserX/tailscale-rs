@@ -699,6 +699,7 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
     let [mut wanted, mut refused] = ["198.51.100.0/24", "203.0.113.0/24"].map(exit_node_and);
     wanted.netfilter.mode = NetfilterMode::On;
     refused.netfilter.mode = NetfilterMode::On;
+    sh("ip addr add 100.64.0.1/32 dev ts0");
     let mut host = host_net().unwrap();
     host.apply_routes(&wanted).unwrap();
     assert!(spoofing_guard(), "{}", sh("iptables -S"));
@@ -712,6 +713,7 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
         &format!("#!/bin/sh\ncase \"$*\" in *203.0.113.0/24*) exit 2;; esac\nexec {ip} \"$@\"\n"),
     );
     let mut host = host_net().unwrap();
+    host.address_was_there();
     let error = host.apply_routes(&refused).unwrap_err();
     assert!(!error.routes_in_place(), "{error}");
     assert_eq!(device("9.9.9.9", "0"), "ts0");
