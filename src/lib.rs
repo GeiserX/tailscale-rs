@@ -1807,7 +1807,10 @@ impl Device {
     /// Submit a client audit log record over Noise (`POST /machine/audit-log`, Go
     /// `controlclient.Direct.sendAuditLog`, `control/controlclient/direct.go:1930-1962`).
     ///
-    /// Daemons that want durable per-profile queuing and exponential-backoff retries can wrap this
+    /// The record goes to the tailnet that the node is logged in to when the request starts. To name the
+    /// node, use [`send_audit_log_as`](Self::send_audit_log_as).
+    ///
+    /// Daemons that want durable per-profile queuing and exponential-backoff retries can wrap either
     /// in an [`AuditLogger`] backed by [`FileAuditLogStore`], and gate disconnects with
     /// [`check_disconnect_policy`].
     pub async fn send_audit_log(
@@ -1818,6 +1821,25 @@ impl Device {
     ) -> Result<(), AuditLogError> {
         self.runtime
             .send_audit_log(action, details.into(), timestamp)
+            .await
+    }
+
+    /// As [`send_audit_log`](Self::send_audit_log), but only while `node_key` is the key of this node.
+    ///
+    /// A login can move the node to another tailnet while a record waits. With the node key from the time
+    /// of the event, the record never goes to the admins of that other tailnet. If the key differs when the
+    /// request starts, nothing is sent, and the result is the retryable [`AuditLogError::NoNodeKey`].
+    ///
+    /// The key also changes when it is renewed in the same tailnet. Then call this with the new key.
+    pub async fn send_audit_log_as(
+        &self,
+        node_key: ts_keys::NodePublicKey,
+        action: ClientAuditAction,
+        details: impl Into<String>,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> Result<(), AuditLogError> {
+        self.runtime
+            .send_audit_log_as(node_key, action, details.into(), timestamp)
             .await
     }
 

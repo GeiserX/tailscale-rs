@@ -1780,6 +1780,32 @@ impl Runtime {
             })
     }
 
+    /// As [`send_audit_log`](Self::send_audit_log), but nothing is sent if `node_key` is not the key of
+    /// this node when the request starts. The result is then the retryable
+    /// [`NoNodeKey`](ts_control::AuditLogError::NoNodeKey).
+    pub async fn send_audit_log_as(
+        &self,
+        node_key: ts_keys::NodePublicKey,
+        action: ts_control::ClientAuditAction,
+        details: String,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> Result<(), ts_control::AuditLogError> {
+        let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
+        self.control
+            .ask(control_runner::SendAuditLogAs {
+                node_key,
+                action,
+                details,
+                timestamp: timestamp.map(chrono::DateTime::<chrono::Utc>::from),
+                cancel,
+            })
+            .await
+            .map_err(|err| match err {
+                kameo::error::SendError::HandlerError(e) => e,
+                _ => ts_control::AuditLogError::NoNoiseClient,
+            })
+    }
+
     /// Wait on control for an existing web-client browser-session auth request `id` to complete
     /// (`POST /machine/webclient/wait/{src}/to/{dst}/{id}`, Go
     /// `ipn/ipnlocal/web_client.go:169-207`).
