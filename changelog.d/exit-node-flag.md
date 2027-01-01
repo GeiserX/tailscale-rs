@@ -10,3 +10,8 @@
     App Connector answers as before.
 * **exit node:** A node with `accept_dns` off now answers the DNS questions of its peers, as a Go node does.
   Before, it refused them.
+* **exit node:** The DNS questions of peers now go to the DNS server of the host, as on a Go exit node. Before,
+  they went to the DNS servers of the tailnet unless `exit_node_dns` was set. So a name can now have another
+  answer, and names with split DNS in the tailnet resolve only if the server of the host knows them. If the
+  host has no server, those of the tailnet answer as before. `exit_node_dns` still comes first, and an
+  `exit_proxy` still keeps the questions away from the host.

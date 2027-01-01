@@ -740,14 +740,15 @@ impl Env {
         move || egress && routes.offers_exit_node()
     }
 
-    /// Where peerAPI DoH sends the names of other peers. An App Connector resolves them with the
-    /// resolver of this host when no [`exit_node_dns`](ts_control::Config::exit_node_dns) is set,
-    /// also when it is an exit node (Go v1.106.0 `net/dns/resolver/tsdns.go:522-553`). Behind an
+    /// Where peerAPI DoH sends the names of other peers. An exit node and an App Connector resolve them
+    /// with the resolver of this host when no [`exit_node_dns`](ts_control::Config::exit_node_dns) is set
+    /// (Go v1.106.0 `net/dns/resolver/tsdns.go:522-553`). Behind an
     /// [`exit_proxy`](Env::exit_proxy) there is no host resolver, for the reason that
     /// [`exit_host_resolver`](Env::exit_host_resolver) gives. The resolvers of the tailnet are then asked
     /// through the proxy or the tailnet.
     pub(crate) fn peer_dns_resolver(&self, app_connector: bool) -> PeerDnsResolver {
-        let resolver = if app_connector && self.exit_proxy.is_none() {
+        let from_host = app_connector || self.forward_exit_egress;
+        let resolver = if from_host && self.exit_proxy.is_none() {
             PeerDnsResolver::with_system(self.exit_node_dns_rx.clone(), RESOLV_CONF.into())
         } else {
             self.exit_host_resolver().into()
@@ -1059,15 +1060,15 @@ mod tests {
         }
     }
 
-    /// Peers' DNS queries go to the system resolver only at an App Connector, also when it is an exit
-    /// node, and never behind an exit proxy.
+    /// Peers' DNS queries go to the system resolver only at an App Connector or an exit node, and never
+    /// behind an exit proxy.
     #[tokio::test]
-    async fn peer_dns_resolver_uses_the_system_resolver_for_an_app_connector() {
+    async fn peer_dns_resolver_uses_the_system_resolver_unless_a_proxy_hides_the_host() {
         let dns: core::net::SocketAddr = "192.0.2.53:53".parse().unwrap();
         for (egress, connector, proxied, system, explicit) in [
             (false, true, false, true, true),
             (true, true, false, true, true),
-            (true, false, false, false, true),
+            (true, false, false, true, true),
             (false, false, false, false, false),
             (false, true, true, false, false),
             (true, true, true, false, false),
@@ -1095,7 +1096,7 @@ mod tests {
                 "{case}"
             );
             prefs.exit_node_dns.send_replace(Some(dns));
-            assert_eq!(resolver.current(), explicit.then_some(dns), "{case}");
+            assert_eq!(resolver.current(None), explicit.then_some(dns), "{case}");
         }
     }
 
