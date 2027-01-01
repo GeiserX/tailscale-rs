@@ -28,7 +28,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use rand::Rng;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Error as _};
 use tokio::sync::{Notify, watch};
 use ts_control::{AuditLogError, ClientAuditAction};
 
@@ -118,7 +118,7 @@ pub enum AuditStorageError {
     Corrupt {
         /// Path of the corrupt queue file.
         path: PathBuf,
-        /// Underlying JSON parse error.
+        /// Where the JSON is wrong. It never holds text of the file, which can be a user's reason.
         #[source]
         source: serde_json::Error,
     },
@@ -239,7 +239,7 @@ impl FileAuditLogStore {
         }
         serde_json::from_slice(&bytes).map_err(|source| AuditStorageError::Corrupt {
             path: self.path.clone(),
-            source,
+            source: without_content(&source),
         })
     }
 
@@ -317,6 +317,18 @@ impl AuditLogStore for FileAuditLogStore {
         }
         self.write_map(&map)
     }
+}
+
+/// The position of a parse error without its text, which can quote the file.
+fn without_content(e: &serde_json::Error) -> serde_json::Error {
+    let what = match e.classify() {
+        serde_json::error::Category::Eof => "the file ends too early",
+        serde_json::error::Category::Data => "unexpected data",
+        _ => "invalid JSON",
+    };
+    // `serde_json` takes the line and column out of this text again.
+    let (line, column) = (e.line(), e.column());
+    serde_json::Error::custom(format_args!("{what} at line {line} column {column}"))
 }
 
 /// Configuration for [`AuditLogger`] (Go `auditlog.Opts`, `ipn/auditlog/auditlog.go:58-66`).
@@ -1562,6 +1574,35 @@ mod tests {
             Err(AuditLoggerError::StorageFailure(_))
         ));
 
+        drop(std::fs::remove_dir_all(path.parent().unwrap()));
+    }
+
+    /// The queue holds what users wrote, and the error goes to logs.
+    #[test]
+    fn the_error_of_a_corrupt_queue_file_does_not_quote_it() {
+        let path = tmp_audit_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for file in [
+            r#"{"auditlog-p": "my reason"}"#,
+            "{\n \"auditlog-p\": [{\"my reason\"}]}",
+            "{\"auditlog-p\": [{\"Details\": \"my reason",
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let error = FileAuditLogStore::new(&path).unwrap_err();
+            let AuditStorageError::Corrupt { source, .. } = &error else {
+                panic!("{error}");
+            };
+            let place = serde_json::from_str::<BTreeMap<String, Vec<AuditTransaction>>>(file);
+            let place = place.unwrap_err();
+            assert_eq!(
+                (source.line(), source.column()),
+                (place.line(), place.column())
+            );
+            for text in [format!("{error}"), format!("{error:?}"), source.to_string()] {
+                assert!(!text.contains("reason"), "{text}");
+                assert!(text.contains("line"), "{text}");
+            }
+        }
         drop(std::fs::remove_dir_all(path.parent().unwrap()));
     }
 
