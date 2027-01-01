@@ -538,6 +538,8 @@ mod tests {
         dials: tokio::sync::mpsc::UnboundedReceiver<u16>,
         _routes: tokio::sync::watch::Sender<RouteTable>,
         _splices: crate::tcp::SpliceTasks,
+        /// The netstack. It ends with the manager, since without its wire it would never wait.
+        _stack: tokio::task::JoinSet<()>,
     }
 
     async fn manager(proto: IpProtocol, flows: Flows) -> Manager {
@@ -567,16 +569,21 @@ mod tests {
         }
 
         let (pipe, wire) = WakingPipe::unbounded();
-        let mut stack = Netstack::new(
-            WakingPipeDev {
-                pipe,
-                mtu: 1500,
-                medium: smoltcp::phy::Medium::Ip,
-            },
-            Default::default(),
-        );
+        let dev = WakingPipeDev {
+            pipe,
+            mtu: 1500,
+            medium: smoltcp::phy::Medium::Ip,
+        };
+        // The paused clock, so real time that passes does not move the stack's timers. Each runtime has a
+        // clock of its own, so each stack counts from its own start.
+        let start = tokio::time::Instant::now();
+        let clock = Box::leak(Box::new(move || {
+            smoltcp::time::Instant::ZERO + start.elapsed().into()
+        }));
+        let mut stack = Netstack::with_clock(dev, Default::default(), clock);
         let channel = stack.command_channel();
-        tokio::spawn(async move { stack.run_tokio().await });
+        let mut _stack = tokio::task::JoinSet::new();
+        _stack.spawn(async move { stack.run_tokio().await });
         channel.set_any_ip(true).await.unwrap();
         let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
         let (_routes, routes) = tokio::sync::watch::channel(routes);
@@ -595,6 +602,7 @@ mod tests {
             dials,
             _routes,
             _splices,
+            _stack,
         }
     }
 
@@ -644,6 +652,7 @@ mod tests {
             mut dials,
             _routes,
             _splices,
+            _stack,
         } = manager(proto, Flows::default()).await;
         tokio::spawn(run);
         settle().await;

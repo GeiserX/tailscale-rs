@@ -194,15 +194,21 @@ async fn two_nodes_connect_without_a_relay() {
         })
         .await;
         let b_ip = IpAddr::from(b.ipv4_addr().await.unwrap());
-        // Longer than the trust in a path that nothing confirms.
-        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-        while tokio::time::Instant::now() < end {
-            round_trip(&mut client, &mut server, b"still there?").await;
-            assert!(a.direct_path(b_ip).await.unwrap().is_some());
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        // Handshakes from the start can still have waited for the relay. The traffic is far more.
-        let relayed = net.derp.relayed();
+        // A path found before the first session may lose its trust once, as no traffic kept it yet. Until
+        // the next pong the packets go both ways. That is over when the trust of 6.5 s and a round of
+        // pings have passed. From then on only the direct path carries them.
+        let mut talk = async |seconds| {
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            while tokio::time::Instant::now() < end {
+                round_trip(&mut client, &mut server, b"still there?").await;
+                assert!(a.direct_path(b_ip).await.unwrap().is_some());
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        talk(9).await;
+        let before = net.derp.relayed();
+        talk(3).await;
+        let relayed = net.derp.relayed() - before;
         assert!(relayed < 1000, "{relayed} bytes went over DERP");
     };
     tokio::join!(connect_them(None), connect_them(Some("a")));
