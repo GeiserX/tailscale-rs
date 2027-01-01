@@ -4,7 +4,7 @@ tone_instructions: "Be direct and concise. No fluff."
 reviews:
   profile: "chill"
   request_changes_workflow: false
-  high_level_summary: true
+  high_level_summary: false
   collapse_walkthrough: true
   poem: false
   sequence_diagrams: false
