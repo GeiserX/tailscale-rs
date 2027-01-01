@@ -168,14 +168,20 @@ pub(crate) enum DnsLookupOutcome {
 /// After a peer/self miss, check exact service records before search expansion (Go v1.106.0
 /// `ipn/ipnlocal/resolve.go:59-75`, `net/tsdial/tsdial.go:448-470`). All subsequent queries
 /// stay inside MagicDNS, even on NXDOMAIN, SERVFAIL or a transport failure.
-pub(crate) async fn lookup_dns(
+///
+/// `query` is not an `AsyncFn(&str, u16)`: the compiler cannot prove for every lifetime that the
+/// future of such a bound is `Send`, and then no dial can run inside `tokio::spawn`.
+pub(crate) async fn lookup_dns<Q>(
     host: &str,
     family: Family,
     enable_ipv6: bool,
     cfg: &crate::DnsConfig,
     suffix: Option<&str>,
-    query: impl AsyncFn(&str, u16) -> Result<DnsLookupOutcome, Error>,
-) -> Result<Option<IpAddr>, Error> {
+    query: impl Fn(String, u16) -> Q,
+) -> Result<Option<IpAddr>, Error>
+where
+    Q: Future<Output = Result<DnsLookupOutcome, Error>>,
+{
     let name = host.strip_suffix('.').unwrap_or(host);
     // Keep .onion local even during search expansion. The responder rejects the
     // absolute name (Go net/dns/resolver/tsdns.go:757-761), but adding a suffix
@@ -219,7 +225,7 @@ pub(crate) async fn lookup_dns(
         let is_original = candidate.eq_ignore_ascii_case(name);
         match (want4, want6) {
             (true, true) => {
-                let (a, aaaa) = tokio::join!(query(&candidate, 1), query(&candidate, 28));
+                let (a, aaaa) = tokio::join!(query(candidate.clone(), 1), query(candidate, 28));
                 match (a, aaaa) {
                     (Ok(DnsLookupOutcome::Address(ip)), _)
                     | (_, Ok(DnsLookupOutcome::Address(ip))) => return Ok(Some(ip)),
@@ -233,13 +239,13 @@ pub(crate) async fn lookup_dns(
                     _ => last = Ok(None),
                 }
             }
-            (true, false) => match query(&candidate, 1).await {
+            (true, false) => match query(candidate, 1).await {
                 Ok(DnsLookupOutcome::Address(ip)) => return Ok(Some(ip)),
                 Ok(DnsLookupOutcome::LocalNoForward) if is_original => return Ok(None),
                 Ok(DnsLookupOutcome::LocalNoForward | DnsLookupOutcome::Miss) => last = Ok(None),
                 Err(e) => last = Err(e),
             },
-            (false, true) => match query(&candidate, 28).await {
+            (false, true) => match query(candidate, 28).await {
                 Ok(DnsLookupOutcome::Address(ip)) => return Ok(Some(ip)),
                 Ok(DnsLookupOutcome::LocalNoForward) if is_original => return Ok(None),
                 Ok(DnsLookupOutcome::LocalNoForward | DnsLookupOutcome::Miss) => last = Ok(None),
@@ -411,8 +417,8 @@ mod tests {
                 &cfg,
                 Some("tail.test"),
                 async |name, ty| {
-                    calls.borrow_mut().push((name.to_owned(), ty));
-                    match name {
+                    calls.borrow_mut().push((name.clone(), ty));
+                    match name.as_str() {
                         "db.corp.test" => Ok(DnsLookupOutcome::Miss),
                         "db.tail.test" => {
                             Ok(DnsLookupOutcome::Address(if ty == 1 { v4 } else { v6 }))
@@ -467,7 +473,7 @@ mod tests {
             &cfg,
             Some("tail.test"),
             async |name, ty| {
-                calls.borrow_mut().push((name.to_owned(), ty));
+                calls.borrow_mut().push((name.clone(), ty));
                 if name == "secret.private" {
                     Ok(DnsLookupOutcome::LocalNoForward)
                 } else {
@@ -498,7 +504,7 @@ mod tests {
             false,
             &cfg,
             Some("tail.test"),
-            async |name, _| match name {
+            async |name, _| match name.as_str() {
                 "db.local.test" => Ok(DnsLookupOutcome::LocalNoForward),
                 "db.tail.test" => Ok(DnsLookupOutcome::Address(v4)),
                 _ => panic!("unexpected query {name}"),
