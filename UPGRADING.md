@@ -16,8 +16,8 @@ host uses for the server.
 
 The log names the server, the interface and the reason. For a server over HTTPS, it does so only at the level
 `debug`. To get answers again on Linux and macOS, let the route lead through the interface that has an address
-in the subnet of the server. On Windows, let only one interface that is up have the address that the host uses
-for the server.
+in the subnet of the server, and let it use an address of that interface. On Windows, let only that interface
+have the address that the host uses for the server.
 
 ## 0.75.0
 
