@@ -86,6 +86,34 @@ Record breaking or significant changes here. All dates are UTC.
 * **linux:** leave the old routes also where the start knows less ([64b9fcd](https://github.com/GeiserX/tailscale-rs/commit/64b9fcde12c7ce497a866a19df145431410d0c43))
 * **netns:** keep the scope id in the lookup of a route ([58cfeaa](https://github.com/GeiserX/tailscale-rs/commit/58cfeaa5923cd44a6245cf1c40b868b04c1efe43))
 
+<!-- changelog.d -->
+### Change details
+
+* **linux:** A node on a persistent TUN interface crashed while it used an exit node, and the next start failed.
+  The stop of that start then let the traffic of the host out directly, without the exit node. This no longer
+  happens: after a start that fails, the routes and policy rules of the crashed node stay.
+  * **Before you upgrade:** the host now stays off the network after such a failed start, until a start works.
+    This is on purpose, and the log says so. If the node is sure whose routes these are, the log also says how
+    to go online without the exit node. If not, see "A start that fails after a crash" in `docs/caveats.md`.
+  * On a kernel without policy routing, a node with an exit node no longer starts if it cannot read the main
+    route table. It could not tell which routes were there before.
+  * New: `HostNet::address_was_there` and `AsyncTunTransport::had_address`, for a program that uses the host
+    networking directly.
+  * An error of a start no longer says that traffic goes around the exit node if the node has not looked.
+* **dns:** With an exit node in use and LAN access on, a question to a DNS server on the local network now
+  leaves by the interface that the routes of the host lead to. Before, the node took the interface from its
+  source address, and that can be another one.
+  * If two interfaces have the same address and subnet, the node now asks the server where the route leads.
+    Before, it did not ask. This is new on Linux and macOS, not on Windows.
+  * **Before you upgrade:** a host with a routed bridge, a point-to-point link or two cards in one network can
+    get no answer from its local DNS server where it got one before. That is so if the route to the server
+    leads through an interface with no address, with the address of another one, or outside the subnet of the
+    server. On Windows it is so if two interfaces that are up have the address that the host uses for the
+    server. The log names the server, the interface and the reason, for a server over HTTPS only at the level
+    `debug`.
+  * `ts_netns::interface_of_route` is new for Linux and macOS. It needs no root rights.
+<!-- /changelog.d -->
+
 ## [0.75.0](https://github.com/GeiserX/tailscale-rs/compare/v0.74.0...v0.75.0) (2026-12-31)
 
 
