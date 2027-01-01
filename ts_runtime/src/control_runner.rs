@@ -1718,6 +1718,24 @@ mod msg_impl {
             deleg
         }
 
+        /// As `send_audit_log`, but nothing is sent if `node_key` is no longer the key of this node: a login
+        /// can have moved the node to another tailnet, whose admins must not see the record.
+        #[message(ctx)]
+        pub fn send_audit_log_as(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<(), ts_control::AuditLogError>>>,
+            node_key: ts_keys::NodePublicKey,
+            action: ts_control::ClientAuditAction,
+            details: String,
+            timestamp: Option<chrono::DateTime<chrono::Utc>>,
+            cancel: tokio::sync::oneshot::Receiver<()>,
+        ) -> DelegatedReply<Result<(), ts_control::AuditLogError>> {
+            if node_key != self.handoff.keys().node_keys.public {
+                return ctx.reply(Err(ts_control::AuditLogError::NoNodeKey));
+            }
+            self.send_audit_log(ctx, action, details, timestamp, cancel)
+        }
+
         /// Start a web-client browser-session auth request on control for `src` managing this node
         /// (`POST /machine/webclient/init/{src}/to/{dst}`, Go `ipn/ipnlocal/web_client.go:155-207`).
         /// Cancels the in-flight RPC if `cancel` closes (caller dropped or outer deadline fired).
@@ -9150,8 +9168,14 @@ pub(crate) mod status_handoff_tests {
     pub(crate) async fn runner(
         stack: &Stack,
     ) -> (ActorRef<ControlRunner>, watch::Receiver<crate::DeviceState>) {
+        runner_with(stack, ts_control::Config::default()).await
+    }
+
+    async fn runner_with(
+        stack: &Stack,
+        config: ts_control::Config,
+    ) -> (ActorRef<ControlRunner>, watch::Receiver<crate::DeviceState>) {
         let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);
-        let config = ts_control::Config::default();
         let registered = AsyncControlClient::unstarted_for_test(
             &config,
             &stack.env.keys,
@@ -10484,6 +10508,83 @@ pub(crate) mod status_handoff_tests {
         assert_ne!(id1, (0, 0), "first genesis must not reuse 0:0");
         assert_ne!(id2, (0, 0), "second genesis must not reuse 0:0");
         assert_ne!(id1, id2, "fresh locks must receive distinct state IDs");
+    }
+
+    /// A login to another tailnet that ends between the call and its turn at the runner: the audit record
+    /// of the old node does not go to the new tailnet.
+    #[tokio::test]
+    async fn an_audit_record_goes_out_only_as_the_expected_node() {
+        let stack = Stack::start().await;
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ts_control::Config {
+            server_url: format!("http://{}", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let (runner, _state) = runner_with(&stack, config).await;
+        let new = Arc::new(NodeKeyPair::new());
+        let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(
+            "self",
+            new.public.to_bytes(),
+            Vec::new(),
+        ));
+        let record = async |node_key| {
+            let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
+            let action = ts_control::ClientAuditAction::node_disconnect();
+            let details = "reason".into();
+            let timestamp = None;
+            match node_key {
+                Some(node_key) => {
+                    let record = SendAuditLogAs {
+                        node_key,
+                        action,
+                        details,
+                        timestamp,
+                        cancel,
+                    };
+                    runner.ask(record).await
+                }
+                None => {
+                    let record = SendAuditLog {
+                        action,
+                        details,
+                        timestamp,
+                        cancel,
+                    };
+                    (runner.ask(record).await).map_err(|e| e.map_msg(|_| unreachable!()))
+                }
+            }
+        };
+        let reaches_control = async |expected| {
+            tokio::select! {
+                biased;
+                _ = control.accept() => None,
+                answer = record(expected) => Some(answer),
+            }
+        };
+        assert!(reaches_control(Some(stack.startup)).await.is_none());
+
+        // The runner takes the messages in this order.
+        runner
+            .tell(map_status(Some(&persist(&new)), &node))
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            reaches_control(Some(stack.startup)),
+        )
+        .await
+        .unwrap()
+        .expect("nothing reaches control");
+        let Err(kameo::error::SendError::HandlerError(e)) = refused else {
+            panic!("the record of the old node was sent");
+        };
+        assert!(e.is_retryable(), "{e}");
+        for expected in [Some(new.public), None] {
+            assert!(reaches_control(expected).await.is_none());
+        }
     }
 
     /// A map-bearing status sent to the runner hands the engine its `Persist` key once the map's
