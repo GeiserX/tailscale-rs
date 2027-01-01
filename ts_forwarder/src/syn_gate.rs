@@ -556,14 +556,16 @@ pub(crate) struct Listeners {
     state: Shared,
     udp: Box<dyn Fn(FlowClass, SocketAddr, u16) -> UdpFuture + Send + Sync>,
     exits_to: Box<dyn Fn(SocketAddr) -> bool + Send + Sync>,
+    redirects: Box<dyn Fn(FlowClass, SocketAddr) -> bool + Send + Sync>,
 }
 
 impl Owner {
     pub(crate) fn listeners<D: RealDialer>(&self, dialer: Arc<D>) -> Arc<Listeners> {
-        let exits = dialer.clone();
+        let (exits, redirects) = (dialer.clone(), dialer.clone());
         Arc::new(Listeners {
             state: self.state.clone(),
             exits_to: Box::new(move |dst| exits.exits_to(dst)),
+            redirects: Box::new(move |class, dst| redirects.redirects(class, dst)),
             udp: Box::new(move |class, dst, src_port| {
                 let dialer = dialer.clone();
                 Box::pin(async move { dialer.dial_udp(class, dst, src_port).await })
@@ -614,6 +616,10 @@ impl RealDialer for Listeners {
 
     fn exits_to(&self, dst: SocketAddr) -> bool {
         (self.exits_to)(dst)
+    }
+
+    fn redirects(&self, class: FlowClass, dst: SocketAddr) -> bool {
+        (self.redirects)(class, dst)
     }
 }
 

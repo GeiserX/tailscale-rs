@@ -112,6 +112,12 @@ pub trait RealDialer: Send + Sync + 'static {
     fn exits_to(&self, _dst: SocketAddr) -> bool {
         false
     }
+
+    /// Whether a flow of `class` to `dst` goes to another address, which the operator chose. Such a flow
+    /// belongs to the exit node, also if a subnet route covers `dst` later.
+    fn redirects(&self, _class: FlowClass, _dst: SocketAddr) -> bool {
+        false
+    }
 }
 
 /// Dials real OS sockets for subnet routes, of the family of the destination; refuses exit-node
@@ -309,6 +315,10 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
 
     fn exits_to(&self, dst: SocketAddr) -> bool {
         self.inner.exits_to(dst)
+    }
+
+    fn redirects(&self, class: FlowClass, dst: SocketAddr) -> bool {
+        self.redirect(class, dst)
     }
 }
 

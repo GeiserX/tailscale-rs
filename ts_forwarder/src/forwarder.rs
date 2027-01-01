@@ -245,6 +245,13 @@ impl<D: RealDialer> Forwarder<D> {
         }
     }
 
+    /// Take the routes from `updater` instead of the table of the constructor. Call it before
+    /// [`Self::syn_gate`] and [`Self::run`].
+    pub fn set_route_updater(&mut self, updater: &RouteUpdater) {
+        self.routes_tx = updater.tx.clone();
+        self.routes_rx = updater.tx.subscribe();
+    }
+
     /// Run the forwarder.
     ///
     /// For [`PortSpec::Ports`] this spawns one eager listener/bind task per configured port.
@@ -368,11 +375,21 @@ pub struct RouteUpdater {
 }
 
 impl RouteUpdater {
+    /// A handle for a forwarder that does not exist yet, see [`Forwarder::set_route_updater`].
+    pub fn new(routes: RouteTable) -> Self {
+        Self {
+            tx: tokio::sync::watch::Sender::new(routes),
+        }
+    }
+
+    /// Whether the node offers to be an exit node now ([`RouteTable::offers_exit_node`]).
+    pub fn offers_exit_node(&self) -> bool {
+        self.tx.borrow().offers_exit_node()
+    }
+
     /// Replace the advertised route table. Open flows that it does not cover end.
     pub fn update(&self, routes: RouteTable) {
-        // Ignore send error: it only fails if all receivers are gone, i.e. the forwarder has
-        // shut down, in which case there is nothing to update.
-        let _result = self.tx.send(routes);
+        self.tx.send_replace(routes);
     }
 
     /// The route table that newly accepted flows see.

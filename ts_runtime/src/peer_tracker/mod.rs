@@ -2861,6 +2861,7 @@ pub(crate) mod tka_tests {
                 exit_node: None,
                 exit_node_allow_lan_access: false,
                 forward_routes: Vec::new(),
+                advertise_exit_node: false,
                 forward_tcp_ports: Vec::new(),
                 forward_udp_ports: Vec::new(),
                 forward_all_ports: false,

@@ -127,6 +127,10 @@ pub struct Config {
     /// 4via6 prefix (`fd7a:115c:a1e0:b1a:0:<site>::/96` or longer) stands for the IPv4 network inside
     /// it. IPv6 prefixes inside link-local, multicast, the rest of the tailnet's own range and the
     /// forms that hold an IPv4 address are dropped with a warning, because they are never forwarded.
+    ///
+    /// The default routes `0.0.0.0/0` and `::/0` are dropped with a warning too. Go takes them here to
+    /// offer an exit node. This node does that only with
+    /// [`advertise_exit_node`](Config::advertise_exit_node).
     pub advertise_routes: Vec<ipnet::IpNet>,
 
     /// Whether to advertise this node as an exit node.

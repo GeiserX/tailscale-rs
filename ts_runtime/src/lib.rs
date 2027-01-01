@@ -3513,6 +3513,7 @@ async fn apply_advertised_routes(
     forwarder
         .ask(forwarder_actor::UpdateRoutes {
             routes: routes.clone(),
+            exit_node: next.exit_node,
         })
         .await?;
     control
@@ -6176,11 +6177,10 @@ mod tests {
             vec![default_v4, default_v6],
             "exit-node alone advertises only the default-route pair"
         );
-        // Idempotent: an explicit 0.0.0.0/0 already in the routes isn't duplicated by the fold.
+        // Only the flag advertises the default routes.
         assert_eq!(
-            compose_advertised_routes(vec![default_v4], true),
-            vec![default_v4, default_v6],
-            "the exit-node fold dedups against an explicit default route"
+            compose_advertised_routes(vec![default_v4, subnet], false),
+            vec![subnet]
         );
     }
 
