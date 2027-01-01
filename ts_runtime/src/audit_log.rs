@@ -22,7 +22,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -184,6 +184,9 @@ impl AuditLogStore for MemoryAuditLogStore {
 /// `ipn/store` format), stored under [`DEFAULT_AUDIT_LOG_FILENAME`]. Opening an existing corrupt
 /// file fails fast with [`AuditStorageError::Corrupt`] (matching Go `ipn/store/stores.go:188-194`)
 /// so corrupt compliance records are never silently discarded.
+///
+/// Open each file once and share that store between its loggers. Two stores of one file can lose
+/// records.
 #[derive(Debug)]
 pub struct FileAuditLogStore {
     path: PathBuf,
@@ -384,13 +387,43 @@ struct AuditLoggerState {
     /// Serializes flush runs (background worker, `flush_once`, and `flush_and_stop`) so two
     /// callers can never transmit the same pending record concurrently.
     flush_lock: tokio::sync::Mutex<()>,
-    /// Serializes each load-and-save of `store`. Never taken with `inner` held, so a stalled disk
-    /// does not hold `inner`.
-    store_lock: Mutex<()>,
+    /// Serializes each load-and-save of `store`, see [`lock_of`]. Never taken with `inner` held, so a
+    /// stalled disk does not hold `inner`.
+    store_lock: Arc<Mutex<()>>,
     /// Event ids that need no more sends and may still be in `store`: their removal is running, or
     /// it failed. Locked after `store_lock`.
     finished: Mutex<HashSet<String>>,
     inner: Mutex<LoggerInner>,
+}
+
+/// The lock of `store`. All its loggers share it: one that was stopped can still be saving, and it must
+/// not overwrite what the next one saves.
+fn lock_of(store: &Arc<dyn AuditLogStore>) -> Arc<Mutex<()>> {
+    type Locks = Vec<(Weak<dyn AuditLogStore>, Arc<Mutex<()>>)>;
+    static LOCKS: Mutex<Locks> = Mutex::new(Vec::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    locks.retain(|(store, _)| store.strong_count() > 0);
+    let known = (locks.iter()).find(|(s, _)| std::ptr::addr_eq(s.as_ptr(), Arc::as_ptr(store)));
+    if let Some((_, lock)) = known {
+        return lock.clone();
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.push((Arc::downgrade(store), lock.clone()));
+    lock
+}
+
+/// Delete the records of `profile_id` from `store`, for example after its login has ended. Stop the logger
+/// of the profile first.
+///
+/// A logger that was stopped can still be saving. Deleting them with [`AuditLogStore::save`] could then
+/// bring them back.
+pub fn delete_audit_records(
+    store: &Arc<dyn AuditLogStore>,
+    profile_id: &str,
+) -> Result<(), AuditStorageError> {
+    let lock = lock_of(store);
+    let _store = lock.lock().unwrap_or_else(|p| p.into_inner());
+    store.save(profile_id, &[])
 }
 
 impl AuditLogger {
@@ -404,11 +437,11 @@ impl AuditLogger {
                 backoff_min: opts.backoff_min,
                 backoff_max: opts.backoff_max.max(opts.backoff_min),
                 backoff_multiplier: opts.backoff_multiplier.max(1),
+                store_lock: lock_of(&opts.store),
                 store: opts.store,
                 flusher: Notify::new(),
                 stop_tx,
                 flush_lock: tokio::sync::Mutex::new(()),
-                store_lock: Mutex::new(()),
                 finished: Mutex::new(HashSet::new()),
                 inner: Mutex::new(LoggerInner {
                     profile_id: String::new(),
@@ -443,6 +476,8 @@ impl AuditLogger {
     /// (failing fast on corrupt storage so compliance records are not silently dropped).
     ///
     /// If unsent records already exist on disk for this profile, an immediate flush is scheduled.
+    ///
+    /// Blocks while another logger of the same store loads or saves.
     pub fn start(&self, transport: Arc<dyn AuditLogTransport>) -> Result<(), AuditLoggerError> {
         let profile_id = {
             let inner = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -486,6 +521,8 @@ impl AuditLogger {
 
     /// Persist a new audit record and schedule asynchronous delivery (Go `Logger.Enqueue`,
     /// `auditlog.go:184-194`).
+    ///
+    /// Blocks while another logger of the same store loads or saves.
     ///
     /// Fails with [`AuditLoggerError::StorageFailure`] if no profile ID is set or persistence
     /// fails.
@@ -608,6 +645,30 @@ fn append_to_store(
     txns.extend(persisted);
     let merged = deduplicate_and_sort(txns);
     store.save(profile_id, &merged)
+}
+
+/// Save how often `txns` were tried. A record that left the store in the meantime stays out of it:
+/// another logger of this profile has sent it.
+fn save_retries(
+    store: &dyn AuditLogStore,
+    profile_id: &str,
+    txns: &[AuditTransaction],
+) -> Result<(), AuditStorageError> {
+    let mut persisted = store.load(profile_id)?;
+    let tried: BTreeMap<_, _> = (txns.iter())
+        .map(|t| (t.event_id.as_str(), t.retries))
+        .collect();
+    let mut changed = false;
+    for txn in &mut persisted {
+        if let Some(&retries) = tried.get(txn.event_id.as_str()) {
+            txn.retries = txn.retries.max(retries);
+            changed = true;
+        }
+    }
+    if changed {
+        store.save(profile_id, &persisted)?;
+    }
+    Ok(())
 }
 
 /// Run `f` on the blocking pool with [`AuditLoggerState::store_lock`] held, so a slow disk stalls
@@ -738,9 +799,9 @@ async fn flush_once_inner(
     // A record the store could not remove counts as remaining, so the worker tries again later.
     let remaining = unsent.len() + usize::from(!all_removed);
     if !unsent.is_empty() {
-        let append =
-            move |state: &AuditLoggerState| append_to_store(&*state.store, &profile_id, unsent);
-        if let Err(e) = with_store(state, append).await {
+        let save =
+            move |state: &AuditLoggerState| save_retries(&*state.store, &profile_id, &unsent);
+        if let Err(e) = with_store(state, save).await {
             tracing::warn!(error = %e, "auditlog: failed to persist retry counts");
         }
     }
@@ -1631,6 +1692,119 @@ mod tests {
             }
             self.inner.save(profile_id, txns)
         }
+    }
+
+    /// A store whose next save waits for `hold`.
+    #[derive(Default)]
+    struct HeldStore {
+        inner: MemoryAuditLogStore,
+        hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        saving: Notify,
+    }
+
+    impl AuditLogStore for HeldStore {
+        fn load(&self, profile_id: &str) -> Result<Vec<AuditTransaction>, AuditStorageError> {
+            self.inner.load(profile_id)
+        }
+
+        fn save(
+            &self,
+            profile_id: &str,
+            txns: &[AuditTransaction],
+        ) -> Result<(), AuditStorageError> {
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                self.saving.notify_one();
+                // Bounded, so a regression fails the test and does not hang it.
+                hold.recv_timeout(Duration::from_secs(5)).ok();
+            }
+            self.inner.save(profile_id, txns)
+        }
+    }
+
+    /// A logger that was stopped during a slow save does not overwrite what the next logger of the
+    /// profile saves.
+    #[tokio::test]
+    async fn a_late_save_of_a_stopped_logger_keeps_new_records() {
+        let store = Arc::new(HeldStore::default());
+        let logger = || {
+            let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+            logger.set_profile_id("p").unwrap();
+            logger
+        };
+        let old = logger();
+        old.enqueue(ClientAuditAction::node_disconnect(), "old")
+            .unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        *store.hold.lock().unwrap() = Some(hold);
+        old.start(counting(|_| Ok(())).1).unwrap();
+        store.saving.notified().await;
+        old.flush_and_stop(Duration::from_millis(50)).await;
+
+        let new = logger();
+        let mut added = tokio::task::spawn_blocking(move || {
+            new.enqueue(ClientAuditAction::node_disconnect(), "new")
+        });
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut added).await;
+        assert!(early.is_err(), "the new record waits for the save");
+        release.send(()).unwrap();
+        added.await.unwrap().unwrap();
+        let queued = || -> Vec<String> {
+            let queued = store.load("p").unwrap();
+            queued.into_iter().map(|t| t.details).collect()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queued().contains(&"old".to_owned()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old logger removes its record");
+        assert_eq!(queued(), ["new"]);
+    }
+
+    /// A logger that was stopped during a slow save does not bring deleted records back.
+    #[tokio::test]
+    async fn a_late_save_of_a_stopped_logger_restores_no_deleted_record() {
+        let store = Arc::new(HeldStore::default());
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        logger.set_profile_id("p").unwrap();
+        for details in ["sent", "waits"] {
+            logger
+                .enqueue(ClientAuditAction::node_disconnect(), details)
+                .unwrap();
+        }
+        let (release, hold) = std::sync::mpsc::channel();
+        *store.hold.lock().unwrap() = Some(hold);
+        logger.start(counting(|_| Ok(())).1).unwrap();
+        store.saving.notified().await;
+        logger.flush_and_stop(Duration::from_millis(50)).await;
+
+        let shared: Arc<dyn AuditLogStore> = store.clone();
+        let mut deleted = tokio::task::spawn_blocking(move || delete_audit_records(&shared, "p"));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut deleted).await;
+        assert!(early.is_err(), "the deletion waits for the save");
+        release.send(()).unwrap();
+        deleted.await.unwrap().unwrap();
+        assert!(store.load("p").unwrap().is_empty());
+    }
+
+    /// A failed send does not bring back a record that another logger of the profile has sent.
+    #[tokio::test]
+    async fn a_failed_send_does_not_bring_a_record_back() {
+        let store = Arc::new(MemoryAuditLogStore::new());
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        logger.set_profile_id("p").unwrap();
+        logger
+            .enqueue(ClientAuditAction::node_disconnect(), "r")
+            .unwrap();
+        let other = store.clone();
+        logger.attach_transport_without_worker(MockTransport::new(move |_| {
+            other.save("p", &[]).unwrap();
+            Err(AuditLogError::NoNoiseClient)
+        }));
+        assert_eq!(logger.flush_once().await, Err(1));
+        assert!(store.load("p").unwrap().is_empty());
     }
 
     fn counting(
