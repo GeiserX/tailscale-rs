@@ -1316,7 +1316,8 @@ impl Runtime {
     /// `28`=AAAA, `12`=PTR, or any other).
     ///
     /// The same holds in TUN transport mode (Go v1.106.0 `ipn/ipnlocal/local.go:989-1031`). The
-    /// resolver of the host is never asked.
+    /// resolver of the host is never asked. As in Go, the query counts as one over TCP, so the
+    /// answer has no UDP size limit.
     ///
     /// Returns [`ErrorKind::ActorGone`] if the responder has shut down.
     pub async fn query_dns(
@@ -1324,7 +1325,7 @@ impl Runtime {
         name: &str,
         qtype: u16,
     ) -> Result<magic_dns::DnsQueryResult, Error> {
-        self.query_dns_with_transport(name, qtype, magic_dns::ClientTransport::Udp)
+        self.query_dns_with_transport(name, qtype, magic_dns::ClientTransport::Tcp)
             .await
     }
 
@@ -6528,13 +6529,17 @@ mod tests {
                 server.send_to(&answer, from).await.unwrap();
             }
         });
+        // The answer for this name is larger than the 512 bytes a UDP client would get.
+        let long = [["a"; 60].concat().as_str(); 4].join(".");
         let map = ts_control::FoldedMap {
             dns: Some(Arc::new(ts_control::DnsConfig {
                 magic_dns: true,
-                extra_records: vec![ts_control::ExtraRecord {
-                    name: "svc.corp.test".into(),
-                    addr: "100.64.0.7".parse().unwrap(),
-                }],
+                extra_records: ["svc.corp.test", &long]
+                    .map(|name| ts_control::ExtraRecord {
+                        name: name.into(),
+                        addr: "100.64.0.7".parse().unwrap(),
+                    })
+                    .into(),
                 routes: [
                     ("split.test".to_owned(), vec![upstream]),
                     ("kept.test".to_owned(), vec![]),
@@ -6604,6 +6609,7 @@ mod tests {
             let mut answers = Vec::new();
             for (name, address, rcode, kept_local) in [
                 ("svc.corp.test", Some("100.64.0.7"), 0, true),
+                (&long, Some("100.64.0.7"), 0, true),
                 ("a.split.test", Some("203.0.113.7"), 0, false),
                 ("a.kept.test", None, 3, true),
                 // Nobody to ask, so no answer, and not the one of the host.

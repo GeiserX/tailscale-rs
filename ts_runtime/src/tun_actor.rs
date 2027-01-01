@@ -1811,7 +1811,7 @@ fn dns_reply_packet(dst: SocketAddr, dns_response: &[u8]) -> Option<Vec<u8>> {
             family = if dst.is_ipv4() { "ipv4" } else { "ipv6" },
             "magic dns reply does not fit a udp packet; sending a truncated reply"
         );
-        build_dns_response(dst, &truncated_response(dns_response))
+        build_dns_response(dst, &truncated_response(dns_response, None))
     })
 }
 
@@ -1927,7 +1927,7 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
         None => Intercept::Dropped,
         // The size check upstream runs on a locally-composed answer too (Go `Resolver.Query`
         // calls `checkResponseSizeAndSetTC` right after `respond`): a quad-100 UDP client that
-        // advertised an EDNS buffer smaller than the answer we built is owed the `TC` bit.
+        // advertised an EDNS buffer smaller than the answer we built is owed a truncated one.
         Some(Decision::Reply(response)) => Intercept::Reply {
             response: check_response_size_and_set_tc(
                 query.dns_payload,
@@ -6533,42 +6533,40 @@ pub(crate) mod tests {
     /// The in-datapath intercept answers a tailnet-authoritative name inline, and that answer is
     /// held to the client's advertised EDNS buffer just like a forwarded one. Go runs
     /// `checkResponseSizeAndSetTC` in `Resolver.Query` right after `respond` succeeds, so the local
-    /// fast path is not exempt: a client advertising 20 bytes gets `TC` on the NXDOMAIN+SOA we
-    /// composed, and goes to TCP, instead of being handed a datagram it said it could not receive.
+    /// fast path is not exempt: a client without EDNS gets a truncated reply instead of the
+    /// NXDOMAIN+SOA we composed if that is over 512 bytes, and goes to TCP.
     #[tokio::test]
     async fn an_inline_authoritative_reply_honours_the_clients_edns_size() {
         let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
-        let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+        let mut update = dns_update(vec![udp_resolver("192.0.2.53:53")]);
+        let label = "a".repeat(63);
+        let zone = [label.as_str(); 3].join(".");
+        update.dns_config.as_mut().unwrap().search_domains = vec![zone.clone()];
+        update.node.as_mut().unwrap().tailnet = Some(zone);
         let env = test_env(None);
         let view = build_dns_view(&env, &update, None, true);
 
         // An unknown name inside the tailnet search domain: authoritative NXDOMAIN with the zone's
         // SOA, answered inline and never forwarded.
-        let query = build_edns_query(0x9001, &["nope", "user", "ts", "net"], 20);
+        let name = ["nope", &label, &label, &label];
+        let query = build_query(0x9001, &name);
         let pkt = quad100_query_packet(client, &query);
 
         match plan_intercept(&view, &pkt) {
             Intercept::Reply { src, response } => {
                 assert_eq!(src, SocketAddr::V4(client));
-                assert!(
-                    response.len() > 20,
-                    "the fixture only works if the answer overflows the advertised 20 bytes"
-                );
-                assert_ne!(
-                    response[2] & 0x02,
-                    0,
-                    "an answer over the advertised EDNS size must carry TC, even on the local path"
-                );
+                assert_ne!(response[2] & 0x02, 0, "TC, even on the local path");
+                assert_eq!(response[12..], query[12..], "only the question is left");
             }
             _ => panic!("an unknown name in the tailnet search domain is answered authoritatively"),
         }
 
-        // The same name asked without EDNS fits the classic 512-byte limit, so TC stays clear —
+        // The same answer fits a client that advertised 4096 bytes, so TC stays clear —
         // the check is the client's advertised size, not a blanket mark on every local answer.
-        let plain = build_query(0x9002, &["nope", "user", "ts", "net"]);
-        match plan_intercept(&view, &quad100_query_packet(client, &plain)) {
+        let edns = build_edns_query(0x9002, &name, 4096);
+        match plan_intercept(&view, &quad100_query_packet(client, &edns)) {
             Intercept::Reply { response, .. } => {
-                assert!(response.len() <= 512);
+                assert!(response.len() > 512);
                 assert_eq!(
                     response[2] & 0x02,
                     0,
