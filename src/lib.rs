@@ -227,7 +227,7 @@ pub use ts_runtime::audit_log::{
     AuditLoggerOpts, AuditStorageError, AuditTransaction, DEFAULT_AUDIT_LOG_FILENAME,
     DEFAULT_BACKOFF_MAX, DEFAULT_BACKOFF_MIN, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_RETRY_LIMIT,
     DisconnectPolicy, DisconnectPolicyError, FileAuditLogStore, MemoryAuditLogStore,
-    check_disconnect_policy,
+    check_disconnect_policy, delete_audit_records,
 };
 #[doc(inline)]
 pub use ts_runtime::fallback_tcp::{
