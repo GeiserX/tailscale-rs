@@ -26,7 +26,8 @@ the next start fails, the host now stays off the network. This is on purpose. Be
 start opened the host, and its traffic left directly, without the exit node.
 
 To end it, remove the reason that the error names, and start the node again. To go online without the exit
-node, run the command from the log: `ip link set dev <interface> down`. See
+node, run `ip link set dev <interface> down` with the name of the TUN interface. The log gives this command if
+the node is sure whose routes these are. See
 [docs/caveats.md](docs/caveats.md#a-start-that-fails-after-a-crash).
 
 If your program uses `ts_host_net` directly, call the new `HostNet::address_was_there` before the first

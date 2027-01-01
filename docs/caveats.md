@@ -363,15 +363,26 @@ routes go in, and a start that then fails does not bring them back. The rules th
 routes, so the UDP port of the node can stay open. The next start that works replaces them, and its stop takes
 them out.
 
+There are two exceptions on a kernel without policy routing. A node that uses no exit node starts also if it
+cannot read the main table, and logs a warning. If such a start fails later, its stop takes out the routes that
+it put in, also where they replaced old ones. And a start that fails can leave a route of its own in the place
+of an old one on the interface with the same destination and metric. The new route has no gateway or other
+options.
+
 If the crashed node used an exit node, **the host then stays off the network, and this is on purpose**. Its
 routes still send the traffic into the interface, where no node reads it. Without them the traffic would leave
 the host directly. This is also so if the new node uses no exit node, because its start did not get far enough
 to take the routes out. `throw` routes stay too, so the local network is in reach if it was before.
 
+This holds only for the traffic that the old routes and policy rules send into the interface. What went around
+the exit node before the crash still leaves the host directly. That is so for IPv6 if it is off on the
+interface, and for traffic that a policy rule of another program sends elsewhere. See
+[TUN mode: IPv6](#tun-mode-ipv6).
+
 The log says so when the failed start stops. There are two ways to end it:
 
-- Remove the reason, which the error names, and start the node again. No traffic leaves the host directly in
-  between.
+- Remove the reason, which the error names, and start the node again. None of this traffic leaves the host
+  directly in between.
 - To go online without the exit node, run `ip link set dev <interface> down`, with the name of the TUN
   interface from the log. Linux then takes out all routes to this interface, for IPv4 and IPv6, and the traffic
   leaves the host directly. The next start can use the interface again.
