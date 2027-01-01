@@ -144,7 +144,7 @@ fn go_kem(c: &Case, rx: &ReceivedHandshake) -> kem::Encapsulated {
 }
 
 fn decrypts(key: [u8; 32], id: SessionId, frame: &[u8], payload: &[u8]) {
-    let mut recv = ReceiveSession::new(key.into(), id, std::time::Instant::now());
+    let mut recv = ReceiveSession::new(key.into(), id, crate::session::Clocks::now());
     let out = recv.decrypt(vec![PacketMut::from(frame)]);
     assert_eq!(out, vec![PacketMut::from(payload)], "Go transport frame");
 }
@@ -214,7 +214,7 @@ fn initiator_matches_go() {
                 &Psk::from(c.psk),
                 &MACReceiver::new(&c.init_static.public),
                 c.hybrid,
-                std::time::Instant::now(),
+                crate::session::Clocks::now(),
             )
             .unwrap_or_else(|| panic!("{}: finish", c.name));
         let out = sessions
@@ -416,7 +416,7 @@ fn response_of_the_other_kind_is_rejected() {
             &Psk::from(hybrid.psk),
             &MACReceiver::new(&hybrid.init_static.public),
             mode,
-            std::time::Instant::now(),
+            crate::session::Clocks::now(),
         )
     };
     assert!(finish(&mut hs, false).is_none());

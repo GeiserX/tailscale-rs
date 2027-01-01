@@ -40,12 +40,13 @@
 //! - **D5.** Give-up drops the initiation in flight. Otherwise the D1 guard would refuse every
 //!   later one.
 
-use std::time::Instant;
-
 use ts_packet::PacketMut;
 
 use super::IdMap;
-use crate::{messages::SessionId, session::Keypair};
+use crate::{
+    messages::SessionId,
+    session::{Clocks, Keypair},
+};
 
 /// Invariant: every keypair in a slot has its receive id registered to this peer in the
 /// [`IdMap`], and `previous` and `next` are never both occupied (as in Go: a responder install
@@ -113,7 +114,7 @@ impl Keypairs {
         ids: &mut IdMap,
         id: SessionId,
         packets: Vec<PacketMut>,
-        now: Instant,
+        now: Clocks,
     ) -> (Vec<PacketMut>, bool) {
         let receives = |slot: &Option<Box<Keypair>>| {
             slot.as_ref()
@@ -154,7 +155,7 @@ impl Keypairs {
     /// Earlier than wireguard-go, whose `zeroKeyMaterial` timer (`device/timers.go:135-146`) drops
     /// them `RejectAfterTime * 3` after the last derivation (D4). Called where a send finds no
     /// keypair that may send, and at give-up. No packet that would have been accepted is refused.
-    pub(super) fn retire_expired(&mut self, ids: &mut IdMap, now: Instant) {
+    pub(super) fn retire_expired(&mut self, ids: &mut IdMap, now: Clocks) {
         for slot in [&mut self.current, &mut self.previous, &mut self.next] {
             if slot
                 .as_ref()
@@ -185,7 +186,7 @@ impl Keypairs {
     /// The keypair to send on: `current`, if it may still send (wireguard-go
     /// `SendStagedPackets`: not past `RejectAfterTime` and below `RejectAfterMessages`,
     /// `device/send.go:573-578`).
-    pub(super) fn sendable(&self, now: Instant) -> Option<&Keypair> {
+    pub(super) fn sendable(&self, now: Clocks) -> Option<&Keypair> {
         self.current
             .as_deref()
             .filter(|keypair| !keypair.send.expired(now))
@@ -193,7 +194,7 @@ impl Keypairs {
 
     /// Whether a send should start a rekey: there is no `current`, or it is stale on age or
     /// message count (`TransmitSession::stale`; wireguard-go `keepKeyFreshSending`).
-    pub(super) fn needs_rekey(&self, now: Instant) -> bool {
+    pub(super) fn needs_rekey(&self, now: Clocks) -> bool {
         self.current
             .as_ref()
             .is_none_or(|keypair| keypair.send.stale(now))
@@ -203,7 +204,7 @@ impl Keypairs {
     /// `device/receive.go:63-72`): we initiated `current`, it is older than the receive rekey
     /// threshold, and we have not asked for one on it yet. A `true` return records that we have,
     /// so call it only when an initiation can be sent (D1).
-    pub(super) fn keep_key_fresh_receiving(&mut self, now: Instant) -> bool {
+    pub(super) fn keep_key_fresh_receiving(&mut self, now: Clocks) -> bool {
         if let Some(keypair) = self.current.as_mut()
             && keypair.is_initiator
             && !keypair.last_minute_handshake_sent
@@ -288,7 +289,7 @@ mod tests {
 
     /// A keypair with a fresh receive id for [`PEER`], and a sender holding the other end's key.
     fn keypair(ids: &mut IdMap, is_initiator: bool) -> (Box<Keypair>, TransmitSession) {
-        let now = Instant::now();
+        let now = Clocks::now();
         let id = ids.allocate_session(PEER);
         let key: chacha20poly1305::Key = rand::random::<[u8; 32]>().into();
         let send = TransmitSession::new(rand::random::<[u8; 32]>().into(), id, now);
@@ -329,7 +330,7 @@ mod tests {
                 ((new_id, &new_sender), (old_id, &old_sender))
             };
             age(&mut keypairs, expired.0, EXPIRED);
-            let now = Instant::now();
+            let now = Clocks::now();
             let refused = keypairs.receive(&mut ids, expired.0, sealed(expired.1), now);
             assert!(refused.0.is_empty(), "an expired keypair must not decrypt");
             let accepted = keypairs.receive(&mut ids, live.0, sealed(live.1), now);
@@ -342,7 +343,7 @@ mod tests {
     /// than the receive rekey threshold, and only once per keypair.
     #[test]
     fn keep_key_fresh_receiving_is_initiator_only_aged_and_one_shot() {
-        let now = Instant::now();
+        let now = Clocks::now();
         let mut ids = IdMap::default();
         let mut keypairs = Keypairs::default();
         assert!(
@@ -364,7 +365,7 @@ mod tests {
         let id = initiator.recv.id();
         keypairs.install_initiator(&mut ids, initiator);
         // Read the clock after the fixture is made, so its age at `now` is the backdate alone.
-        let now = Instant::now();
+        let now = Clocks::now();
         assert!(!keypairs.keep_key_fresh_receiving(now), "young: not yet");
         age(&mut keypairs, id, Duration::from_secs(170));
         assert!(keypairs.keep_key_fresh_receiving(now), "past 165s: rekey");
@@ -380,10 +381,10 @@ mod tests {
         let (responder, sender) = keypair(&mut ids, false);
         let id = responder.recv.id();
         keypairs.install_responder(&mut ids, responder);
-        let (packets, promoted) = keypairs.receive(&mut ids, id, sealed(&sender), Instant::now());
+        let (packets, promoted) = keypairs.receive(&mut ids, id, sealed(&sender), Clocks::now());
         assert!(promoted && packets.len() == 1);
         age(&mut keypairs, id, Duration::from_secs(170));
-        assert!(!keypairs.keep_key_fresh_receiving(Instant::now()));
+        assert!(!keypairs.keep_key_fresh_receiving(Clocks::now()));
     }
 
     /// `retire_expired` frees the receive ids of the keypairs it retires and keeps the others.
@@ -398,14 +399,14 @@ mod tests {
         keypairs.install_initiator(&mut ids, current);
         age(&mut keypairs, old_id, EXPIRED);
         age(&mut keypairs, current_id, EXPIRED);
-        keypairs.retire_expired(&mut ids, Instant::now());
+        keypairs.retire_expired(&mut ids, Clocks::now());
         assert_eq!(keypairs.recv_ids(), [None, None, None]);
         assert!(ids.sessions.is_empty(), "both receive ids freed");
 
         let (next, _) = keypair(&mut ids, false);
         let next_id = next.recv.id();
         keypairs.install_responder(&mut ids, next);
-        keypairs.retire_expired(&mut ids, Instant::now());
+        keypairs.retire_expired(&mut ids, Clocks::now());
         assert_eq!(keypairs.recv_ids(), [None, None, Some(next_id)]);
         assert_eq!(ids.sessions.len(), 1);
     }

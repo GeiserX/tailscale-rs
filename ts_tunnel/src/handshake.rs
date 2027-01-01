@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use aead::AeadInPlace;
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -13,7 +11,7 @@ use crate::{
     kem::{self, DecapKey, EncapKey},
     macs::{MACReceiver, MACSender, Mac},
     messages::*,
-    session::{Keypair, ReceiveSession, TransmitSession},
+    session::{Clocks, Keypair, ReceiveSession, TransmitSession},
     time::TAI64N,
 };
 
@@ -339,7 +337,7 @@ impl ReceivedHandshake {
         session_id: SessionId,
         psk: &Psk,
         macs: &MACSender,
-        now: Instant,
+        now: Clocks,
     ) -> Option<(Box<Keypair>, PacketMut, Mac)> {
         let peer_id = self.send_id;
         let kem = self.peer_kem.as_ref().map(EncapKey::encapsulate);
@@ -675,7 +673,7 @@ impl Handshake {
         psk: &Psk,
         cookies: &MACReceiver,
         hybrid: bool,
-        now: Instant,
+        now: Clocks,
     ) -> Option<Box<Keypair>> {
         let (id, sent_handshake, _) = self.initiated.as_ref()?;
 
@@ -1117,7 +1115,7 @@ pub(crate) mod tests {
             }
             let macs = MACSender::new(&peer.public);
             received
-                .respond(SessionId::from(2), &[0; 32].into(), &macs, Instant::now())
+                .respond(SessionId::from(2), &[0; 32].into(), &macs, Clocks::now())
                 .is_some()
         };
         for hybrid in [false, true] {
@@ -1152,7 +1150,7 @@ pub(crate) mod tests {
         let macs = MACReceiver::new(&me.public);
         let mut finish = |pkt: &PacketMut| {
             handshake
-                .finish(as_resp(pkt), &psk, &macs, false, Instant::now())
+                .finish(as_resp(pkt), &psk, &macs, false, Clocks::now())
                 .is_some()
         };
         for point in low_order_points() {
@@ -1181,7 +1179,7 @@ pub(crate) mod tests {
                     SessionId::from(2),
                     &psk,
                     &MACSender::new(&me.public),
-                    Instant::now(),
+                    Clocks::now(),
                 )
                 .unwrap();
         assert!(finish(&response), "the real response still completes");
@@ -1271,7 +1269,7 @@ pub(crate) mod tests {
         assert_eq!(a_state.hash, b_handshake.handshake.hash);
         let b_session = SessionId::random(); // B wants to receive at this ID
         let (mut b_session, response_pkt, _) = b_handshake
-            .respond(b_session, &psk, &b_mac_send, Instant::now())
+            .respond(b_session, &psk, &b_mac_send, Clocks::now())
             .unwrap();
 
         // Peer A receives response
@@ -1281,7 +1279,7 @@ pub(crate) mod tests {
             assert_ne!(sealed[..], [0; KEM_CT_SEALED_LEN][..]);
         }
         let Some(mut a_session) =
-            a_handshake.finish(response_pkt, &psk, &a_mac_recv, hybrid, Instant::now())
+            a_handshake.finish(response_pkt, &psk, &a_mac_recv, hybrid, Clocks::now())
         else {
             panic!("failed to process handshake response from peer B");
         };

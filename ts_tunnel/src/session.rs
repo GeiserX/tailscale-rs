@@ -1,7 +1,7 @@
 use core::fmt::{Debug, Formatter};
 use std::{
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(test)]
@@ -92,6 +92,51 @@ const fn padding_size(len: usize, mtu: usize) -> usize {
     let last_unit = if len > mtu { len % mtu } else { len };
     let padded = last_unit.next_multiple_of(m);
     (if padded > mtu { mtu } else { padded }) - last_unit
+}
+
+/// A reading of the monotonic and the wall clock, to judge the age of a keypair.
+///
+/// An [`Instant`] does not count the time the system slept on Linux, Android and Apple systems.
+/// On it alone, a node that slept past [`REJECT_AFTER_TIME`] would keep sending under keys its peer
+/// has already dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Clocks {
+    pub(crate) mono: Instant,
+    wall: SystemTime,
+}
+
+impl Clocks {
+    pub(crate) fn now() -> Self {
+        Self::at(Instant::now())
+    }
+
+    /// `mono`, with the wall clock read now.
+    pub(crate) fn at(mono: Instant) -> Self {
+        let wall = SystemTime::now();
+        Self { mono, wall }
+    }
+
+    /// The time since `earlier`: the larger of the monotonic and the wall-clock difference
+    /// (wireguard-go `Keypair.age`, `device/keypair.go`). A wall clock set forward can expire a
+    /// keypair early, which only starts a new handshake. One set back leaves the monotonic age.
+    fn since(self, earlier: Self) -> Duration {
+        let mono = self.mono.duration_since(earlier.mono);
+        let wall = self.wall.duration_since(earlier.wall);
+        mono.max(wall.unwrap_or_default())
+    }
+}
+
+/// Both clocks move on by the same time.
+#[cfg(test)]
+impl core::ops::Add<Duration> for Clocks {
+    type Output = Self;
+
+    fn add(self, by: Duration) -> Self {
+        Self {
+            mono: self.mono + by,
+            wall: self.wall + by,
+        }
+    }
 }
 
 /// A generator of monotonically increasing 64-bit nonces.
@@ -218,14 +263,14 @@ pub struct TransmitSession {
     cipher: TransportCipher,
     nonce: NonceGenerator,
     id: SessionId,
-    created: Instant,
+    created: Clocks,
     /// Test seam: extra age added by [`Self::backdate`].
     #[cfg(test)]
     backdated: Duration,
 }
 
 impl TransmitSession {
-    pub fn new(key: SessionKey, id: SessionId, now: Instant) -> Self {
+    pub fn new(key: SessionKey, id: SessionId, now: Clocks) -> Self {
         TransmitSession {
             cipher: TransportCipher::new(key),
             nonce: Default::default(),
@@ -274,14 +319,14 @@ impl TransmitSession {
     /// Whether a key rotation should be initiated — on whichever of TIME or VOLUME is reached first,
     /// matching wireguard-go (`REKEY_AFTER_TIME` 120s OR `REKEY_AFTER_MESSAGES`). The volume term
     /// makes rotation message-aware so the nonce never approaches the hard ceiling.
-    pub fn stale(&self, now: Instant) -> bool {
+    pub fn stale(&self, now: Clocks) -> bool {
         self.age(now) > REKEY_AFTER_TIME || self.nonce.count() >= REKEY_AFTER_MESSAGES
     }
 
     /// Whether this session must no longer send — TIME past [`REJECT_AFTER_TIME`] (180s) OR the
     /// message count at/over the hard [`REJECT_AFTER_MESSAGES`] ceiling (wireguard-go parity). Past
     /// this the caller drops the send session and triggers a fresh handshake.
-    pub fn expired(&self, now: Instant) -> bool {
+    pub fn expired(&self, now: Clocks) -> bool {
         self.age(now) > REJECT_AFTER_TIME || self.nonce.count() >= REJECT_AFTER_MESSAGES
     }
 
@@ -290,15 +335,15 @@ impl TransmitSession {
     /// sessions of a pair share a `created` instant, so the transmit session's age is the keypair
     /// age the receive-rekey decision needs. The caller additionally gates on being the initiator
     /// and a once-per-keypair guard.
-    pub fn needs_receive_rekey(&self, now: Instant) -> bool {
+    pub fn needs_receive_rekey(&self, now: Clocks) -> bool {
         self.age(now) > REKEY_AFTER_TIME_RECEIVING
     }
 
     /// The session's age at `now`. Tests add the [`Self::backdate`] offset.
-    fn age(&self, now: Instant) -> Duration {
+    fn age(&self, now: Clocks) -> Duration {
         #[cfg(test)]
         let now = now + self.backdated;
-        now.duration_since(self.created)
+        now.since(self.created)
     }
 
     /// Test seam: make the session `by` older, as if it had been created that much earlier.
@@ -328,7 +373,7 @@ impl TransmitSession {
 pub struct ReceiveSession {
     cipher: TransportCipher,
     id: SessionId,
-    created: Instant,
+    created: Clocks,
     /// Test seam: extra age added by [`Self::backdate`].
     #[cfg(test)]
     backdated: Duration,
@@ -344,7 +389,7 @@ impl Debug for ReceiveSession {
 }
 
 impl ReceiveSession {
-    pub fn new(key: SessionKey, id: SessionId, now: Instant) -> Self {
+    pub fn new(key: SessionKey, id: SessionId, now: Clocks) -> Self {
         ReceiveSession {
             cipher: TransportCipher::new(key),
             id,
@@ -427,15 +472,15 @@ impl ReceiveSession {
     /// [`REJECT_AFTER_TIME_RECV`], which now equals `REJECT_AFTER_TIME` (180s) — matching the
     /// transmit side and the WireGuard spec, once the receive-triggered rekey (#26) made the
     /// previously-lenient 240s bound unnecessary. See [`REJECT_AFTER_TIME_RECV`].
-    pub fn expired(&self, now: Instant) -> bool {
+    pub fn expired(&self, now: Clocks) -> bool {
         self.age(now) > REJECT_AFTER_TIME_RECV
     }
 
     /// The session's age at `now`. Tests add the [`Self::backdate`] offset.
-    fn age(&self, now: Instant) -> Duration {
+    fn age(&self, now: Clocks) -> Duration {
         #[cfg(test)]
         let now = now + self.backdated;
-        now.duration_since(self.created)
+        now.since(self.created)
     }
 
     /// Test seam: make the session `by` older, as if it had been created that much earlier.
@@ -490,6 +535,14 @@ impl Keypair {
             last_minute_handshake_sent: false,
         })
     }
+
+    /// Test seam: the system slept for `by` since the keypair was made. Only the wall clock
+    /// counted that time.
+    #[cfg(test)]
+    pub(crate) fn sleep(&mut self, by: Duration) {
+        self.send.created.wall -= by;
+        self.recv.created.wall -= by;
+    }
 }
 
 #[cfg(test)]
@@ -502,7 +555,7 @@ mod tests {
     /// aged to the reject limit is still valid and one nanosecond more expires it.
     #[test]
     fn backdate_does_not_depend_on_the_hosts_uptime() {
-        let now = Instant::now();
+        let now = Clocks::now();
         let key: [u8; 32] = rand::random();
         let mut send = TransmitSession::new(key.into(), SessionId::random(), now);
         let mut recv = ReceiveSession::new(key.into(), SessionId::random(), now);
@@ -527,6 +580,24 @@ mod tests {
             send.created == now && recv.created == now,
             "created stays put"
         );
+    }
+
+    /// An age is the larger of the monotonic and the wall-clock age (wireguard-go `Keypair.age`).
+    #[test]
+    fn age_is_the_larger_of_the_monotonic_and_wall_clock_ages() {
+        let (short, long) = (Duration::from_secs(10), Duration::from_secs(200));
+        let created = Clocks::now();
+        let after = |mono, wall| Clocks {
+            mono: created.mono + mono,
+            wall,
+        };
+        // Awake: the clocks agree.
+        assert_eq!(after(short, created.wall + short).since(created), short);
+        // The system slept, or the wall clock was set forward.
+        assert_eq!(after(short, created.wall + long).since(created), long);
+        // The wall clock was set back, to before the keypair was made in the second case.
+        assert_eq!(after(long, created.wall + short).since(created), long);
+        assert_eq!(after(long, created.wall - long).since(created), long);
     }
 
     fn unhex(s: &str) -> Vec<u8> {
@@ -576,8 +647,7 @@ mod tests {
             // Build a TransmitSession whose first emitted nonce equals `counter` by pre-advancing
             // the generator. `batch(n)` consumes n consecutive nonces starting at the current
             // value, so reserving `counter` of them leaves the next packet on `counter`.
-            let session =
-                TransmitSession::new(key_bytes.into(), SessionId::from(0), Instant::now());
+            let session = TransmitSession::new(key_bytes.into(), SessionId::from(0), Clocks::now());
             let _ = session.nonce.batch(*counter as usize);
 
             // This KAT pins the transport nonce PACKING and the raw ChaCha20Poly1305 seal against
@@ -632,7 +702,7 @@ mod tests {
         ];
 
         for (in_len, padded_len) in cases {
-            let session = TransmitSession::new(key.into(), SessionId::from(0), Instant::now());
+            let session = TransmitSession::new(key.into(), SessionId::from(0), Clocks::now());
             let mut pkt = [PacketMut::from(vec![0xABu8; in_len].as_slice())];
             session.encrypt(&mut pkt, 0);
 
@@ -644,7 +714,7 @@ mod tests {
             );
 
             // And it must still decrypt back to the padded plaintext on a matching receive session.
-            let mut recv = ReceiveSession::new(key.into(), SessionId::from(0), Instant::now());
+            let mut recv = ReceiveSession::new(key.into(), SessionId::from(0), Clocks::now());
             assert!(
                 recv.decrypt_one(&mut pkt[0]),
                 "input {in_len}: must decrypt"
@@ -672,7 +742,7 @@ mod tests {
         let short = b"short"; // 5 bytes -> +11 zero pad
 
         for input in [&payload[..], &short[..]] {
-            let session = TransmitSession::new(key.into(), SessionId::from(7), Instant::now());
+            let session = TransmitSession::new(key.into(), SessionId::from(7), Clocks::now());
             let mut pkt = [PacketMut::from(input)];
             session.encrypt(&mut pkt, 0);
 
@@ -727,7 +797,7 @@ mod tests {
     fn test_session() {
         let k: [u8; 32] = rand::random();
         let session = SessionId::random();
-        let now = Instant::now();
+        let now = Clocks::now();
         let send = TransmitSession::new(k.into(), session, now);
         let mut recv = ReceiveSession::new(k.into(), session, now);
 
@@ -767,7 +837,7 @@ mod tests {
     fn transport_ring_rustcrypto_cross_open() {
         let key = [0x69u8; 32];
         let id = SessionId::from(7);
-        let now = Instant::now();
+        let now = Clocks::now();
         for len in [0usize, 1, 15, 16, 17, 64, 1280, 1312, 1500] {
             let input: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let mut padded = input.clone();
@@ -809,7 +879,7 @@ mod tests {
     fn failed_open_does_not_consume_counter_or_advance_window() {
         let key = [0x42u8; 32];
         let id = SessionId::from(17);
-        let now = Instant::now();
+        let now = Clocks::now();
         let send = TransmitSession::new(key.into(), id, now);
         let mut recv = ReceiveSession::new(key.into(), id, now);
         let mut frames = [PacketMut::from(&b"authenticated payload"[..])];
@@ -846,7 +916,7 @@ mod tests {
     fn session_timers() {
         let k: [u8; 32] = rand::random();
         let session = SessionId::random();
-        let now = Instant::now();
+        let now = Clocks::now();
         let send = TransmitSession::new(k.into(), session, now);
         let recv = ReceiveSession::new(k.into(), session, now);
 
@@ -892,7 +962,7 @@ mod tests {
     #[test]
     fn rotation_and_expiry_are_volume_aware() {
         let k: [u8; 32] = rand::random();
-        let now = Instant::now();
+        let now = Clocks::now();
 
         // Just below the rekey-volume threshold: a fresh session is neither stale nor expired.
         let send = TransmitSession::new(k.into(), SessionId::random(), now);
@@ -933,7 +1003,7 @@ mod tests {
     fn receive_rejects_counters_at_the_message_ceiling() {
         let key = [0x42u8; 32];
         let id = SessionId::from(17);
-        let now = Instant::now();
+        let now = Clocks::now();
         let send = TransmitSession::new(key.into(), id, now);
         let mut recv = ReceiveSession::new(key.into(), id, now);
         let mut t = |counter: u64, expected: bool| {
@@ -1002,7 +1072,7 @@ mod tests {
     fn keepalive_does_not_advance_rotation_timers() {
         let k: [u8; 32] = rand::random();
         let session = SessionId::random();
-        let now = Instant::now();
+        let now = Clocks::now();
         let send = TransmitSession::new(k.into(), session, now);
 
         // Emit several empty keepalives (the `encapsulate(&[])` path the endpoint uses).
