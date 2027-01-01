@@ -353,9 +353,15 @@ remove a route of the node, and then the traffic for that destination leaves the
 
 #### A start that fails after a crash
 
-If a start fails on such an interface, for example because of a route in table 52, its stop takes out only what
-this start added. The routes, the policy rules and the firewall rules of the crashed node stay, and so does the
-address if the interface had it before. This is the same after each further start that fails.
+If a start fails on such an interface, for example because of a route in table 52, its stop leaves the routes
+and the policy rules of the crashed node there. The address also stays if the interface had it before, or if it
+is the last IPv4 address there and the old IPv4 routes need it. This is the same after each further start that
+fails.
+
+The firewall rules of the crashed node do not always stay. A start takes them out or replaces them before its
+routes go in, and a start that then fails does not bring them back. The rules that it added stay with the old
+routes, so the UDP port of the node can stay open. The next start that works replaces them, and its stop takes
+them out.
 
 If the crashed node used an exit node, **the host then stays off the network, and this is on purpose**. Its
 routes still send the traffic into the interface, where no node reads it. Without them the traffic would leave
@@ -371,8 +377,11 @@ The log says so when the failed start stops. There are two ways to end it:
   leaves the host directly. The next start can use the interface again.
 
 The log gives this command only if it is sure that the routes are from this library and that the interface is
-persistent. The `ip` program of BusyBox does not show either. If the node cannot read the routes, the log says
-that it does not know whether they are there.
+persistent. The `ip` program of BusyBox does not show either. Then, and also if the node cannot read the routes,
+the log only says that it does not know whether routes of an earlier run are there.
+
+On a kernel without policy routing, a node with an exit node does not start if it cannot read the main table.
+It could not tell which routes were there before, and a start that fails could take them out.
 
 A program that uses `ts_host_net` directly has to call `HostNet::address_was_there` before the first apply, if
 the interface had the address. Otherwise the stop takes the address off, and Linux can delete the IPv4 routes
