@@ -91,6 +91,25 @@ Record breaking or significant changes here. All dates are UTC.
 * **tunnel:** count the time the system slept in a keypair's age ([e7b966a](https://github.com/GeiserX/tailscale-rs/commit/e7b966a1a4a1a5ce49fc7841a70c5281cd2d54c2))
 * **tunnel:** expire a session before the handshake after a long sleep ([626efed](https://github.com/GeiserX/tailscale-rs/commit/626efedaacfea0694758e9b880982aa1cb4265d9))
 
+<!-- changelog.d -->
+### Change details
+
+* **dial:** The futures of `Device::dial`, `dial_tcp` and `dial_udp` are `Send`, so a program can use them
+  inside `tokio::spawn`. Before, such a program did not compile.
+* **dial:** `Device::resolve_dial` gives the address that `Device::dial` would connect to, without a connect.
+* **dns:** An answer that is larger than a program accepts over UDP now comes back without records and with
+  the "truncated" mark, so the program asks again over TCP. Before, the node sent the whole answer with that
+  mark. Such a packet can get lost, or a resolver in between can cut it in the middle of a record.
+  * The limit is 512 bytes, or the size that the question names. A named size below 512 counts as 512.
+  * `Device::query_dns` has no such limit any more. Its answer no longer has the "truncated" mark only
+    because it is larger than 512 bytes.
+* **tunnel:** After a long sleep of the system, a node sent its first traffic with keys that the peer had
+  already dropped. The traffic stopped for about 15 seconds. Now the node starts a new handshake at once.
+  This was so on Linux, Android and Apple systems, where the clock of the node stops during sleep.
+  * The state of the session no longer says "established" during that handshake.
+  * If the clock of the system is set forward, a new handshake can start early.
+<!-- /changelog.d -->
+
 ## [0.75.1](https://github.com/GeiserX/tailscale-rs/compare/v0.75.0...v0.75.1) (2027-01-01)
 
 
