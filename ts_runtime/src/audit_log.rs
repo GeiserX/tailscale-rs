@@ -426,6 +426,15 @@ pub fn delete_audit_records(
     store.save(profile_id, &[])
 }
 
+/// Stops its task when it goes away.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl AuditLogger {
     /// Create a new [`AuditLogger`] (not yet started; call [`start`](Self::start) with a
     /// transport once the control client is ready).
@@ -568,12 +577,14 @@ impl AuditLogger {
         flush_once_inner(&self.state, false).await
     }
 
-    /// Stop the background worker (cancelling any in-flight background send immediately, as in
-    /// Go `auditlog.go:308-320`) and perform one final synchronous flush bounded by `timeout`
+    /// Stop the background worker and perform one final synchronous flush bounded by `timeout`
     /// (Go `extension.go:135-140`), persisting any remaining unsent records to the store.
     ///
-    /// `timeout` covers the whole call. A store that stalls longer keeps its records for the next
-    /// start.
+    /// A send that is under way goes on, and the final flush sends only the rest. Go cancels that send
+    /// and repeats it (`auditlog.go:308-320`), so control can get the record twice.
+    ///
+    /// `timeout` covers the whole call, and the send ends with it. A record that control did not confirm
+    /// by then stays in the store for the next start.
     ///
     /// Calling `flush_and_stop` before [`start`](Self::start) is a no-op (matching Go
     /// `auditlog.go:313-317`).
@@ -591,8 +602,12 @@ impl AuditLogger {
             return;
         };
         let _ = self.state.stop_tx.send(true);
-        let stop = async {
-            drop(handle.await);
+        let mut worker = AbortOnDrop(handle);
+        if timeout.is_zero() {
+            return;
+        }
+        let stop = async move {
+            drop((&mut worker.0).await);
             flush_once_inner(&self.state, true).await
         };
         let _ = tokio::time::timeout_at(deadline, stop).await;
@@ -761,7 +776,13 @@ async fn flush_once_inner(
     // Commit each accepted or permanently dropped record immediately so a cancelled or timed-out
     // flush never re-sends already-accepted records on restart (Go `auditlog.go:252-257, 283-288`),
     // while batching retry-count updates from one failed flush into a single store write.
+    let mut stopped = false;
     for mut txn in pending {
+        if !allow_when_stopped && *state.stop_tx.borrow() {
+            // The final flush sends the rest.
+            stopped = true;
+            break;
+        }
         let entry = AuditLogEntry {
             action: txn.action.clone(),
             details: txn.details.clone(),
@@ -797,7 +818,7 @@ async fn flush_once_inner(
     }
 
     // A record the store could not remove counts as remaining, so the worker tries again later.
-    let remaining = unsent.len() + usize::from(!all_removed);
+    let remaining = unsent.len() + usize::from(!all_removed || stopped);
     if !unsent.is_empty() {
         let save =
             move |state: &AuditLoggerState| save_retries(&*state.store, &profile_id, &unsent);
@@ -835,19 +856,8 @@ async fn flush_worker(state: Arc<AuditLoggerState>, stop_rx: &mut watch::Receive
                 if retry_deadline.is_some_and(|d| d > tokio::time::Instant::now()) {
                     continue;
                 }
-                // Cancel an in-flight background flush immediately when stop is requested
-                // (Go `auditlog.go:308-320`). Already-accepted records were committed per record.
-                let flush_res = tokio::select! {
-                    biased;
-                    res = stop_rx.changed() => {
-                        if res.is_err() || *stop_rx.borrow() {
-                            return;
-                        }
-                        continue;
-                    }
-                    r = flush_once_inner(&state, false) => r,
-                };
-                match flush_res {
+                // After a stop it ends with the send that is under way.
+                match flush_once_inner(&state, false).await {
                     Ok(()) => {
                         retry_delay = Duration::ZERO;
                         retry_deadline = None;
@@ -1324,34 +1334,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_and_stop_cancels_blocked_worker_and_honors_timeout() {
+    async fn flush_and_stop_ends_a_blocked_send_at_its_timeout() {
+        for timeout in [Duration::ZERO, Duration::from_millis(50)] {
+            let store = Arc::new(MemoryAuditLogStore::new());
+            let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+            logger.set_profile_id("p-block").unwrap();
+            logger
+                .enqueue(ClientAuditAction::node_disconnect(), "blocked")
+                .unwrap();
+
+            let entered = Arc::new(Notify::new());
+            logger
+                .start(Arc::new(BlockingTransport {
+                    entered: entered.clone(),
+                }))
+                .unwrap();
+            entered.notified().await;
+            let worker = {
+                let inner = logger.state.inner.lock().unwrap();
+                inner.worker.as_ref().unwrap().abort_handle()
+            };
+
+            // Even though the transport is blocked forever, `flush_and_stop` completes within its
+            // shutdown budget and ends the send.
+            let stop = logger.flush_and_stop(timeout);
+            let stopped = tokio::time::timeout(Duration::from_secs(2), stop).await;
+            assert!(
+                stopped.is_ok(),
+                "flush_and_stop must not hang on a blocked worker"
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                // This test and the transport have one each, and the send has one.
+                while !worker.is_finished() || Arc::strong_count(&entered) > 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("neither the worker nor its send goes on after the stop");
+            let left = store.load("p-block").unwrap();
+            assert_eq!((left.len(), left[0].retries), (1, 0), "{timeout:?}");
+        }
+    }
+
+    /// A stop waits for the send that is under way and does not repeat it. Then it sends the rest.
+    #[tokio::test]
+    async fn a_stop_sends_no_record_twice() {
+        struct Gated {
+            sent: Mutex<Vec<String>>,
+            entered: Notify,
+            may: tokio::sync::Semaphore,
+        }
+        impl AuditLogTransport for Gated {
+            fn send_audit_log(
+                &self,
+                entry: AuditLogEntry,
+            ) -> Pin<Box<dyn Future<Output = Result<(), AuditLogError>> + Send + '_>> {
+                // Control has it now, although the answer takes some time.
+                self.sent.lock().unwrap().push(entry.details);
+                self.entered.notify_one();
+                Box::pin(async {
+                    drop(self.may.acquire().await.unwrap());
+                    Ok(())
+                })
+            }
+        }
+
         let store = Arc::new(MemoryAuditLogStore::new());
         let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
-        logger.set_profile_id("p-block").unwrap();
-        logger
-            .enqueue(ClientAuditAction::node_disconnect(), "blocked")
-            .unwrap();
-
-        let entered = Arc::new(Notify::new());
-        logger
-            .start(Arc::new(BlockingTransport {
-                entered: entered.clone(),
-            }))
-            .unwrap();
-        entered.notified().await;
-
-        // Even though the transport is blocked forever, `flush_and_stop` cancels the worker
-        // immediately and completes within its shutdown budget.
-        let stop_res = tokio::time::timeout(
-            Duration::from_secs(2),
-            logger.flush_and_stop(Duration::from_millis(50)),
-        )
-        .await;
-        assert!(
-            stop_res.is_ok(),
-            "flush_and_stop must not hang on a blocked worker"
-        );
-        assert_eq!(store.load("p-block").unwrap().len(), 1);
+        logger.set_profile_id("p").unwrap();
+        for record in ["first", "second"] {
+            (logger.enqueue(ClientAuditAction::node_disconnect(), record)).unwrap();
+        }
+        let transport = Arc::new(Gated {
+            sent: Default::default(),
+            entered: Notify::new(),
+            may: tokio::sync::Semaphore::new(0),
+        });
+        logger.start(transport.clone()).unwrap();
+        transport.entered.notified().await;
+        tokio::join!(logger.flush_and_stop(Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            transport.may.add_permits(1);
+        });
+        assert_eq!(*transport.sent.lock().unwrap(), ["first", "second"]);
+        assert!(store.load("p").unwrap().is_empty());
     }
 
     struct SecondBlocksTransport {
@@ -1664,10 +1730,12 @@ mod tests {
         fail_save: AtomicBool,
         stall_save: AtomicBool,
         saving: Notify,
+        loads: AtomicUsize,
     }
 
     impl AuditLogStore for FaultyStore {
         fn load(&self, profile_id: &str) -> Result<Vec<AuditTransaction>, AuditStorageError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
             if self.fail_load.load(Ordering::SeqCst) {
                 return Err(AuditStorageError::Io(io::Error::other("load")));
             }
@@ -1855,6 +1923,24 @@ mod tests {
         store.stall_save.store(false, Ordering::SeqCst);
         assert!(took < Duration::from_secs(2), "stop took {took:?}");
         assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+
+    /// A stop that has no time leaves the store alone, also if the worker has just ended.
+    #[tokio::test]
+    async fn a_stop_without_time_loads_nothing() {
+        let store = Arc::new(FaultyStore::default());
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        logger.set_profile_id("p").unwrap();
+        logger.attach_transport_without_worker(counting(|_| Ok(())).1);
+        let worker = tokio::spawn(async {});
+        while !worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        logger.state.inner.lock().unwrap().worker = Some(worker);
+        logger.flush_and_stop(Duration::ZERO).await;
+        // A load that has started would show by now.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.loads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
