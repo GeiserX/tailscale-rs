@@ -4150,11 +4150,13 @@ impl MagicSock {
     /// Answer a relay server's [`BindUdpRelayEndpointChallenge`][ts_disco_protocol::BindUdpRelayEndpointChallenge]
     /// and immediately ping the peer through the endpoint.
     ///
-    /// Two checks before we answer, both upstream's (`relayManager`'s `validateVNIAndRemoteKey`):
-    /// the VNI sealed inside the challenge must equal the one in the cleartext Geneve header — they
-    /// can only differ if that header was tampered with or mangled — and the challenge's
-    /// `remote_key` must name the peer whose handshake this is. A repeat challenge after we have
-    /// already answered is ignored, so a server that retransmits cannot make us re-ping.
+    /// Three checks before we answer, all upstream's (`relayManager`'s `handleRxDiscoMsgRunLoop` and
+    /// `validateVNIAndRemoteKey`): the VNI sealed inside the challenge must equal the one in the
+    /// cleartext Geneve header — they can only differ if that header was tampered with or mangled —
+    /// the challenge's generation must be this handshake's, and its `remote_key` must name the peer
+    /// whose handshake this is. A rejected challenge leaves the handshake open for the current one.
+    /// A repeat challenge after we have already answered is ignored, so a server that retransmits
+    /// cannot make us re-ping.
     ///
     /// The answer echoes the server's challenge but otherwise carries **our** handshake fields
     /// (our generation, our VNI, the peer's key), exactly as upstream builds it. The ping that
@@ -4180,6 +4182,11 @@ impl MagicSock {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
+            let (_, _, generation) = key;
+            if challenge.generation != generation {
+                tracing::debug!(%from, vni, "dropping relay challenge: stale generation");
+                return Ok(());
+            }
             // Another handshake already owns `(from, vni)`: Go leaves both alone and discards the
             // challenge (`relaymanager.go:625-631`), since a ping or pong from there could then
             // belong to either.
@@ -10182,6 +10189,44 @@ mod tests {
             sends.try_recv().is_err(),
             "a challenge naming another peer must not be answered"
         );
+    }
+
+    /// A challenge of another generation or VNI that arrives first must not claim the handshake: the current
+    /// one is still answered (Go `TestRelayManagerStaleHandshakeChallenge`).
+    #[tokio::test]
+    async fn a_rejected_challenge_does_not_claim_the_handshake() {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(29);
+        let (a, mut sends) = relay_client(&our_disco).await;
+
+        let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+        for (vni, challenge_gen, why) in [
+            (fx.vni, generation + 1, "another generation"),
+            (fx.vni + 1, generation, "a mismatched VNI"),
+        ] {
+            let mut challenge = fx.challenge(our_disco.public_key(), vni, challenge_gen, 6);
+            a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+                .await;
+            assert!(sends.try_recv().is_err(), "{why} must not be answered");
+        }
+
+        let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 7);
+        a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+            .await;
+        let (_, wire) = sends
+            .try_recv()
+            .expect("the current challenge must be answered");
+        let mut answer = expect_relay_frame(&wire, fx.vni, true);
+        match disco::open(&fx.server, &mut answer).unwrap() {
+            Inbound::BindUdpRelayEndpointAnswer { common, .. } => {
+                assert_eq!(common.generation, generation);
+                assert_eq!(
+                    common.challenge,
+                    [7; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN]
+                );
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
     }
 
     /// A repeated challenge after we have already answered is ignored, so a relay server that
