@@ -19,9 +19,12 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{Arc, LazyLock, Mutex, MutexGuard},
+    time::Instant,
 };
 
 use ts_metrics::Metric;
+
+use crate::flow_log::is_due;
 
 /// What a UDP flow takes: the buffer for the replies of the server.
 pub(crate) const UDP_FLOW_BYTES: usize = 64 << 10;
@@ -175,6 +178,8 @@ struct Inner {
     limits: FlowLimits,
     lookup: Option<PeerLookup>,
     usage: [Usage; 5],
+    /// The time of the last warning about exit flows.
+    last_warning: Option<Instant>,
 }
 
 impl Inner {
@@ -226,6 +231,11 @@ impl Drop for Permit {
 impl Flows {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a warning about exit flows is due, which then counts as written.
+    pub(crate) fn may_warn(&self, now: Instant) -> bool {
+        is_due(&mut self.lock().last_warning, now)
     }
 
     /// Flows that are open keep what they have.

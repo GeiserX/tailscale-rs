@@ -412,8 +412,8 @@ async fn serve_with_hooks(
             continue;
         };
         let Some(permit) = inflight.try_acquire(owner) else {
+            tracing::debug!(peer = %stream.remote_addr(), "peerapi drop: too many requests");
             tracing::warn!(
-                peer = %stream.remote_addr(),
                 "peerapi drop: at max in-flight requests ({MAX_INFLIGHT} total, {MAX_INFLIGHT_PER_NODE} per node)"
             );
             // Dropping `call` and `stream` releases the registration and closes the flow; fail-closed.

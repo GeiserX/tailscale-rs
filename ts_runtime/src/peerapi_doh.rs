@@ -2735,6 +2735,9 @@ mod tests {
                 view.cfg.resolvers = tailnet.then_some(doh).into_iter().collect();
             });
         };
+        // The log is no list of what peers ask for.
+        let (_guard, log) = ts_test_util::log_lines();
+        tracing::info!("the log is on");
         for (host, tailnet, rcode, asked_tailnet) in [
             (Some(server), true, 0, 0),
             (Some(server), false, 0, 0),
@@ -2749,6 +2752,17 @@ mod tests {
             assert_eq!(asked, asked_tailnet, "{case}");
         }
         std::fs::remove_file(&file).unwrap();
+        let log = log.lock().unwrap();
+        let quiet = |l: &&String| !l.starts_with("DEBUG") && !l.starts_with("TRACE");
+        let loud: Vec<_> = log.iter().filter(quiet).collect();
+        assert!(!loud.is_empty());
+        let peer = DOH_PEER.to_string();
+        assert!(
+            !loud
+                .iter()
+                .any(|l| l.contains("example") || l.contains(&peer)),
+            "{loud:#?}"
+        );
     }
 
     /// On a host that cannot split DNS, MagicDNS knows the resolvers of the host. A peer's question gets

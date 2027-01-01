@@ -27,6 +27,7 @@ use ts_netstack_smoltcp::{
 use crate::{
     Admit, DialError, DialedUdp, FlowClass, PortGate, PortSpec, RealDialer, RouteTable,
     class::route_gone,
+    flow_log,
     flows::{Flows, Permit},
     ipv6_reject::{ip_builder, reject_ipv6, reset_syn},
     tcp,
@@ -87,6 +88,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct Flow {
     key: Key,
     state: Shared,
+    flows: Flows,
     /// Until the handshake is done. Go v1.106.8 wgengine/netstack/netstack.go:1721-1727.
     attempt: Option<Permit>,
     /// Until the splice has ended.
@@ -120,11 +122,11 @@ impl Flow {
         let real = match dialed {
             Ok(Ok(real)) => real,
             Ok(Err(e)) => {
-                tracing::debug!(%peer, %dst, %e, "TCP backend dial failed");
+                flow_log::not_dialed(&self.flows, class, peer, dst, Some(&e));
                 return None;
             }
             Err(_) => {
-                tracing::debug!(%peer, %dst, "TCP backend dial timed out");
+                flow_log::not_dialed(&self.flows, class, peer, dst, None);
                 return None;
             }
         };
@@ -432,6 +434,7 @@ impl Owner {
             let mut flow = Flow {
                 key,
                 state: state.clone(),
+                flows: flows.clone(),
                 attempt: Some(attempt),
                 _permit: permit,
             };

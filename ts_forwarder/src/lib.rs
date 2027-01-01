@@ -58,6 +58,7 @@
 mod all_port;
 mod class;
 mod dialer;
+mod flow_log;
 mod flows;
 mod forwarder;
 mod icmp_ping;

@@ -688,6 +688,91 @@ impl RealDialer for ToLoopback {
     }
 }
 
+/// Reaches nothing, and its error names the destination.
+struct NoWay;
+
+impl RealDialer for NoWay {
+    async fn dial_tcp(
+        &self,
+        _class: FlowClass,
+        dst: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, DialError> {
+        Err(std::io::Error::other(format!("no way to {dst}")).into())
+    }
+
+    async fn dial_udp(
+        &self,
+        _class: FlowClass,
+        dst: SocketAddr,
+        _src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
+        Err(std::io::Error::other(format!("no way to {dst}")).into())
+    }
+}
+
+/// The log of an exit node is no list of the addresses that its peers visit: only the debug level names
+/// them. A warning still tells that exit traffic fails. That of a subnet route names both.
+#[tokio::test]
+async fn only_the_debug_level_names_an_exit_flow() {
+    for syn_gate in [false, true] {
+        exit_flows_in_the_log(syn_gate).await;
+    }
+}
+
+async fn exit_flows_in_the_log(syn_gate: bool) {
+    let (_guard, lines) = ts_test_util::log_lines();
+    let (peer, _task, _routes) = spawn_with_updater(
+        RouteTable::new(["0.0.0.0/0", "192.0.2.0/24"].map(|r| r.parse().unwrap())),
+        NoWay,
+        Some(vec![443]),
+        syn_gate,
+    )
+    .await;
+    let local = |port| SocketAddr::new(PEER_IP.into(), port);
+    let named = |local: SocketAddr, dst: SocketAddr| {
+        let (dst, local) = (dst.ip().to_string(), local.to_string());
+        let lines = lines.lock().unwrap();
+        let named = lines
+            .iter()
+            .filter(|l| l.contains(&dst) || l.contains(&local));
+        named.cloned().collect::<Vec<_>>()
+    };
+    let mut warnings = 0;
+    for (port, dst) in [(2000, "203.0.113.7:443"), (2001, "192.0.2.7:443")] {
+        let (local, dst) = (local(port), dst.parse().unwrap());
+        for tcp in [true, false] {
+            lines.lock().unwrap().clear();
+            if !tcp {
+                let udp = peer.udp_bind(local).await.unwrap();
+                udp.send_to(dst, b"ping").await.unwrap();
+            } else if syn_gate {
+                let refused = peer.tcp_connect(local, dst).await;
+                assert!(refused.is_err(), "{refused:?}");
+            } else {
+                connect_with_retry(&peer, local, dst).await;
+            }
+            let failed = async {
+                while !named(local, dst).iter().any(|l| l.contains("dial failed")) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let failed = tokio::time::timeout(HANG, failed).await;
+            failed.expect("a line for the failed dial");
+            let named = named(local, dst);
+            let quiet = |line: &String| line.starts_with("DEBUG") || line.starts_with("TRACE");
+            assert_eq!(
+                named.iter().all(quiet),
+                port == 2000,
+                "tcp: {tcp}, {named:#?}"
+            );
+            let lines = lines.lock().unwrap();
+            let of_exit = |l: &&String| l.contains("to the internet failed");
+            warnings += lines.iter().filter(of_exit).count();
+        }
+    }
+    assert_eq!(warnings, 1, "one in a minute, for the exit flows only");
+}
+
 /// A removed route ends its open connections and UDP flows, with a reset on both sides. Flows that
 /// another route covers go on. An exit route covers a flow of a removed subnet route only if the
 /// dialer allows it. With IPv4 and with IPv6.
