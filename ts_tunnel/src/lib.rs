@@ -17,7 +17,7 @@ pub use ts_transport::{Path, UnderlayTransportId};
 pub use crate::{
     config::{PeerConfig, PeerId, Psk},
     endpoint::{
-        Endpoint, Event, EventResult, KeyChanged, MAX_PRIORITY_MESSAGE_CONTENT_SIZE,
+        Endpoint, Event, EventResult, KeyChanged, MAX_PRIORITY_MESSAGE_CONTENT_SIZE, PathWanted,
         PeerSessionInfo, PeerStats, PeerWireGuardState, RecvResult, SendResult, Source,
     },
     messages::is_retry,

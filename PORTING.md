@@ -490,7 +490,11 @@ last one.
   and publication time) are dropped, where Go sends to the untrusted address and DERP at once
   (`endpoint.go:649-651`). The same holds for a direct-only peer. On a disco-key rotation the relay path moves to the new
   key and stays untrusted until a new relayed pong (`RelayPaths::rekey`), as Go keeps its
-  `bestAddr`, relay or not (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`).
+  `bestAddr`, relay or not (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`). One more
+  difference is when the search for a direct path starts. Go pings at every packet it sends,
+  handshakes included (v1.106.8 `endpoint.go`, `send`). Here a handshake starts it if a packet waits for
+  the session or if it answers the peer (`ts_tunnel::PathWanted`), and a handshake that only a
+  keepalive causes does not. So an idle peer that is away costs fewer pings than in Go.
 
 - **A disco ping that arrives over DERP is thrown away, so a Go peer's `tailscale ping` to this node
   gets no pong while the two are on DERP** (`wgengine/magicsock/magicsock.go:2512` `handlePingLocked`;
