@@ -207,8 +207,9 @@ pub(crate) fn overlay_queue() -> (packet_queue::Sender<Vec<PacketMut>>, OverlayF
 /// Like Go v1.106.0 (wgengine/wgcfg/config.go:28-39), the engine leaves persistent
 /// keepalives off by default. When an embedder opts in, counting empty packets or
 /// the handshakes they cause would repeatedly restart discovery on idle sessions.
-/// Discovery for a fresh session therefore starts on the first data packet, one
-/// handshake round trip over DERP later than in Go.
+/// A packet counts before it is routed, and one that waits for a session also at each retry of the
+/// handshake. So discovery starts as early as in Go and needs no relay. An answered handshake starts
+/// one round without making the peer active ([`next_answered`](Self::next_answered)).
 ///
 /// The direct manager takes the peers with new traffic ([`next`](Self::next)) and marks them
 /// active on the magicsock, which starts discovery for a peer that was idle. A peer is reported at
@@ -223,6 +224,8 @@ struct PeerActivityInner {
     /// Wakes [`PeerActivity::next`]. `notify_one` stores a permit when nobody is waiting, so a
     /// report made between the consumer's check and its wait is not lost.
     notify: tokio::sync::Notify,
+    /// The same for [`PeerActivity::next_answered`].
+    notify_answered: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -233,10 +236,29 @@ struct PeerActivityState {
     sent: HashMap<PeerId, tokio::time::Instant>,
     /// Peers reported but not yet taken by [`PeerActivity::next`].
     pending: Vec<PeerId>,
+    /// When an answer to a handshake of each peer was last reported.
+    reported_answers: HashMap<PeerId, tokio::time::Instant>,
+    /// Peers whose handshake got an answer, not yet taken by [`PeerActivity::next_answered`].
+    answered: Vec<PeerId>,
 }
 
 /// The least time between two reports of the same peer's traffic.
 const PEER_ACTIVITY_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the last report of `peer` in `reported` is long enough ago. Then `now` is the new last one.
+fn is_due(
+    reported: &mut HashMap<PeerId, tokio::time::Instant>,
+    peer: PeerId,
+    now: tokio::time::Instant,
+) -> bool {
+    let last = reported.get(&peer);
+    let due =
+        last.is_none_or(|t| now.saturating_duration_since(*t) >= PEER_ACTIVITY_REPORT_INTERVAL);
+    if due {
+        reported.insert(peer, now);
+    }
+    due
+}
 
 impl PeerActivity {
     /// Record WireGuard traffic with `peer`. Ignored unless `packets` holds transport data with a
@@ -259,14 +281,9 @@ impl PeerActivity {
         let now = tokio::time::Instant::now();
         {
             let mut state = self.lock();
-            if state
-                .reported
-                .get(&peer)
-                .is_some_and(|t| now.saturating_duration_since(*t) < PEER_ACTIVITY_REPORT_INTERVAL)
-            {
+            if !is_due(&mut state.reported, peer, now) {
                 return;
             }
-            state.reported.insert(peer, now);
             if !state.pending.contains(&peer) {
                 state.pending.push(peer);
             }
@@ -284,6 +301,36 @@ impl PeerActivity {
                 }
             }
             self.0.notify.notified().await;
+        }
+    }
+
+    /// Record that a valid handshake of `peer` got an answer. The answer needs a path, but it does
+    /// not make the peer active: the handshake can come from a keepalive alone. Reported at most once
+    /// per [`PEER_ACTIVITY_REPORT_INTERVAL`] too, since the peer chooses how often it sends one.
+    pub(crate) fn note_answer(&self, peer: PeerId) {
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.lock();
+            if !is_due(&mut state.reported_answers, peer, now) {
+                return;
+            }
+            if !state.answered.contains(&peer) {
+                state.answered.push(peer);
+            }
+        }
+        self.0.notify_answered.notify_one();
+    }
+
+    /// Wait for an answered handshake, then take every peer with one since the last call.
+    pub(crate) async fn next_answered(&self) -> Vec<PeerId> {
+        loop {
+            {
+                let mut state = self.lock();
+                if !state.answered.is_empty() {
+                    return core::mem::take(&mut state.answered);
+                }
+            }
+            self.0.notify_answered.notified().await;
         }
     }
 
@@ -305,6 +352,8 @@ impl PeerActivity {
         state.reported.retain(|peer, _| live(*peer));
         state.sent.retain(|peer, _| live(*peer));
         state.pending.retain(|peer| live(*peer));
+        state.reported_answers.retain(|peer, _| live(*peer));
+        state.answered.retain(|peer| live(*peer));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PeerActivityState> {
@@ -500,8 +549,8 @@ impl UnderlayFromDataplane {
     }
 
     /// [`recv`](Self::recv), with the time the batch was queued. An unbounded queue does not keep
-    /// it and gives the present. The batch is not noted as traffic: the caller may still drop it, and
-    /// calls [`note_sent`](Self::note_sent) if it does not.
+    /// it and gives the present. The batch is not noted as sent: the caller may still drop it, and calls
+    /// [`note_sent`](Self::note_sent) if it does not. The tunnel has reported its packets already.
     pub(crate) async fn recv_queued(&mut self) -> Option<(Stamp, (PeerId, Vec<PacketMut>))> {
         match &mut self.rx {
             UnderlayQueue::Unbounded(rx) => {
@@ -526,7 +575,7 @@ impl UnderlayFromDataplane {
     }
 
     /// Drop the batches queued now without sending them, and return how many there were. They are
-    /// not noted as traffic: nothing was sent. Bounded by the queue's length when called, so a
+    /// not noted as sent. Bounded by the queue's length when called, so a
     /// producer that keeps the queue busy cannot hold the caller here.
     pub(crate) fn discard_queued(&mut self) -> usize {
         match &mut self.rx {
@@ -551,7 +600,7 @@ impl UnderlayFromDataplane {
         }
     }
 
-    /// Drop the batches queued before `event`, not noted as traffic. An unbounded queue does not
+    /// Drop the batches queued before `event`, not noted as sent. An unbounded queue does not
     /// know them and keeps them.
     pub(crate) fn discard_queued_before(&mut self, event: Stamp) {
         if let UnderlayQueue::DropOldest(rx) = &mut self.rx {
@@ -559,7 +608,7 @@ impl UnderlayFromDataplane {
         }
     }
 
-    /// Drop the batches that have waited for `age` or longer, not noted as traffic. An unbounded
+    /// Drop the batches that have waited for `age` or longer, not noted as sent. An unbounded
     /// queue does not know them and keeps them.
     pub(crate) fn discard_queued_older(&mut self, age: std::time::Duration) {
         if let UnderlayQueue::DropOldest(rx) = &mut self.rx {
@@ -934,6 +983,15 @@ impl kameo::Actor for DataplaneActor {
             .await
             .wireguard
             .set_session_state_hook(hook);
+
+        // While the relay does not work, a packet may reach no transport that reports it, and before
+        // the first session only handshakes leave. So the packet itself starts the search for a path.
+        let activity = peer_activity.clone();
+        let hook = move |peer: ts_tunnel::PeerId, why| match why {
+            ts_tunnel::PathWanted::Data => activity.note_data(PeerId(peer.0)),
+            ts_tunnel::PathWanted::HandshakeAnswer => activity.note_answer(PeerId(peer.0)),
+        };
+        dataplane.inner().await.wireguard.set_path_wanted_hook(hook);
 
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts

@@ -1680,11 +1680,13 @@ async fn run_call_me_maybe(
 /// trusted direct path, pings the peer's candidates and sends a `CallMeMaybe` straight away
 /// (`sendDiscoPingsLocked(now, true)`).
 ///
-/// The traffic is reported by [`PeerActivity`], fed by every underlay. Each report marks the peer
-/// active on the magicsock, which keeps the periodic pinger running for it for the next 45s. While
-/// it has no trusted direct path it is also probed here at once, whether it was idle until now or
-/// its path just lapsed, so its packets leave DERP within a round trip rather than after the next
-/// pinger tick. The 5 s floor between pings to one candidate bounds this, as in Go.
+/// [`PeerActivity`] reports the traffic. Every underlay feeds it, and so does the tunnel for a packet
+/// that is not routed yet. Each such report marks the peer active on the magicsock, which keeps the
+/// periodic pinger running for it for the next 45s. The tunnel also reports an answer to a handshake,
+/// which marks nobody active. After either report, a peer without a trusted direct path is probed here
+/// at once, whether it was idle until now or its path just lapsed, so its packets leave DERP within a
+/// round trip rather than after the next pinger tick. The 5 s floor between pings to one candidate
+/// bounds this, as in Go.
 async fn run_discovery_on_traffic(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
@@ -1693,27 +1695,30 @@ async fn run_discovery_on_traffic(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     while !*shutdown.borrow() {
-        let peers = tokio::select! {
+        let (peers, traffic) = tokio::select! {
             _ = shutdown.changed() => break,
-            peers = activity.next() => peers,
+            peers = activity.next() => (peers, true),
+            peers = activity.next_answered() => (peers, false),
         };
         for peer in peers {
-            discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+            discover_path(&sock, &peer_db, &relay, peer, traffic).await;
         }
     }
 }
 
-/// One peer's report for [`run_discovery_on_traffic`].
+/// One peer's report for [`run_discovery_on_traffic`]. Only `traffic` makes the peer active, and not
+/// the answer to a handshake.
 ///
 /// The `CallMeMaybe` goes only when at least one ping went out, as Go's `sendDiscoPingsLocked`
 /// requires (`sentAny`, `wgengine/magicsock/endpoint.go:1428-1464`), with whatever endpoints this
 /// node knows. Go re-STUNs first when they are older than 27 s
 /// (`wgengine/magicsock/magicsock.go:2788-2806`); that is left to the periodic prober here.
-async fn discover_on_traffic(
+async fn discover_path(
     sock: &MagicSock,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     relay: &impl DiscoRelay,
     peer: PeerId,
+    traffic: bool,
 ) {
     let target = {
         let db = poisoned_read(peer_db);
@@ -1726,7 +1731,9 @@ async fn discover_on_traffic(
     };
 
     let now = discovery_now();
-    sock.note_peer_activity(&disco, now);
+    if traffic {
+        sock.note_peer_activity(&disco, now);
+    }
     if sock.best_addr(&disco).is_some() {
         // A trusted direct path already exists; the pinger's heartbeat keeps it.
         return;
@@ -5495,19 +5502,19 @@ mod tests {
         let peer_db = RwLock::new(Some(Arc::new(db)));
         let relay = RecordingRelay::default();
 
-        discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+        discover_path(&sock, &peer_db, &relay, peer, true).await;
         assert_eq!((drain(&sink), relay.sent_to(node_key)), (0, 0), "direct");
 
         sock.lapse_direct_trust_for_test(&disco);
         tokio::time::advance(Duration::from_secs(6)).await;
         for _ in 0..2 {
-            discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+            discover_path(&sock, &peer_db, &relay, peer, true).await;
             assert_eq!(relay.sent_to(node_key), 1, "once per 5 s");
         }
         assert_eq!(drain(&sink), 1);
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+        discover_path(&sock, &peer_db, &relay, peer, true).await;
         assert_eq!((drain(&sink), relay.sent_to(node_key)), (1, 2));
     }
 
@@ -5562,6 +5569,76 @@ mod tests {
 
         stop.send(true).unwrap();
         kicker.await.unwrap();
+    }
+
+    /// An answered handshake starts one round of discovery, since the answer needs a path. It does not
+    /// make the peer active, or the keepalives of an idle peer would keep the search going.
+    #[tokio::test]
+    async fn an_answered_handshake_starts_one_round_of_discovery() {
+        let sock = sock_with_reflexive().await;
+        tokio::time::pause();
+
+        let sink = ping_sink();
+        let disco = DiscoPrivateKey::random().public_key();
+        let node_key = NodePrivateKey::random().public_key();
+        sock.set_netmap_endpoints(disco, [sink.local_addr().unwrap()]);
+        let mut db = PeerDb::default();
+        let peer = db.upsert(&node_with_keys(disco, node_key, "peer"));
+        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+
+        let activity = PeerActivity::default();
+        let relay = RecordingRelay::default();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_discovery_on_traffic(
+            sock.clone(),
+            peer_db,
+            activity.clone(),
+            relay.clone(),
+            stopped,
+        ));
+        for _ in 0..3 {
+            activity.note_answer(peer);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!((drain(&sink), relay.sent_to(node_key)), (1, 1));
+        assert!(!sock.is_peer_active(&disco, discovery_now()));
+
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    /// A peer can send a valid handshake every 20 ms and come from a new address each time. Its answers
+    /// start one round of discovery in a second, and not one each.
+    #[tokio::test]
+    async fn many_answered_handshakes_start_one_round_in_a_second() {
+        let sock = sock_with_reflexive().await;
+        tokio::time::pause();
+
+        let disco = DiscoPrivateKey::random().public_key();
+        let node_key = NodePrivateKey::random().public_key();
+        let mut db = PeerDb::default();
+        let peer = db.upsert(&node_with_keys(disco, node_key, "peer"));
+        let activity = PeerActivity::default();
+        let relay = RecordingRelay::default();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_discovery_on_traffic(
+            sock.clone(),
+            Arc::new(RwLock::new(Some(Arc::new(db)))),
+            activity.clone(),
+            relay.clone(),
+            stopped,
+        ));
+        let sinks: Vec<_> = (0..75).map(|_| ping_sink()).collect();
+        for sink in &sinks {
+            sock.set_netmap_endpoints(disco, [sink.local_addr().unwrap()]);
+            activity.note_answer(peer);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pings: usize = sinks.iter().map(drain).sum();
+        assert_eq!((pings, relay.sent_to(node_key)), (2, 2), "in 1.5 seconds");
+
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     /// A request the direct manager skips (an explicit rebind replaced the socket first) does not

@@ -23,6 +23,7 @@ use crate::{
 
 mod key_change;
 mod keypairs;
+mod path_wanted;
 mod ratelimit;
 mod session_state;
 mod source;
@@ -31,6 +32,7 @@ mod stats;
 use key_change::Identity;
 pub use key_change::KeyChanged;
 use keypairs::Keypairs;
+pub use path_wanted::PathWanted;
 use ratelimit::RateLimiter;
 use session_state::SessionState;
 pub use session_state::{PeerSessionInfo, PeerWireGuardState};
@@ -100,6 +102,13 @@ impl Queue {
     fn take(&mut self, total: &mut usize) -> Vec<PacketMut> {
         *total -= core::mem::take(&mut self.bytes);
         core::mem::take(&mut self.packets).into()
+    }
+
+    /// Whether a packet with content waits, and not only the empty one of a keepalive.
+    fn has_data(&self) -> bool {
+        self.packets
+            .iter()
+            .any(|packet| !packet.as_ref().is_empty())
     }
 
     fn is_empty(&self) -> bool {
@@ -390,6 +399,10 @@ impl Peer {
         out: &mut SendResult,
     ) {
         let now = Clocks::now();
+        // Also with a session: its path can be lost, and then the packet may reach no transport.
+        if packets.iter().any(|packet| !packet.as_ref().is_empty()) {
+            self.want_path(endpoint, PathWanted::Data);
+        }
         if let Some(current) = self.keypairs.sendable(now) {
             // wireguard-go stages every packet and `SendStagedPackets` sends the whole queue on
             // `current`. Staged packets go first; there are none unless `current` was installed
@@ -880,6 +893,7 @@ impl Peer {
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         self.cancel_keepalive();
         self.queue_one(out, packet);
+        self.want_path(endpoint, PathWanted::HandshakeAnswer);
     }
 
     /// Expiry of the "stopped hearing back" timer (wireguard-go `expiredNewHandshake`): we sent data
@@ -951,6 +965,9 @@ impl Peer {
 
         self.handshake_attempts += 1;
         self.send_initiation(endpoint, out, true);
+        if self.staged.has_data() {
+            self.want_path(endpoint, PathWanted::Data);
+        }
     }
 
     /// Expiry of the reactive keepalive (wireguard-go `expiredSendKeepalive`,
@@ -1161,6 +1178,8 @@ struct EndpointState {
     scheduler: Scheduler<Event>,
     /// Hears each change of a peer's session state, if set.
     session_state_hook: Option<session_state::Hook>,
+    /// Hears when a peer needs a path, if set.
+    path_wanted_hook: Option<path_wanted::Hook>,
     /// Test seam: how long the key exchanges of each message take, in place of the clock.
     #[cfg(test)]
     handshake_time: Duration,
@@ -1260,6 +1279,7 @@ impl Endpoint {
                 timestamps: Default::default(),
                 scheduler: Default::default(),
                 session_state_hook: None,
+                path_wanted_hook: None,
                 #[cfg(test)]
                 handshake_time: Duration::ZERO,
             },
@@ -2118,6 +2138,8 @@ impl HandshakeLoad {
 /// threshold (`device/timers.go:87-115`), for one initial send and 19 retransmits.
 const MAX_TIMER_HANDSHAKES: u32 = 18;
 
+#[cfg(test)]
+mod path_wanted_tests;
 #[cfg(test)]
 mod timer_tests;
 

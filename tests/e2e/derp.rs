@@ -127,6 +127,19 @@ impl Derp {
         self.state.lock().unwrap().relay_disco = on;
     }
 
+    /// How many clients have connected so far.
+    pub fn clients(&self) -> usize {
+        self.state.lock().unwrap().clients.len()
+    }
+
+    /// The DERP map with a relay that takes connections and never speaks TLS. STUN still works.
+    pub async fn broken_map(&self) -> (Value, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut map = self.map.clone();
+        map["Regions"]["1"]["Nodes"][0]["DERPPort"] = json!(listener.local_addr().unwrap().port());
+        (map, listener)
+    }
+
     /// Bytes of packets relayed so far, disco messages left out.
     pub fn relayed(&self) -> usize {
         self.state.lock().unwrap().relayed

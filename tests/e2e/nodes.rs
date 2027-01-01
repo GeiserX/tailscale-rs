@@ -160,6 +160,54 @@ async fn two_nodes_talk_over_derp_then_directly() {
     .await;
 }
 
+/// The first connection to a peer comes up over the direct path when the relay does not work, also if
+/// only the caller knows an address of the other. Only handshakes can go out before the first session,
+/// so what waits for one has to start the search for a path. The relay comes back later, and the
+/// traffic stays on the direct path.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_connect_without_a_relay() {
+    // A node never offers a loopback address, and a build sandbox has no other.
+    if ts_test_util::in_nix_build() {
+        return;
+    }
+    let connect_them = async |hidden: Option<&str>| {
+        let net = Net::start().await;
+        let (map, _relay) = net.derp.broken_map().await;
+        net.control.set_derp_map(map);
+        let (a, b) = tokio::join!(net.join("a"), net.join("b"));
+        if let Some(name) = hidden {
+            net.control.hide_endpoints(name);
+        }
+        net.control.hand_out_endpoints(true);
+        sees_peer(&a, |p| p.display_name.starts_with('b')).await;
+        sees_peer(&b, |p| p.display_name.starts_with('a')).await;
+
+        let (mut client, mut server) = connect(&a, &b, 80).await;
+        round_trip(&mut client, &mut server, b"without a relay").await;
+        assert_eq!(net.derp.clients(), 0);
+
+        net.control.set_derp_map(net.derp.map.clone());
+        within("the relay", async {
+            while net.derp.clients() < 2 {
+                round_trip(&mut client, &mut server, b"still there?").await;
+            }
+        })
+        .await;
+        let b_ip = IpAddr::from(b.ipv4_addr().await.unwrap());
+        // Longer than the trust in a path that nothing confirms.
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while tokio::time::Instant::now() < end {
+            round_trip(&mut client, &mut server, b"still there?").await;
+            assert!(a.direct_path(b_ip).await.unwrap().is_some());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Handshakes from the start can still have waited for the relay. The traffic is far more.
+        let relayed = net.derp.relayed();
+        assert!(relayed < 1000, "{relayed} bytes went over DERP");
+    };
+    tokio::join!(connect_them(None), connect_them(Some("a")));
+}
+
 /// A dial waits for the login. When control refuses the login for good, the dial fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_login_ends_a_waiting_dial() {

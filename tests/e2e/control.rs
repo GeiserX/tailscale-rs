@@ -47,6 +47,8 @@ pub struct Node {
     name: String,
     disco: Value,
     endpoints: Value,
+    /// Whether its endpoints stay unknown to its peers.
+    hidden: bool,
     /// The services it offers to peers, such as its PeerAPI.
     services: Value,
     home_derp: u64,
@@ -112,7 +114,7 @@ impl Node {
             "AllowedIPs": allowed,
             "CapMap": caps,
             "PrimaryRoutes": self.routes,
-            "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
+            "Endpoints": if with_endpoints && !self.hidden { self.endpoints.clone() } else { Value::Null },
             "Hostinfo": { "Services": self.services },
             "HomeDERP": self.home_derp,
             "Created": "2026-01-01T00:00:00Z",
@@ -291,6 +293,11 @@ impl Control {
         self.inner.change(|s| s.with_endpoints = on);
     }
 
+    /// Never tell the peers of the node `name` its endpoints.
+    pub fn hide_endpoints(&self, name: &str) {
+        self.inner.change_node(name, |n| n.hidden = true);
+    }
+
     /// The node named `name`.
     pub fn node(&self, name: &str) -> Node {
         let state = self.inner.lock();
@@ -429,6 +436,7 @@ impl State {
                 name: name.to_owned(),
                 disco: Value::Null,
                 endpoints: Value::Null,
+                hidden: false,
                 services: Value::Null,
                 home_derp: 0,
                 ipv6: Some(ipv6(id)),
