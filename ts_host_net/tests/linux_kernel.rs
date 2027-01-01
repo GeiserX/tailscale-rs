@@ -694,8 +694,8 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
     host.teardown();
     assert_eq!(state(), without_address(&before));
 
-    // The next node takes them over, but gets no route of its own in. The firewall stays with the routes.
-    // Its stop takes out all of them.
+    // The next node takes them over, but gets no route of its own in. The firewall stays with the routes,
+    // also after its stop. Only a node that has started takes out all of them.
     let [mut wanted, mut refused] = ["198.51.100.0/24", "203.0.113.0/24"].map(exit_node_and);
     wanted.netfilter.mode = NetfilterMode::On;
     refused.netfilter.mode = NetfilterMode::On;
@@ -703,6 +703,7 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
     host.apply_routes(&wanted).unwrap();
     assert!(spoofing_guard(), "{}", sh("iptables -S"));
     drop(host);
+    let crashed = state();
     let ip = sh("which ip");
     let ip = ip.trim();
     sh("mount -t tmpfs tmpfs /usr/local/sbin");
@@ -716,7 +717,11 @@ fn root_a_start_after_a_crash_takes_over_the_routes_of_a_persistent_tun() {
     assert_eq!(device("9.9.9.9", "0"), "ts0");
     assert!(spoofing_guard(), "{}", sh("iptables -S"));
     host.teardown();
+    assert_eq!(state(), crashed);
     sh("umount /usr/local/sbin");
+    let mut host = host_net().unwrap();
+    host.apply_routes(&refused).unwrap();
+    host.teardown();
     assert_eq!(state(), without_address(&before));
 }
 
