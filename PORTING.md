@@ -1885,8 +1885,11 @@ revision does not re-derive them.
   marks truncated being relayed as though it fit; #387 answered the TCP retry a truncated answer
   forces; and #397 stopped an oversized delegated DoH answer killing the TCP client. Go's main
   branch has since replaced the oversized answer with a minimal one (`581b1bda6`, not in v1.106.0),
-  and so does this node (`truncated_response`). The
-  pre-existing `MAX_UPSTREAM_RESPONSE` (4096) relay cap stays the separate bound it always was.
+  and so does this node (`truncated_response`). It differs mainly in one point: a query with an EDNS
+  option, such as a cookie, gets the OPT record of the answer back too (RFC 6891 §7). In rare
+  messages it also differs: a query whose OPT record is not the last record or has an EDNS version
+  other than 0 gets that record back too, and of several questions only the first is kept. The
+  pre-existing `MAX_UPSTREAM_RESPONSE` (4095) relay cap stays the separate bound it always was.
 
 - **Peer relay** (`disco` 0x04–0x09, `net/udprelay`, `feature/relayserver`; capver 120/121, i.e.
   *behind* the declared 152) — **ported (client half)**, unchanged in scope at this revision. All

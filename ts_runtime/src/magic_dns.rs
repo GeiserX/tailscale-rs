@@ -1532,9 +1532,8 @@ pub(crate) enum ClientTransport {
     Udp,
     /// A TCP client: no datagram limit applies, so no `TC` bit is added for size.
     ///
-    /// Three things reach for it: `query_dns`, `dns_over_tcp` (compiled with the `tun` feature — the
-    /// application netstack has no TCP listener on `100.100.100.100:53` yet), and the peerAPI DoH *server*,
-    /// which answers as `"tcp"` because the datagram budget belongs to the peer that asked, not to
+    /// Three things reach for it: `query_dns`, `dns_over_tcp` (TUN mode), and the peerAPI DoH
+    /// *server*, which answers as `"tcp"` because the datagram budget belongs to the peer that asked, not to
     /// us (Go `Resolver.HandlePeerDNSQuery`, see `peerapi_doh::PEER_CLIENT_TRANSPORT`).
     Tcp,
 }
@@ -1642,7 +1641,9 @@ const OPT_FIXED_BYTES: usize = 11;
 /// Replace `resp` by [`truncated_response`] when it is larger than the UDP payload size the client's
 /// `query` advertised ([`client_udp_limit`]), so that the stub resolver retries over TCP. Sent whole
 /// with only `TC` set, it could be dropped, or cut in the middle of a record on its way. The
-/// response's OPT record is kept if the query carried one (RFC 6891 §7).
+/// response's OPT record is kept if the query carried one (RFC 6891 §7). That includes a query
+/// with an EDNS option such as a cookie, whose limit is 512 bytes here ([`find_opt_record`]). Go
+/// leaves the record out there.
 ///
 /// This is Go's `checkResponseSizeAndSetTC` (net/dns/resolver/forwarder.go @
 /// 581b1bda6c86899e123c5b5c2d244681e06baa9a on the main branch; v1.106.0 still sends the whole
@@ -1672,7 +1673,7 @@ pub(crate) fn check_response_size_and_set_tc(
     }
     // No OPT record so large that the relay cap would then cut it.
     let opt_limit = limit.min(MAX_UPSTREAM_RESPONSE);
-    truncated_response(&resp, find_opt_record(query).map(|_| opt_limit))
+    truncated_response(&resp, opt_record(query).map(|_| opt_limit))
 }
 
 /// A short form of `resp` for a UDP client it cannot reach whole: `resp`'s 12-byte header with the
@@ -1695,7 +1696,7 @@ pub(crate) fn truncated_response(resp: &[u8], opt_limit: Option<usize>) -> Vec<u
             ts_dns_wire::encode_query(0, &question.name, &question.qtype, question.qclass);
         out.extend_from_slice(&encoded[DNS_HEADER_LEN..]);
         if let Some(limit) = opt_limit
-            && let Some(opt) = response_opt_record(resp)
+            && let Some(opt) = opt_record(resp)
             && out.len() + opt.len() <= limit
         {
             out[10..12].copy_from_slice(&1u16.to_be_bytes());
@@ -1705,21 +1706,21 @@ pub(crate) fn truncated_response(resp: &[u8], opt_limit: Option<usize>) -> Vec<u
     out
 }
 
-/// The OPT record in the additional section of `resp`, options included, or `None` if it has none,
+/// The OPT record in the additional section of `msg`, options included, or `None` if it has none,
 /// or cannot be read up to there and through the options (Go's `findResponseOPT`).
-fn response_opt_record(resp: &[u8]) -> Option<&[u8]> {
-    let count = |at| Some(u16::from_be_bytes([*resp.get(at)?, *resp.get(at + 1)?]));
+fn opt_record(msg: &[u8]) -> Option<&[u8]> {
+    let count = |at| Some(u16::from_be_bytes([*msg.get(at)?, *msg.get(at + 1)?]));
     let mut pos = DNS_HEADER_LEN;
     for _ in 0..count(4)? {
-        pos = after_dns_name(resp, pos)? + 4; // QTYPE and QCLASS
+        pos = after_dns_name(msg, pos)? + 4; // QTYPE and QCLASS
     }
     let before_additional = u32::from(count(6)?) + u32::from(count(8)?);
     for i in 0..before_additional + u32::from(count(10)?) {
         let start = pos;
-        let fixed = after_dns_name(resp, pos)?;
+        let fixed = after_dns_name(msg, pos)?;
         // TYPE (2), CLASS (2), TTL (4), RDLEN (2), then the RDATA.
         pos = fixed + 10 + usize::from(count(fixed + 8)?);
-        let record = resp.get(start..pos)?;
+        let record = msg.get(start..pos)?;
         // The NAME of an OPT record is the root, one zero byte (RFC 6891 §6.1.2).
         if i >= before_additional && record[0] == 0 && count(fixed)? == OPT_RR_TYPE {
             // Each option is a code (2), a length (2) and that many bytes.
@@ -1971,10 +1972,9 @@ const UDP_RACE_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// One place differs from Go, deliberately: Go does **not** re-ask a truncated answer over TCP for
 /// a UDP client (`firstUDP` returns it as it came "because the client can retry over TCP itself").
-/// Here it is re-asked for every client, as before, because a client in the application netstack
-/// cannot make that retry: `100.100.100.100:53` is served over UDP only there (the `dns_over_tcp`
-/// responder is TUN-mode). Dropping the retry for it would turn names that resolve today into
-/// truncated answers.
+/// Here it is re-asked for every client, as before. The whole answer can still fit the client,
+/// when the resolver cut it to less than the client allows, and then the client has no retry to
+/// make.
 ///
 /// `retry` is [`DnsView::upstream_tcp_retry`], and [`TcpRetry::Disabled`] shuts the TCP hop out of
 /// the race entirely — no head-start timer, no fallback, no truncation retry — exactly as Go's
@@ -2530,6 +2530,18 @@ fn relay_soft_error(soft: UpstreamAnswer, client: ClientTransport) -> Vec<u8> {
 }
 
 /// Run the receive/answer loop for the bound socket until it (or the netstack) goes away.
+///
+/// It answers over UDP only, so a client with a truncated answer has no TCP server to retry with.
+/// In a normal tailnet no packet reaches this socket without TUN, though. The router drops what a
+/// program of this node sends to `100.100.100.100`; a program asks with `query_dns`, which has no
+/// size limit. A peer's packets to that address are dropped too, unless a route of this node
+/// contains it. On an exit node or a subnet router they then go to the forwarder, which never
+/// delivers here: with this host as the exit, it refuses them, or sends DNS on to the resolver in
+/// `exit_node_dns`, over UDP and TCP. The one exception is a route to exactly `100.100.100.100/32`:
+/// if this node advertises it and the control server accepts it, a peer gets answers from this
+/// socket.
+///
+/// A TCP server has to come with the first change that lets packets in.
 ///
 /// Authoritative answers are sent inline. Forwarded queries are handled on spawned tasks (each
 /// cloning the overlay `channel`) so a slow upstream never blocks other queries.
@@ -7731,6 +7743,24 @@ mod tests {
             0,
             "an OPT record with options is no EDNS at all upstream: the 512-byte limit applies"
         );
+    }
+
+    /// The query has a cookie, so the limit is 512 bytes. The short answer still has the OPT
+    /// record of the response (RFC 6891 §7), and has none if the response has none.
+    #[test]
+    fn a_query_with_an_edns_option_gets_the_opt_record_back() {
+        let query = build_edns_query_with_option(0x1234, &["example"], 48, 1, 4096, 10, &[7; 8]);
+        for opt in [true, false] {
+            let big = dnskey_response(4, 200, opt);
+            assert!((513..4096).contains(&big.len()));
+            let (client, via) = (ClientTransport::Udp, UpstreamTransport::Udp);
+            for out in [
+                cap_response(&query, big.clone(), client, via),
+                cap_doh_response(&query, big.clone(), client),
+            ] {
+                assert_minimal_truncated(&out, &big, opt);
+            }
+        }
     }
 
     #[test]
