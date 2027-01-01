@@ -213,6 +213,21 @@ fn crash() -> String {
     state()
 }
 
+/// The same, but the address is not there any more.
+fn crash_without_address(table: &str) {
+    crash();
+    let routes = sh(&format!("ip -4 route show table {table} dev ts0 proto 82"));
+    sh("ip -4 addr flush dev ts0");
+    assert_eq!(leaves(), [SENT, 0]);
+    for route in routes.lines() {
+        let net = route.split(' ').next().unwrap();
+        sh(&format!(
+            "ip -4 route add {net} dev ts0 proto 82 table {table}"
+        ));
+    }
+    assert_eq!(leaves(), CLOSED);
+}
+
 /// Three starts in a row fail, as when a service manager tries again. Nothing leaves the host, and it is as
 /// before. Returns the last error and what the log of its stop says.
 fn starts_fail(routes: &HostRoutes, before: &str, case: &str) -> (String, String) {
@@ -509,6 +524,24 @@ async fn root_a_start_that_cannot_tell_whose_the_routes_are_lets_nothing_out() {
     );
     refuse(no_rules);
     start_works(&wanted(101), "no table");
+
+    // Without an exit node the start goes on. A route of it is refused, and another one cannot be deleted.
+    crash_without_address("main");
+    let mut without_exit = wanted(101);
+    without_exit.routed.retain(|net| net.prefix_len() != 0);
+    without_exit.routed_v6.retain(|net| net.prefix_len() != 0);
+    refuse(&format!(
+        "{no_rules}|{last}|*'route show table main'*|*'route del 100.64.0.0/10'*"
+    ));
+    for n in 1..=3 {
+        let (node, failed) = Node::start(&without_exit);
+        assert!(failed.is_some(), "start {n}");
+        let ((), during) = leaves_during(|| node.stop());
+        assert_eq!(during, CLOSED, "the stop of start {n}");
+        assert_eq!(leaves(), CLOSED, "after start {n}");
+    }
+    refuse(no_rules);
+    start_works(&wanted(101), "a route that stays");
 }
 
 /// The IPv4 routes of a crashed node are there, but its address is not. Each failed start brings the address,
@@ -524,21 +557,13 @@ async fn root_a_failed_start_leaves_its_address_for_old_routes() {
     links();
     let foreign = "10.9.0.0/16 dev ts0 table 52";
     for refused in [true, false] {
-        crash();
-        let routes = sh("ip -4 route show table 52 dev ts0");
-        sh("ip -4 addr flush dev ts0");
-        assert_eq!(leaves(), [SENT, 0]);
-        for route in routes.lines() {
-            let route = route.trim_end().trim_end_matches(" linkdown");
-            sh(&format!("ip -4 route add {route} dev ts0 table 52"));
-        }
+        crash_without_address("52");
         if refused {
             sh(&format!("ip -4 route add {foreign}"));
         } else {
             // The start looks at the routes, and its last one is refused.
             refuse("'-6 route replace 2001:db8:101::'*");
         }
-        assert_eq!(leaves(), CLOSED);
         for n in 1..=3 {
             let (node, failed) = Node::start(&wanted(101));
             assert!(failed.is_some(), "start {n}");
@@ -587,7 +612,8 @@ async fn root_a_failed_start_of_the_actor_lets_nothing_out() {
         let (actor, _env, _prefs, _dns, _router, _shutdown) =
             spawn_tun_actor_with_config(true, config).await;
         drop(actor.tell(state_update(Some(fixture_node()), None)).await);
-        actor.wait_for_shutdown().await;
+        // Also for the end of the stop, which takes the routes out.
+        actor.wait_for_shutdown_with_result(|_| ()).await;
         assert_eq!(leaves(), leaves_then, "after a crash: {crashed}");
         assert_eq!(state(), before, "after a crash: {crashed}");
         sh(&format!("ip -4 route del {foreign}"));
