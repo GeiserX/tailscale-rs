@@ -87,7 +87,7 @@ fn main() {
                 "backend={backend} size={size} sample={sample} packets={n} aead_seal_open_ns={ns:.1} allocations={allocations}"
             );
 
-            let now = Instant::now();
+            let now = session::Clocks::now();
             let key = [7u8; 32];
             let id = messages::SessionId::from(1);
             let send = session::TransmitSession::new(key.into(), id, now);

@@ -538,7 +538,7 @@ fn a_confirmation_on_an_expired_next_keeps_the_retry() {
     learn(&mut b, new.public);
     drop(a.recv(peer_out(recv_initiation(&mut b, init))));
     let peer = &a.peers[&ID];
-    assert!(peer.keypairs.sendable(Instant::now()).is_some() && !peer.retry_owed);
+    assert!(peer.keypairs.sendable(Clocks::now()).is_some() && !peer.retry_owed);
 }
 
 /// Simultaneous handshakes across a key change. Both ends initiate and each answers the other.

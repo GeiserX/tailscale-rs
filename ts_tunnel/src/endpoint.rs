@@ -17,7 +17,7 @@ use crate::{
     messages::{
         CookieReply, Initiation, MIN_MESSAGE_SIZE, Message, Response, SessionId, set_retry,
     },
-    session::REJECT_AFTER_TIME,
+    session::{Clocks, REJECT_AFTER_TIME},
     time::TAI64NClock,
 };
 
@@ -389,7 +389,7 @@ impl Peer {
         packets: Vec<PacketMut>,
         out: &mut SendResult,
     ) {
-        let now = Instant::now();
+        let now = Clocks::now();
         if let Some(current) = self.keypairs.sendable(now) {
             // wireguard-go stages every packet and `SendStagedPackets` sends the whole queue on
             // `current`. Staged packets go first; there are none unless `current` was installed
@@ -437,7 +437,7 @@ impl Peer {
     fn send_staged(
         &mut self,
         endpoint: &mut EndpointState,
-        now: Instant,
+        now: Clocks,
         out: &mut impl QueueToPeer,
     ) -> bool {
         if self.staged.is_empty() {
@@ -463,7 +463,7 @@ impl Peer {
 
     /// Encrypt an empty keepalive on `current`, if it may send.
     fn encrypt_keepalive(&self, endpoint: &EndpointState) -> Option<PacketMut> {
-        let current = self.keypairs.sendable(Instant::now())?;
+        let current = self.keypairs.sendable(Clocks::now())?;
         let mut packet = vec![PacketMut::new(0)];
         current.send.encrypt(&mut packet, endpoint.mtu);
         packet.pop()
@@ -506,7 +506,7 @@ impl Peer {
             return false;
         }
 
-        let Some(current) = self.keypairs.sendable(Instant::now()) else {
+        let Some(current) = self.keypairs.sendable(Clocks::now()) else {
             tracing::debug!(
                 peer_id = ?self.id,
                 "no keypair available for a priority message; dropping"
@@ -570,7 +570,7 @@ impl Peer {
         }
 
         let promotion_sent =
-            self.recv_transport_data(endpoint, session_id, packets, Instant::now(), out);
+            self.recv_transport_data(endpoint, session_id, packets, Clocks::now(), out);
         data_sent || promotion_sent
     }
 
@@ -628,7 +628,7 @@ impl Peer {
             endpoint.load.record(arrival.at);
             return false;
         }
-        let now = Instant::now();
+        let now = Clocks::now();
         let keypair = self.handshake.finish(
             packet,
             &self.config.psk,
@@ -636,7 +636,7 @@ impl Peer {
             self.config.hybrid,
             now,
         );
-        let elapsed = endpoint.since(now);
+        let elapsed = endpoint.since(now.mono);
         let Some(keypair) = keypair else {
             // Remote input that does not complete our handshake: a forged or stale response, or
             // one of the other kind. wireguard-go drops it with a verbose-only log line
@@ -704,7 +704,7 @@ impl Peer {
         endpoint: &mut EndpointState,
         session_id: SessionId,
         packets: Vec<PacketMut>,
-        now: Instant,
+        now: Clocks,
         out: &mut RecvResult,
     ) -> bool {
         let (mut packets, promoted) =
@@ -793,7 +793,7 @@ impl Peer {
         // send-idle session alive. One-shot per keypair and initiator-only. While an initiation
         // is in flight the check is skipped, not spent (D1): if that initiation gives up while
         // this keypair can still receive, a later packet starts the rekey.
-        if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(Instant::now()) {
+        if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(Clocks::now()) {
             self.start_handshake(endpoint, out);
         }
         data_sent
@@ -848,9 +848,12 @@ impl Peer {
 
         let hybrid = handshake.is_hybrid();
         let session_id = endpoint.ids.allocate_session(self.id);
-        let Some((keypair, packet, mac1)) =
-            handshake.respond(session_id, &self.config.psk, &self.cookie_sender, now)
-        else {
+        let Some((keypair, packet, mac1)) = handshake.respond(
+            session_id,
+            &self.config.psk,
+            &self.cookie_sender,
+            Clocks::at(now),
+        ) else {
             // A key exchange with one of the peer's keys gives zero. Reading the initiation refuses
             // those keys already, so this is a second line of defence.
             endpoint.ids.remove_session(session_id);
@@ -934,7 +937,7 @@ impl Peer {
             self.cancel_keepalive();
             self.staged.take(&mut endpoint.staged_bytes);
             self.keypairs
-                .retire_expired(&mut endpoint.ids, Instant::now());
+                .retire_expired(&mut endpoint.ids, Clocks::now());
             self.handshake_attempts = 0;
             self.retry_owed = false;
             // Clear the "stopped hearing back" timer too: having just decided to STOP retrying this
@@ -984,7 +987,7 @@ impl Peer {
         // `current` could not send a moment ago, and only a completed handshake makes it send
         // again, so this sends no data: it starts the handshake, or finds one in flight. Nothing
         // here arms the "stopped hearing back" timer.
-        self.send_staged(endpoint, Instant::now(), out);
+        self.send_staged(endpoint, Clocks::now(), out);
         false
     }
 
@@ -4548,7 +4551,7 @@ mod tests {
             crate::handshake::tests::as_resp(resp_second.first().expect("a response packet"));
         let c_mac_recv = crate::macs::MACReceiver::new(&c_static.public);
         let c_session = c_second
-            .finish(response_ref, &psk, &c_mac_recv, false, Instant::now())
+            .finish(response_ref, &psk, &c_mac_recv, false, Clocks::now())
             .expect("C finishes A's reply to the second initiation");
 
         let payload = b"c-confirms-after-displacement";
