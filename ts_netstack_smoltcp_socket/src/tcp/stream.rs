@@ -16,6 +16,8 @@ pub struct TcpStream {
 
     local: SocketAddr,
     remote: SocketAddr,
+    /// The stack has taken the [`abort`](Self::abort), so nothing is left to close.
+    aborted: bool,
 
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     read_fut: Option<PinBoxFut<Result<Bytes, netcore::Error>>>,
@@ -45,6 +47,7 @@ impl TcpStream {
             handle,
             remote,
             local,
+            aborted: false,
 
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             read_fut: None,
@@ -351,11 +354,26 @@ impl TcpStream {
         }
     }
 
+    /// End the connection with a reset, and drop what is still in its buffers. Dropping the stream
+    /// closes it in the normal way, so the peer cannot tell that data is missing.
+    ///
+    /// Waits until the stack has taken the command, also while a bounded command channel is full. If this
+    /// is cancelled or fails before that, the stream closes as on a drop. The reset itself goes out as
+    /// soon as the device takes it.
+    pub async fn abort(mut self) -> Result<(), netcore::Error> {
+        self.request(tcp::stream::Command::Abort).await?.to_ok()?;
+        self.aborted = true;
+        Ok(())
+    }
+
     socket_requestor_impl!();
 }
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        if self.aborted {
+            return;
+        }
         if let Err(e) = self
             .sender
             .request_nonblocking(Some(self.handle), tcp::stream::Command::Close)
@@ -558,5 +576,63 @@ mod reaped_socket_mapping_tests {
             std::io::ErrorKind::ConnectionReset,
             "writing to a reaped socket must surface as ConnectionReset"
         );
+    }
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use core::net::SocketAddr;
+
+    use netcore::{Command, HasChannel, Netstack, Response, tcp, udp};
+
+    use super::TcpStream;
+
+    /// An abort waits for its place in a full command channel, and no `Close` comes after it.
+    #[tokio::test]
+    async fn an_abort_is_not_lost_and_not_followed_by_a_close() {
+        let config = netcore::Config {
+            command_channel_capacity: Some(1),
+            ..Default::default()
+        };
+        let mut stack = Netstack::new(config, netcore::smoltcp::time::Instant::ZERO);
+        let chan = stack.command_channel();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9200));
+        let bind = {
+            let chan = chan.clone();
+            tokio::spawn(async move {
+                chan.request(None, udp::Command::Bind { endpoint: addr })
+                    .await
+            })
+        };
+        let cmd = stack.wait_for_cmd().await.unwrap();
+        stack.process_one_cmd(cmd);
+        let Response::Udp(udp::Response::Bound { handle, .. }) = bind.await.unwrap().unwrap()
+        else {
+            panic!("expected Bound");
+        };
+
+        let stream = TcpStream::new(chan.clone(), handle, addr, addr);
+        // Fills the channel.
+        chan.request_nonblocking(None, udp::Command::Bind { endpoint: addr })
+            .unwrap();
+        let abort = tokio::spawn(stream.abort());
+        tokio::task::yield_now().await;
+        let filler = stack.wait_for_cmd().await.unwrap();
+        assert!(matches!(filler.command, Command::Udp(_)));
+
+        let wait = core::time::Duration::from_secs(5);
+        let cmd = tokio::time::timeout(wait, stack.wait_for_cmd()).await;
+        let cmd = cmd.expect("the abort is lost").unwrap();
+        assert!(matches!(
+            cmd.command,
+            Command::TcpStream(tcp::stream::Command::Abort)
+        ));
+        assert_eq!(cmd.handle, Some(handle));
+        cmd.resp.send(Response::Ok).unwrap();
+        abort.await.unwrap().unwrap();
+        // Nothing is left in the channel, so the stream has sent nothing more.
+        drop(chan);
+        let next = tokio::time::timeout(core::time::Duration::ZERO, stack.wait_for_cmd()).await;
+        assert!(next.is_err(), "{:?}", next.unwrap().map(|cmd| cmd.command));
     }
 }

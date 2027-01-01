@@ -106,6 +106,12 @@ pub trait RealDialer: Send + Sync + 'static {
     fn relays_subnet_ping(&self) -> bool {
         false
     }
+
+    /// Whether an open flow to `dst` may go on as exit traffic after its subnet route is gone: whether
+    /// this dialer would dial it so. Defaults to `false` (fail closed).
+    fn exits_to(&self, _dst: SocketAddr) -> bool {
+        false
+    }
 }
 
 /// Dials real OS sockets for subnet routes, of the family of the destination; refuses exit-node
@@ -208,6 +214,10 @@ impl RealDialer for HostExitDialer {
         // Subnet flows are dialed from this host, so a ping from here takes the same path.
         true
     }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        refuse_forbidden_exit_dst(FlowClass::ExitNode, dst).is_ok()
+    }
 }
 
 /// Answers exit-node DNS aimed at resolvers the exit node can't reach with this host's resolver.
@@ -295,6 +305,10 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
 
     fn relays_subnet_ping(&self) -> bool {
         self.inner.relays_subnet_ping()
+    }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        self.inner.exits_to(dst)
     }
 }
 
@@ -796,6 +810,10 @@ impl RealDialer for ProxyExitDialer {
         // real origin IP. See [`DialError::ProxyUdpUnsupported`].
         tracing::debug!(%dst, "proxy UDP dial refused (anti-leak): no UDP tunnel, no direct fallback");
         Err(DialError::ProxyUdpUnsupported)
+    }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        self.target(FlowClass::ExitNode, dst).is_ok()
     }
 
     fn relays_subnet_ping(&self) -> bool {

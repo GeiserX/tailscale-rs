@@ -257,6 +257,14 @@ impl Netstack {
 
                 Response::Ok
             }
+            TcpStreamCommand::Abort => {
+                let handle = unwrap_handle!(handle);
+                get_socket_mut!(self, tcp::Socket, Some(handle)).abort();
+                // It goes once the reset is out.
+                self.pending_tcp_closes.insert(handle);
+
+                Response::Ok
+            }
             TcpStreamCommand::ShutdownWrite => {
                 // smoltcp's `close()` is a write-half close: it sends a FIN and moves the socket to
                 // `FinWait1`/`CloseWait`, but the receive side stays open until the peer FINs. This

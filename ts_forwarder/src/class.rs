@@ -1,10 +1,14 @@
 //! Flow classification against the set of advertised routes.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use ipnet::IpNet;
+use tokio::sync::watch;
 
-use crate::dialer::unmap_via;
+use crate::dialer::{RealDialer, unmap_via};
 
 /// How an inbound overlay flow's destination relates to our advertised routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +29,25 @@ pub struct RouteTable {
     /// Advertised prefixes, sorted longest-prefix-first so [`classify`](Self::classify) can
     /// return the most specific match.
     prefixes: Vec<IpNet>,
+}
+
+/// Wait until `routes` no longer allow a flow to `dst`, which is or was dialed as `class`. See
+/// [`RouteTable::still_covers`]. Only the newest routes count: a route that is back before this looks was
+/// never gone.
+pub(crate) async fn route_gone<D: RealDialer>(
+    mut routes: watch::Receiver<RouteTable>,
+    dst: SocketAddr,
+    class: FlowClass,
+    dialer: Arc<D>,
+) {
+    while routes
+        .borrow_and_update()
+        .still_covers(dst, class, &*dialer)
+    {
+        if routes.changed().await.is_err() {
+            return core::future::pending().await;
+        }
+    }
 }
 
 impl RouteTable {
@@ -62,6 +85,22 @@ impl RouteTable {
             }
         }
         None
+    }
+
+    /// Whether a flow to `dst` that is or was dialed as `class` may go on. A route of the same class
+    /// covers it, and so does a subnet route. An exit route that is left over covers the flow of a subnet
+    /// route only if `dialer` takes exit traffic there, since other rules hold for that traffic.
+    pub(crate) fn still_covers(
+        &self,
+        dst: SocketAddr,
+        class: FlowClass,
+        dialer: &impl RealDialer,
+    ) -> bool {
+        match self.classify(dst.ip()) {
+            Some(FlowClass::Subnet) => true,
+            Some(FlowClass::ExitNode) => class == FlowClass::ExitNode || dialer.exits_to(dst),
+            None => false,
+        }
     }
 
     /// The advertised prefixes, longest first.
