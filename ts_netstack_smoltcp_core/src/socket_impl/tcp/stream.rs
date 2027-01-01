@@ -22,6 +22,13 @@ fn check_dial_endpoints(local: SocketAddr, remote: SocketAddr) -> Result<(), Err
     Ok(())
 }
 
+/// Whether the connection of `sock` has ended and the stack has nothing more to send for it. An aborted
+/// socket is closed at once, but the device may take its reset only later. smoltcp forgets the addresses
+/// with the reset.
+fn is_over(sock: &tcp::Socket<'_>) -> bool {
+    sock.state() == tcp::State::Closed && sock.local_endpoint().is_none()
+}
+
 impl Netstack {
     // Go v1.106.0 tsnet/tsnet.go:972-982 selects the node IP in the remote family.
     // wgengine/netstack/netstack.go:1009-1027 binds it on an available port.
@@ -260,7 +267,6 @@ impl Netstack {
             TcpStreamCommand::Abort => {
                 let handle = unwrap_handle!(handle);
                 get_socket_mut!(self, tcp::Socket, Some(handle)).abort();
-                // It goes once the reset is out.
                 self.pending_tcp_closes.insert(handle);
 
                 Response::Ok
@@ -291,7 +297,10 @@ impl Netstack {
         // Check only outstanding connects so the bounded orphan cadence preserves that behavior.
         let mut connecting = core::mem::take(&mut self.connecting_tcp_sockets);
         connecting.retain(|&handle| {
-            if !self.socket_matches::<tcp::Socket>(handle) {
+            // The pass below keeps an aborted one until its reset is out.
+            if !self.socket_matches::<tcp::Socket>(handle)
+                || self.pending_tcp_closes.contains(&handle)
+            {
                 return false;
             }
             let sock = self.socket_set.get::<tcp::Socket>(handle);
@@ -311,12 +320,7 @@ impl Netstack {
                 return false;
             }
 
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
-            };
-
-            let should_remove = state == tcp::State::Closed;
+            let should_remove = is_over(self.socket_set.get::<tcp::Socket>(handle));
             if should_remove {
                 self.remove_socket(handle);
             }
@@ -449,6 +453,7 @@ impl Netstack {
 
 #[cfg(test)]
 mod connect_tests {
+    use alloc::vec::Vec;
     use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use smoltcp::{
@@ -534,11 +539,97 @@ mod connect_tests {
             stack.process_tcp_stream(dial(reserved), None),
             Response::Error(e) if e == Error::unaddressable()
         ));
-        stack.drain_tcp_closes(Instant::ZERO);
+        let (net, _phy) = Pipe::unbounded();
+        let mut dev = PipeDev {
+            pipe: net,
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+        stack.poll_device_io(Instant::ZERO, &mut dev);
         assert!(matches!(
             stack.process_tcp_stream(dial(reserved), None),
             Response::WouldBlock { .. }
         ));
+    }
+
+    /// A device that takes only so many packets more.
+    struct Narrow {
+        dev: PipeDev,
+        room: usize,
+    }
+
+    impl smoltcp::phy::Device for Narrow {
+        type RxToken<'a> = <PipeDev as smoltcp::phy::Device>::RxToken<'a>;
+        type TxToken<'a> = <PipeDev as smoltcp::phy::Device>::TxToken<'a>;
+
+        fn receive(&mut self, now: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            self.dev.receive(now)
+        }
+
+        fn transmit(&mut self, now: Instant) -> Option<Self::TxToken<'_>> {
+            self.room = self.room.checked_sub(1)?;
+            self.dev.transmit(now)
+        }
+
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            self.dev.capabilities()
+        }
+    }
+
+    /// Many connections are aborted while the device takes no packet. Each socket stays until its reset
+    /// is out.
+    #[test]
+    fn a_reset_waits_for_room_in_the_device() {
+        const CONNECTIONS: usize = 40;
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        assert!(stack.direct_set_ips([LOCAL.into()]));
+        let (net, phy) = Pipe::unbounded();
+        let mut dev = Narrow {
+            dev: PipeDev {
+                pipe: net,
+                medium: Medium::Ip,
+                mtu: 1500,
+            },
+            room: usize::MAX,
+        };
+        let handles: Vec<_> = (0..CONNECTIONS)
+            .map(|_| {
+                let Response::WouldBlock {
+                    handle: Some(handle),
+                    ..
+                } = stack.process_tcp_stream(connect_cmd(), None)
+                else {
+                    panic!("the dial failed");
+                };
+                handle
+            })
+            .collect();
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        assert_eq!(phy.rx.drain().count(), CONNECTIONS, "a SYN for each");
+
+        dev.room = 0;
+        for (i, &handle) in handles.iter().enumerate() {
+            if i % 2 == 0 {
+                stack.abort_and_reclaim_tcp(handle);
+            } else {
+                let done = stack.process_tcp_stream(TcpStreamCommand::Abort, Some(handle));
+                assert!(matches!(done, Response::Ok));
+            }
+        }
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        assert!(phy.rx.is_empty());
+        let mut resets = 0;
+        while resets < CONNECTIONS {
+            dev.room = 3;
+            stack.poll_device_io(Instant::ZERO, &mut dev);
+            let sent: Vec<_> = phy.rx.drain().collect();
+            assert!(!sent.is_empty(), "only {resets} resets went out");
+            assert!(sent.iter().all(|p| parse_sent(p).0 == TcpControl::Rst));
+            resets += sent.len();
+        }
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        let left = |h: &SocketHandle| stack.socket_set.iter().any(|(s, _)| s == *h);
+        assert!(!handles.iter().any(left));
     }
 
     #[test]
@@ -913,7 +1004,8 @@ mod connect_tests {
             c.stack.socket_set.get::<tcp::Socket>(c.handle).state(),
             tcp::State::Closed
         );
-        c.stack.drain_tcp_closes(c.stack.next_orphan_sweep);
+        // The reset goes out.
+        c.deliver(&[]);
         assert!(!present(&c.stack, c.handle));
     }
 }

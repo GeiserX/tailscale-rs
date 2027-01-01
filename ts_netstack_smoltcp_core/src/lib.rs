@@ -620,7 +620,7 @@ impl Netstack {
     }
 
     /// Abort a TCP socket, which sends the peer a RST on the next egress, and queue it for
-    /// `drain_tcp_closes` to remove.
+    /// `drain_tcp_closes` to remove once that is out.
     fn abort_and_reclaim_tcp(&mut self, handle: SocketHandle) {
         if self.socket_matches::<smoltcp::socket::tcp::Socket>(handle) {
             self.socket_set
