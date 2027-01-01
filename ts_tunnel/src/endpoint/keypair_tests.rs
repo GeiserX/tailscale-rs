@@ -789,7 +789,7 @@ fn a_forged_packet_does_not_promote_next() {
     let response = only(peer_out(a.recv(init)));
     let id = response_sender(&response);
     let mut forged = vec![PacketMut::from(&[0u8; 64][..])];
-    TransmitSession::new(rand::random::<[u8; 32]>().into(), id, Instant::now())
+    TransmitSession::new(rand::random::<[u8; 32]>().into(), id, Clocks::now())
         .encrypt(&mut forged, 0);
 
     let refused = a.recv(forged);
@@ -1014,7 +1014,7 @@ fn a_promotion_with_nothing_staged_arms_no_new_handshake_timer() {
 /// established can carry the priority message.
 #[test]
 fn a_promotion_and_its_staged_send_read_the_clock_once() {
-    let read_at = Instant::now();
+    let read_at = Clocks::now();
     let (mut a, mut b) = pair();
     assert!(is_initiation(&only(send(&mut a, b"staged")))); // lost
     let response_b = peer_out(a.recv(send(&mut b, b"b first")));
@@ -1102,6 +1102,57 @@ fn an_aged_receive_starts_a_rekey() {
         "the empty confirmation is a keepalive, not data"
     );
     seam::check(&a);
+}
+
+/// wireguard-go a527837 (`Keypair.age`, `device/keypair.go`). The system sleeps past
+/// `REJECT_AFTER_TIME`, which the monotonic clock does not count. The peer has dropped the keypair,
+/// so the first send after the wake starts a handshake instead of sealing on it, and the packet
+/// arrives on the new keypair.
+#[test]
+fn a_send_after_a_long_sleep_starts_a_handshake() {
+    let (mut a, mut b) = established(b"warm-up");
+    b.peers
+        .get_mut(&ID)
+        .unwrap()
+        .keypairs
+        .clear(&mut b.state.ids);
+    seam::sleep(&mut a, Duration::from_secs(200));
+
+    let init = only(send(&mut a, b"awake"));
+    assert!(is_initiation(&init));
+    assert_eq!(seam::staged(&a), 1);
+    let data = peer_out(a.recv(peer_out(b.recv(vec![init]))));
+    assert_eq!(local(&b.recv(data)), [pad16(b"awake")]);
+    seam::check(&a);
+}
+
+/// wireguard-go a527837, the other places it judges a keypair's age: a receive
+/// (`RoutineReceiveIncoming`), a priority message (`SendPriorityMessage`) and both rekeys
+/// (`keepKeyFreshSending`, `keepKeyFreshReceiving`).
+#[test]
+fn time_asleep_counts_in_every_age_check() {
+    let (mut a, mut b) = established(b"warm-up");
+    let late = send(&mut b, b"late");
+    seam::sleep(&mut a, Duration::from_secs(200));
+    assert!(local(&a.recv(late)).is_empty(), "receive");
+    let priority = a.send_priority_message(ID, b"priority");
+    assert!(priority.to_peers.is_empty(), "priority message");
+
+    let (mut a, _b) = established(b"warm-up");
+    seam::sleep(&mut a, Duration::from_secs(130));
+    let out = send(&mut a, b"stale");
+    assert_eq!(transports(&out).len(), 1, "young enough to send on");
+    assert_eq!(initiations(&out).len(), 1, "send-side rekey");
+
+    let (mut a, mut b) = established(b"warm-up");
+    seam::sleep(&mut a, Duration::from_secs(170));
+    let received = a.recv(send(&mut b, b"aged"));
+    assert_eq!(local(&received), [pad16(b"aged")]);
+    assert_eq!(
+        initiations(&peer_out(received)).len(),
+        1,
+        "receive-side rekey"
+    );
 }
 
 /// Row 6b (D1). A receive-side rekey refused because an initiation is in flight does not use up
@@ -1217,6 +1268,13 @@ pub(super) mod seam {
         for keypair in ep.peers.get_mut(&ID).unwrap().keypairs.all_mut() {
             keypair.send.backdate(by);
             keypair.recv.backdate(by);
+        }
+    }
+
+    /// The system slept for `by`: only the wall clock counted it.
+    pub(super) fn sleep(ep: &mut Endpoint, by: Duration) {
+        for keypair in ep.peers.get_mut(&ID).unwrap().keypairs.all_mut() {
+            keypair.sleep(by);
         }
     }
 
