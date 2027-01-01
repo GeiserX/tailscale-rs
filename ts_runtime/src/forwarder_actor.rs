@@ -31,7 +31,7 @@ pub struct ForwarderActor {
     joinset: JoinSet<()>,
     channel: Channel,
     /// Live handle to swap the forwarder's accept/dial route table at runtime (a
-    /// `set_advertise_routes`). New flows see the new set; in-flight flows keep their classification.
+    /// `set_advertise_routes`). Open flows that the new set does not cover end.
     route_updater: RouteUpdater,
 }
 
@@ -76,8 +76,8 @@ fn spawn_forwarder<D: RealDialer>(
         ping_reply_sender(replies),
     );
     // Grab the live route-update handle BEFORE `run()` consumes the forwarder, so the actor can
-    // push a new `RouteTable` (a runtime `set_advertise_routes`) onto the running forwarder. New
-    // flows pick up the change; in-flight flows keep their classification.
+    // push a new `RouteTable` (a runtime `set_advertise_routes`) onto the running forwarder. Open
+    // flows that it does not cover end.
     let route_updater = forwarder.route_updater();
     joinset.spawn(async move {
         if let Err(e) = forwarder.run().await {
@@ -435,8 +435,7 @@ impl ForwarderActor {
     }
 
     /// Replace the forwarder's accept/dial route table with `routes` (a runtime
-    /// `set_advertise_routes`). New flows are classified against the new set; in-flight flows keep
-    /// their existing classification. The local half of advertising routes — paired with the wire
+    /// `set_advertise_routes`). Open flows that it does not cover end. The local half of advertising routes — paired with the wire
     /// half (re-advertising `Hostinfo.RoutableIPs` to control) so the node both forwards and is
     /// granted exactly the prefixes it advertises.
     #[message]

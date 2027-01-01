@@ -2196,8 +2196,8 @@ impl Device {
     ///
     /// Duplicates and prefixes that are never forwarded are dropped, as for the configuration. This
     /// sets the explicit subnet prefixes only; it does not
-    /// affect the exit-node advertisement. Only NEW forwarded flows use the changed set;
-    /// in-flight flows keep their existing routing until they close.
+    /// affect the exit-node advertisement. Open forwarded flows that no advertised route covers any more
+    /// end at once, also while control cannot be reached. A TCP connection is reset.
     pub async fn set_advertise_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
         self.runtime
             .set_advertise_routes(routes)
@@ -2214,8 +2214,8 @@ impl Device {
     /// Composes with [`set_advertise_routes`](Device::set_advertise_routes): the explicit subnet
     /// routes and the exit-node advertisement are independent — toggling one preserves the other.
     /// Advertising an exit node only makes this node *eligible*; control + the peer still decide
-    /// whether to route through it. Only NEW forwarded flows see the change; in-flight flows keep
-    /// their routing.
+    /// whether to route through it. With `false`, the open flows of peers to the internet end at once,
+    /// also while control cannot be reached. A TCP connection is reset.
     pub async fn set_advertise_exit_node(&self, enable: bool) -> Result<(), Error> {
         self.runtime
             .set_advertise_exit_node(enable)

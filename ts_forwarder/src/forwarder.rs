@@ -237,8 +237,8 @@ impl<D: RealDialer> Forwarder<D> {
 
     /// A handle for updating the advertised route table while the forwarder runs.
     ///
-    /// In-flight flows keep the dialer they were already classified for; only new flows see the
-    /// updated routes.
+    /// An open flow ends when no advertised route covers its destination any more. A TCP connection is
+    /// reset.
     pub fn route_updater(&self) -> RouteUpdater {
         RouteUpdater {
             tx: self.routes_tx.clone(),
@@ -368,7 +368,7 @@ pub struct RouteUpdater {
 }
 
 impl RouteUpdater {
-    /// Replace the advertised route table seen by newly accepted flows.
+    /// Replace the advertised route table. Open flows that it does not cover end.
     pub fn update(&self, routes: RouteTable) {
         // Ignore send error: it only fails if all receivers are gone, i.e. the forwarder has
         // shut down, in which case there is nothing to update.

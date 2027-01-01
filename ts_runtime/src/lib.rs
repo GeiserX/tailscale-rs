@@ -2769,7 +2769,7 @@ impl Runtime {
     /// 1. **Wire** — re-advertise `Hostinfo.RoutableIPs` to control on the live map-poll connection
     ///    (so control grants the node the subnet-router role for exactly these prefixes).
     /// 2. **Local** — swap the forwarder's accept/dial route table (so the node actually forwards the
-    ///    prefixes it advertises). New flows see the new set; in-flight flows keep their routing.
+    ///    prefixes it advertises). Open flows that no route covers any more end.
     ///
     /// `routes` goes through [`ts_control::filter_advertise_routes`], which removes duplicates and the
     /// prefixes that the forwarder always refuses, so the wire
