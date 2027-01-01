@@ -735,7 +735,9 @@ impl Device {
     /// egresses, and recursive forwards delegate to the exit node when one is active. Which IPv6
     /// upstreams need `enable_ipv6` depends on the transport mode: see `docs/caveats.md`.
     ///
-    /// TUN transport mode has the same answers. The resolver of the host is never asked.
+    /// TUN transport mode has the same answers, with one exception. On a Linux host that cannot split
+    /// DNS, the node can ask the DNS servers of the host for a name outside the tailnet. See "TUN mode:
+    /// listeners of the program" in `docs/caveats.md`.
     pub async fn query_dns(&self, name: &str, qtype: u16) -> Result<DnsQueryResult, Error> {
         self.runtime
             .query_dns(name, qtype)
@@ -859,8 +861,9 @@ impl Device {
     /// `network` is one of `"tcp"`, `"tcp4"`, `"tcp6"`, `"udp"`, `"udp4"`, `"udp6"`; `addr` is a
     /// `host:port` string where `host` is a DNS name, an IPv4 literal, or a bracketed IPv6
     /// literal (`[2001:db8::1]:443`). Names try the netmap, then extra records and the tailnet's
-    /// DNS search and forwarding policy. The host resolver is never used. Returns a [`DialConn`]
-    /// whose arm matches the transport. Use [`Device::dial_tcp`] when you want the TCP stream directly.
+    /// DNS search and forwarding policy. These can lead to the DNS servers of the host only in TUN
+    /// mode on some Linux hosts (see [`Device::query_dns`]). Returns a [`DialConn`] whose arm matches
+    /// the transport. Use [`Device::dial_tcp`] when you want the TCP stream directly.
     ///
     /// Differences from Go (documented for parity): ports must be **numeric** (Go's `LookupPort`
     /// also resolves named ports like `"http"`; this fork avoids a services-file dependency), and

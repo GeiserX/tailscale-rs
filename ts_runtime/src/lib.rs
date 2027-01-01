@@ -1315,9 +1315,10 @@ impl Runtime {
     /// match exactly what a tailnet client observes. `qtype` is the raw RFC 1035 TYPE (`1`=A,
     /// `28`=AAAA, `12`=PTR, or any other).
     ///
-    /// The same holds in TUN transport mode (Go v1.106.0 `ipn/ipnlocal/local.go:989-1031`). The
-    /// resolver of the host is never asked. As in Go, the query counts as one over TCP, so the
-    /// answer has no UDP size limit.
+    /// The same holds in TUN transport mode (Go v1.106.0 `ipn/ipnlocal/local.go:989-1031`). There, on
+    /// a Linux host that cannot split DNS, the node can ask the DNS servers of the host for a name
+    /// outside the tailnet (see `docs/caveats.md`). As in Go, the query counts as one over TCP, so
+    /// the answer has no UDP size limit.
     ///
     /// Returns [`ErrorKind::ActorGone`] if the responder has shut down.
     pub async fn query_dns(
