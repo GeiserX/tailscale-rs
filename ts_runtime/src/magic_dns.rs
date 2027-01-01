@@ -58,9 +58,9 @@
 //! - Malformed query => dropped (no response).
 //! - A reply larger than the UDP payload size the query advertised — its EDNS(0) OPT record, or 512
 //!   bytes when it carried none or carried one this node will not act on (RFC 1035) — comes back
-//!   with the `TC` (truncated) bit set and its body intact, so the stub resolver knows to retry over
-//!   TCP ([`check_response_size_and_set_tc`]). This applies to forwarded replies, where the query is
-//!   relayed verbatim and so this is what catches an upstream that ignores the size its requestor
+//!   as a short reply with the `TC` (truncated) bit set and no records, so the stub resolver knows to
+//!   retry over TCP ([`check_response_size_and_set_tc`]). This applies to forwarded replies, where
+//!   the query is relayed verbatim and so this is what catches an upstream that ignores the size its requestor
 //!   asked for, and equally to answers this node composes itself. The retry that bit asks for is served
 //!   by the `dns_over_tcp` server (TUN mode), which reaches the same [`decide`] through
 //!   the same view — and which is never handed a `TC` bit for size, since a TCP client has no
@@ -152,9 +152,9 @@ const MAX_INFLIGHT_FORWARDS: usize = 512;
 /// an answer that came over the TCP hop and is going back to a TCP client never crossed a datagram
 /// and is not cut here (see [`cap_response`]). Every other combination is, because a UDP hop could
 /// not have delivered more than the receive ring anyway and a UDP client cannot be answered with
-/// more than one datagram. So an answer over 4095 bytes still reaches a UDP stub resolver as a
-/// `TC`-marked 4095 bytes — which is the retry RFC 1035 §4.2.1 asks it to make, and `dns_over_tcp`
-/// answers that retry whole.
+/// more than one datagram. So an answer over 4095 bytes reaches a UDP stub resolver marked `TC`:
+/// without records if it exceeds what the client advertised, else cut to 4095 bytes. Either way
+/// that is the retry RFC 1035 §4.2.1 asks it to make, and `dns_over_tcp` answers that retry whole.
 pub(crate) const MAX_UPSTREAM_RESPONSE: usize = 4095;
 
 /// The MagicDNS service IP. The netstack interface owns this address, so a `udp_bind` here
@@ -1517,7 +1517,7 @@ pub(crate) fn plan_question(
 
 /// Which transport the *client* we are answering reached us over.
 ///
-/// The only thing it changes is whether an answer may be marked `TC` for exceeding the
+/// The only thing it changes is whether an answer may be truncated for exceeding the
 /// UDP payload size the query advertised. That limit describes the **datagram** we would answer in
 /// (RFC 1035 §4.2.1, RFC 6891 §6.2.3); a client that reached us over TCP has no such bound
 /// (RFC 7766 §8), and marking its answer truncated sends a stub resolver that already retried over
@@ -1532,8 +1532,8 @@ pub(crate) enum ClientTransport {
     Udp,
     /// A TCP client: no datagram limit applies, so no `TC` bit is added for size.
     ///
-    /// Two things reach for it: `dns_over_tcp` (compiled with the `tun` feature — the application
-    /// netstack has no TCP listener on `100.100.100.100:53` yet), and the peerAPI DoH *server*,
+    /// Three things reach for it: `query_dns`, `dns_over_tcp` (compiled with the `tun` feature — the
+    /// application netstack has no TCP listener on `100.100.100.100:53` yet), and the peerAPI DoH *server*,
     /// which answers as `"tcp"` because the datagram budget belongs to the peer that asked, not to
     /// us (Go `Resolver.HandlePeerDNSQuery`, see `peerapi_doh::PEER_CLIENT_TRANSPORT`).
     Tcp,
@@ -1563,26 +1563,28 @@ pub(crate) fn forward_plan(
 /// Cap a DoH response for a UDP client so the netstack's 4096-byte UDP send buffer never drops it
 /// as `big_packet`, while leaving a TCP client's retry response intact.
 ///
-/// When a UDP response exceeds [`MAX_UPSTREAM_RESPONSE`] (4095 bytes), return
-/// [`truncated_response`] (header with `TC` set, zeroed answer/authority/additional counts, and
-/// the uncompressed question) rather than chopping raw bytes mid-record.
+/// When a UDP response exceeds the client's limit or [`MAX_UPSTREAM_RESPONSE`] (4095 bytes), return
+/// [`truncated_response`] rather than chopping raw bytes mid-record.
 pub(crate) fn cap_doh_response(query: &[u8], resp: Vec<u8>, client: ClientTransport) -> Vec<u8> {
+    let resp = check_response_size_and_set_tc(query, resp, client);
     if client == ClientTransport::Udp && resp.len() > MAX_UPSTREAM_RESPONSE {
-        return truncated_response(&resp);
+        // The client's limit is above 512 bytes, so the query carried EDNS.
+        return truncated_response(&resp, Some(MAX_UPSTREAM_RESPONSE));
     }
-    check_response_size_and_set_tc(query, resp, client)
+    resp
 }
 
-/// Cap a forwarded upstream response to a single UDP datagram ([`MAX_UPSTREAM_RESPONSE`]) before
-/// relaying it, then — for a [`ClientTransport::Udp`] client only — mark it truncated if it is
-/// bigger than what `query`'s sender said it can receive ([`check_response_size_and_set_tc`]).
+/// Truncate a forwarded upstream response for a [`ClientTransport::Udp`] client if it is bigger than
+/// what `query`'s sender said it can receive ([`check_response_size_and_set_tc`]), then cap it to a
+/// single UDP datagram ([`MAX_UPSTREAM_RESPONSE`]) before relaying it.
 ///
 /// The two checks **compose**; they are not alternatives. The [`MAX_UPSTREAM_RESPONSE`] cap is this
 /// forwarder's own relay bound: when the response is too large it is truncated mid-message, so we
 /// set the `TC` (truncation) flag in the DNS header (byte 2, bit `0x02`) telling the stub resolver
 /// to retry over TCP — relaying a chopped answer without `TC` would surface a
 /// malformed-but-"complete" message. That flag is only set when truncation actually occurs. The
-/// second check is the *client's* bound, and never chops the body.
+/// other check is the *client's* bound. It runs first, while the response's OPT record is still
+/// there to be kept.
 ///
 /// The cap runs *after* the whole message has been read (see [`MAX_UPSTREAM_RESPONSE`]), so it
 /// bounds what we relay, not what we allocate. The netstack's UDP receive ring (4096) is one byte
@@ -1604,10 +1606,11 @@ pub(crate) fn cap_doh_response(query: &[u8], resp: Vec<u8>, client: ClientTransp
 /// way back out.
 fn cap_response(
     query: &[u8],
-    mut resp: Vec<u8>,
+    resp: Vec<u8>,
     client: ClientTransport,
     via: UpstreamTransport,
 ) -> Vec<u8> {
+    let mut resp = check_response_size_and_set_tc(query, resp, client);
     let crosses_a_datagram = client == ClientTransport::Udp || via == UpstreamTransport::Udp;
     if crosses_a_datagram && resp.len() > MAX_UPSTREAM_RESPONSE {
         resp.truncate(MAX_UPSTREAM_RESPONSE);
@@ -1617,18 +1620,15 @@ fn cap_response(
             *flags_hi |= 0x02;
         }
     }
-    check_response_size_and_set_tc(query, resp, client)
+    resp
 }
 
 /// The RFC 1035 §4.2.1 maximum size of a DNS message carried over UDP by a requestor that did not
 /// advertise an EDNS(0) buffer size. Go's `defaultUDPSize` in `checkResponseSizeAndSetTC`
 /// (net/dns/resolver/forwarder.go @ 9ea7cba44591e0cd840c6c94d23274dd222059bf).
 ///
-/// It is **not** a floor under an advertised size. RFC 6891 §6.2.3 says a value below 512 "MUST be
-/// treated as equal to 512", but Go takes the advertised number verbatim (`maxSize = int(ednsSize)`)
-/// and only reaches for this constant when the request carries no usable OPT record at all. A stub
-/// that advertises 200 is told a 300-byte answer is truncated, and a Rust node on the same tailnet
-/// has to say the same thing.
+/// It is also the floor under an advertised size: "Values lower than 512 MUST be treated as equal to
+/// 512" (RFC 6891 §6.2.3).
 const NO_EDNS_UDP_LIMIT: usize = 512;
 
 /// The RR TYPE of an EDNS(0) OPT pseudo-record (RFC 6891 §6.1.2). In an OPT record the CLASS field
@@ -1639,13 +1639,14 @@ const OPT_RR_TYPE: u16 = 41;
 /// TYPE (2) + CLASS (2) + TTL (4) + RDLEN (2). Go's `optFixedBytes`.
 const OPT_FIXED_BYTES: usize = 11;
 
-/// Set the `TC` (truncated) bit on `resp` when it is larger than the UDP payload size the client's
-/// `query` advertised — the size in its EDNS(0) OPT record, or 512 bytes when it carries none
-/// (RFC 1035). The body is left **intact**: `TC` tells the stub resolver the answer may not fit the
-/// datagram it asked for, so it should retry over TCP; it is not a claim that we chopped anything.
+/// Replace `resp` by [`truncated_response`] when it is larger than the UDP payload size the client's
+/// `query` advertised ([`client_udp_limit`]), so that the stub resolver retries over TCP. Sent whole
+/// with only `TC` set, it could be dropped, or cut in the middle of a record on its way. The
+/// response's OPT record is kept if the query carried one (RFC 6891 §7).
 ///
 /// This is Go's `checkResponseSizeAndSetTC` (net/dns/resolver/forwarder.go @
-/// 9ea7cba44591e0cd840c6c94d23274dd222059bf), including its first statement — `if family != "udp"
+/// 581b1bda6c86899e123c5b5c2d244681e06baa9a on the main branch; v1.106.0 still sends the whole
+/// message with `TC` set), including its first statement — `if family != "udp"
 /// { return response }`. `client` is that `family`: it names the transport the client **we answer**
 /// used, never the hop we fetched the answer over. A [`ClientTransport::Tcp`] client has no
 /// datagram to overflow (RFC 7766 §8) and setting `TC` for it would only send its resolver into
@@ -1655,36 +1656,32 @@ const OPT_FIXED_BYTES: usize = 11;
 /// DoH forwards (via [`cap_response`] / `forward_doh`, Go's `forwarder.send`) **and** the answers
 /// this node builds itself (Go calls it in `Resolver.Query` right after `respond` succeeds). The
 /// local path is not exempt: like Go's `marshalResponse`, [`decide`] does not cap the answers it
-/// builds at 512 bytes, so a long name with a long zone's SOA, or a client that advertised a smaller
-/// buffer, is told to retry over TCP here.
+/// builds at 512 bytes, so a client that asks for a long name with a long zone's SOA is told to
+/// retry over TCP here.
 pub(crate) fn check_response_size_and_set_tc(
     query: &[u8],
-    mut resp: Vec<u8>,
+    resp: Vec<u8>,
     client: ClientTransport,
 ) -> Vec<u8> {
     if client == ClientTransport::Tcp {
         return resp;
     }
-    // The header is 12 bytes and the TC bit lives in the second flags byte (header byte 2); a
-    // response shorter than that is not something we can (or need to) mark. Re-setting a bit that
-    // is already set is a no-op, so upstream's `truncatedFlagSet` early return needs no analogue.
-    if resp.len() > client_udp_limit(query)
-        && let Some(flags_hi) = resp.get_mut(2)
-    {
-        *flags_hi |= 0x02;
+    let limit = client_udp_limit(query);
+    if resp.len() <= limit {
+        return resp;
     }
-    resp
+    // No OPT record so large that the relay cap would then cut it.
+    let opt_limit = limit.min(MAX_UPSTREAM_RESPONSE);
+    truncated_response(&resp, find_opt_record(query).map(|_| opt_limit))
 }
 
 /// A short form of `resp` for a UDP client it cannot reach whole: `resp`'s 12-byte header with the
 /// `TC` bit set and the answer, authority and additional counts zeroed, then `resp`'s first
-/// question. A stub resolver matches a reply to its query by ID and question, so it accepts this
-/// one and retries over TCP (RFC 1035 §4.2.1). Without a readable question, only the header is
-/// kept, with a question count of zero.
-///
-/// Used where a response is too large for the UDP packet that has to carry it, which
-/// [`check_response_size_and_set_tc`] cannot fix: it sets `TC` and leaves the body intact.
-pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
+/// question, and `resp`'s OPT record if the result then fits in `opt_limit` bytes. Pass `None` to
+/// leave the OPT record out, as for a query without EDNS. A stub resolver matches a reply to its
+/// query by ID and question, so it accepts this one and retries over TCP (RFC 1035 §4.2.1). Without
+/// a readable question, only the header is kept, with a question count of zero.
+pub(crate) fn truncated_response(resp: &[u8], opt_limit: Option<usize>) -> Vec<u8> {
     let mut out = vec![0u8; DNS_HEADER_LEN];
     let header_len = resp.len().min(DNS_HEADER_LEN);
     out[..header_len].copy_from_slice(&resp[..header_len]);
@@ -1697,15 +1694,52 @@ pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
         let encoded =
             ts_dns_wire::encode_query(0, &question.name, &question.qtype, question.qclass);
         out.extend_from_slice(&encoded[DNS_HEADER_LEN..]);
+        if let Some(limit) = opt_limit
+            && let Some(opt) = response_opt_record(resp)
+            && out.len() + opt.len() <= limit
+        {
+            out[10..12].copy_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(opt);
+        }
     }
     out
 }
 
-/// The largest UDP DNS response `query`'s sender is willing to receive: the EDNS(0) advertised size
-/// verbatim, or [`NO_EDNS_UDP_LIMIT`] when the query carries no valid OPT record. Go's
+/// The OPT record in the additional section of `resp`, options included, or `None` if it has none,
+/// or cannot be read up to there and through the options (Go's `findResponseOPT`).
+fn response_opt_record(resp: &[u8]) -> Option<&[u8]> {
+    let count = |at| Some(u16::from_be_bytes([*resp.get(at)?, *resp.get(at + 1)?]));
+    let mut pos = DNS_HEADER_LEN;
+    for _ in 0..count(4)? {
+        pos = after_dns_name(resp, pos)? + 4; // QTYPE and QCLASS
+    }
+    let before_additional = u32::from(count(6)?) + u32::from(count(8)?);
+    for i in 0..before_additional + u32::from(count(10)?) {
+        let start = pos;
+        let fixed = after_dns_name(resp, pos)?;
+        // TYPE (2), CLASS (2), TTL (4), RDLEN (2), then the RDATA.
+        pos = fixed + 10 + usize::from(count(fixed + 8)?);
+        let record = resp.get(start..pos)?;
+        // The NAME of an OPT record is the root, one zero byte (RFC 6891 §6.1.2).
+        if i >= before_additional && record[0] == 0 && count(fixed)? == OPT_RR_TYPE {
+            // Each option is a code (2), a length (2) and that many bytes.
+            let mut option = fixed + 10;
+            while option < pos {
+                option += 4 + usize::from(count(option + 2)?);
+            }
+            return (option == pos).then_some(record);
+        }
+    }
+    None
+}
+
+/// The largest UDP DNS response `query`'s sender is willing to receive: the EDNS(0) advertised size,
+/// but at least [`NO_EDNS_UDP_LIMIT`], which also applies without a valid OPT record. Go's
 /// `getEDNSBufferSize` plus the `hasEDNS` branch of `checkResponseSizeAndSetTC`.
 fn client_udp_limit(query: &[u8]) -> usize {
-    find_opt_record(query).map_or(NO_EDNS_UDP_LIMIT, usize::from)
+    find_opt_record(query).map_or(NO_EDNS_UDP_LIMIT, |size| {
+        usize::from(size).max(NO_EDNS_UDP_LIMIT)
+    })
 }
 
 /// Return the requestor's UDP payload size from `query`'s EDNS(0) OPT record, or [`None`] when the
@@ -1937,10 +1971,10 @@ const UDP_RACE_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// One place differs from Go, deliberately: Go does **not** re-ask a truncated answer over TCP for
 /// a UDP client (`firstUDP` returns it as it came "because the client can retry over TCP itself").
-/// Here it is re-asked for every client, as before, because two of this tree's UDP-labelled clients
-/// cannot make that retry: the application netstack serves `100.100.100.100:53` over UDP only (the
-/// `dns_over_tcp` responder is TUN-mode), and `query_dns` is a programmatic caller with no TCP path
-/// at all. Dropping the retry for them would turn names that resolve today into truncated answers.
+/// Here it is re-asked for every client, as before, because a client in the application netstack
+/// cannot make that retry: `100.100.100.100:53` is served over UDP only there (the `dns_over_tcp`
+/// responder is TUN-mode). Dropping the retry for it would turn names that resolve today into
+/// truncated answers.
 ///
 /// `retry` is [`DnsView::upstream_tcp_retry`], and [`TcpRetry::Disabled`] shuts the TCP hop out of
 /// the race entirely — no head-start timer, no fallback, no truncation retry — exactly as Go's
@@ -2409,7 +2443,7 @@ where
 /// at once.
 ///
 /// Every relayed answer goes through [`cap_response`], which caps it at [`MAX_UPSTREAM_RESPONSE`]
-/// unless it was TCP end to end, and — for a [`ClientTransport::Udp`] client — marks it truncated
+/// unless it was TCP end to end, and — for a [`ClientTransport::Udp`] client — truncates it
 /// when it exceeds what `query` advertised it can receive. That is why an [`UpstreamAnswer`] carries
 /// the hop it arrived over all the way to here: the walk never inspects it, it only hands it on. A
 /// relayed soft error does not: Go hands it back as it was read ([`relay_soft_error`]).
@@ -2527,10 +2561,8 @@ async fn serve(
             Some(Decision::Reply(resp)) => {
                 // Upstream runs the same size check on a locally-composed answer as on a forwarded
                 // one (Go `Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond`).
-                // A local answer is not capped (Go `marshalResponse`), so one larger than the
-                // client's limit goes out whole with `TC` set, as Go sends it. It stays below
-                // the overlay MTU: one question plus one answer or one SOA, names <= 255 bytes, so
-                // at most about 1,070 bytes.
+                // A local answer is not capped (Go `marshalResponse`), so this is what keeps it
+                // within the client's limit.
                 let resp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
                 if let Err(e) = socket.send_to(src, &resp).await {
                     tracing::warn!(error = %e, %src, "magic dns response send failed");
@@ -2643,8 +2675,7 @@ pub struct Query {
     pub name: String,
     /// The DNS query type (`1`=A, `28`=AAAA, `12`=PTR, or any other RFC 1035 TYPE).
     pub qtype: u16,
-    /// Whether UDP datagram size limits apply (`Udp` for `query_dns`, `Tcp` for truncation-aware
-    /// internal dial lookups).
+    /// Whether UDP datagram size limits apply. `query_dns` and the internal dial lookups use `Tcp`.
     pub(crate) transport: ClientTransport,
 }
 
@@ -3744,6 +3775,139 @@ mod tests {
         buf.extend_from_slice(&(option_data.len() as u16).to_be_bytes());
         buf.extend_from_slice(option_data);
         buf
+    }
+
+    /// Check that `got` is the minimal truncated form of `orig`: its header with `TC` set, its
+    /// question and, if `opt`, the OPT record of 11 bytes at its end (Go
+    /// `checkMinimalTruncatedResponse`).
+    #[track_caller]
+    fn assert_minimal_truncated(got: &[u8], orig: &[u8], opt: bool) {
+        let question_end = after_dns_name(orig, DNS_HEADER_LEN).unwrap() + 4;
+        let mut want = orig[..question_end].to_vec();
+        want[2] |= 0x02;
+        want[6..12].copy_from_slice(&[0, 0, 0, 0, 0, u8::from(opt)]);
+        if opt {
+            want.extend_from_slice(&orig[orig.len() - OPT_FIXED_BYTES..]);
+        }
+        assert_eq!(got, want);
+    }
+
+    /// A response to a DNSKEY query for `example.` with `n` records of `key_len` bytes each, then
+    /// an OPT record with the DO bit if `opt` (Go `makeDNSKEYResponse`).
+    fn dnskey_response(n: u8, key_len: u16, opt: bool) -> Vec<u8> {
+        let mut resp = build_query(0x1234, &["example"], 48, 1);
+        resp[2..4].copy_from_slice(&[0x81, 0xA0]); // QR, RD, RA and AD
+        resp[7] = n;
+        resp[11] = u8::from(opt);
+        for i in 0..n {
+            resp.extend_from_slice(b"\x07example\0\0\x30\0\x01\0\0\x0e\x10");
+            resp.extend_from_slice(&key_len.to_be_bytes());
+            resp.resize(resp.len() + usize::from(key_len), i);
+        }
+        if opt {
+            resp.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0x80, 0, 0, 0]); // 1232 bytes
+        }
+        resp
+    }
+
+    /// Go `TestCheckResponseSizeTruncates`, case for case.
+    #[test]
+    fn check_response_size_truncates() {
+        let plain = build_query(0x1234, &["example"], 48, 1);
+        let edns = |size| build_edns_query(0x1234, &["example"], 48, 1, size);
+        let udp = |query: &[u8], resp: &[u8]| {
+            check_response_size_and_set_tc(query, resp.to_vec(), ClientTransport::Udp)
+        };
+
+        // DNSSEC_DNSKEY_over_EDNS_1232
+        let big = dnskey_response(6, 200, true);
+        assert!(big.len() > 1232);
+        assert_minimal_truncated(&udp(&edns(1232), &big), &big, true);
+
+        // fits_EDNS_1232_unchanged
+        let fits = dnskey_response(4, 200, true);
+        assert!(fits.len() <= 1232);
+        assert_eq!(udp(&edns(1232), &fits), fits);
+
+        // no_EDNS_in_request_drops_OPT
+        let resp = dnskey_response(3, 200, true);
+        assert_minimal_truncated(&udp(&plain, &resp), &resp, false);
+
+        // EDNS_below_512_treated_as_512
+        let small = dnskey_response(2, 150, true);
+        assert!((101..=512).contains(&small.len()));
+        assert_eq!(udp(&edns(100), &small), small);
+
+        // TC_already_set_but_oversized
+        let mut marked = big.clone();
+        marked[2] |= 0x02;
+        assert_minimal_truncated(&udp(&edns(1232), &marked), &marked, true);
+
+        // cut_mid_record: the OPT record is out of reach.
+        let full = dnskey_response(8, 200, true);
+        let cut = &full[..full.len() - 50];
+        assert_minimal_truncated(&udp(&edns(1232), cut), &full, false);
+
+        // unparseable_question: the name is a compression pointer to itself.
+        let mut bad = big[..DNS_HEADER_LEN].to_vec();
+        bad.extend_from_slice(&[0xC0, 12]);
+        bad.resize(bad.len() + 600, 0);
+        let mut header = bad[..DNS_HEADER_LEN].to_vec();
+        header[2] |= 0x02;
+        header[4..].fill(0);
+        assert_eq!(udp(&plain, &bad), header);
+
+        // TCP_unchanged
+        let tcp = check_response_size_and_set_tc(&edns(1232), big.clone(), ClientTransport::Tcp);
+        assert_eq!(tcp, big);
+    }
+
+    /// The relay cap of 4095 bytes does not cost a UDP client the OPT record: not on an answer
+    /// fetched over TCP, and not on a DoH answer that the client's own limit would let through.
+    #[test]
+    fn a_forwarded_answer_over_the_relay_cap_keeps_its_opt_record() {
+        let big = dnskey_response(30, 200, true);
+        assert!(big.len() > MAX_UPSTREAM_RESPONSE);
+        let edns = |size| build_edns_query(0x1234, &["example"], 48, 1, size);
+
+        let (client, via) = (ClientTransport::Udp, UpstreamTransport::Tcp);
+        let out = cap_response(&edns(1232), big.clone(), client, via);
+        assert_minimal_truncated(&out, &big, true);
+        for size in [1232, u16::MAX] {
+            let out = cap_doh_response(&edns(size), big.clone(), client);
+            assert_minimal_truncated(&out, &big, true);
+        }
+    }
+
+    /// The OPT record is found behind other additional records and keeps its options. It is left
+    /// out if its options are malformed, or if the reply would not fit in the client's limit or the
+    /// relay cap with it.
+    #[test]
+    fn a_truncated_response_keeps_well_formed_opt_options_that_fit() {
+        // The client's limit, the length of the one option, the length it claims.
+        for (limit, len, claimed, kept) in [
+            (600, 200, 200, true),
+            (600, 200, 201, false),
+            (600, 600, 600, false),
+            (8192, 4050, 4050, true),
+            (8192, 4060, 4060, false),
+        ] {
+            let query = build_edns_query(0x1234, &["example"], 48, 1, limit);
+            let mut resp = dnskey_response(30, 200, false);
+            resp[11] = 2;
+            resp.extend_from_slice(&[0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 1, 0]); // a TXT record
+            let opt_at = resp.len();
+            resp.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0x80, 0]);
+            for field in [4 + len, 12, claimed] {
+                resp.extend_from_slice(&u16::to_be_bytes(field));
+            }
+            resp.resize(resp.len() + usize::from(len), 0xCC);
+            let (client, via) = (ClientTransport::Udp, UpstreamTransport::Tcp);
+            let out = cap_response(&query, resp.clone(), client, via);
+            assert_eq!(out[11], u8::from(kept), "{len} {claimed}");
+            let want: &[u8] = if kept { &resp[opt_at..] } else { &[] };
+            assert_eq!(&out[25..], want, "{len} {claimed}");
+        }
     }
 
     /// Parse a response header: returns `(id, rcode, ancount)`.
@@ -7231,7 +7395,7 @@ mod tests {
     /// `dns_over_tcp`, where it is served whole.
     #[test]
     fn a_tcp_fetched_answer_is_relayed_whole_to_a_tcp_client() {
-        let query = build_edns_query(0x405, &["big", "example", "com"], 16, 1, 4096);
+        let query = build_edns_query(0x405, &["big", "example", "com"], 16, 1, u16::MAX);
         let mut big = query.clone();
         big[2] |= 0x80; // QR = 1
         big.resize(MAX_UPSTREAM_RESPONSE + 5000, 0xAB);
@@ -7325,7 +7489,7 @@ mod tests {
             0,
             "a UDP client that advertised 512 bytes is told the 900-byte answer is truncated"
         );
-        assert_eq!(udp.len(), 900, "and the body is left intact either way");
+        assert_eq!(udp, truncated_response(&answer, None), "without records");
 
         let tcp = cap_response(&query, answer, ClientTransport::Tcp, UpstreamTransport::Udp);
         assert_eq!(
@@ -7361,7 +7525,7 @@ mod tests {
         // An oversize upstream answer is capped to a single datagram AND marked truncated (TC bit)
         // so the stub resolver retries over TCP rather than trusting a chopped message. The query
         // advertises a big EDNS buffer so only the relay cap can be what fires here.
-        let query = build_edns_query(0x300, &["example", "com"], 1, 1, 4096);
+        let query = build_edns_query(0x300, &["example", "com"], 1, 1, u16::MAX);
         let mut big = query.clone();
         big[2] |= 0x80; // make it a response (QR=1)
         big.resize(MAX_UPSTREAM_RESPONSE + 500, 0xAB);
@@ -7456,10 +7620,9 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_reply_over_512_sets_tc_for_a_plain_query() {
+    fn forwarded_reply_over_512_is_truncated_for_a_plain_query() {
         // A query with no EDNS OPT record is limited to 512 bytes (RFC 1035), so a 900-byte
-        // forwarded reply -- well under the 4095 relay cap, and therefore relayed with TC clear
-        // before this check existed -- must come back marked truncated, body intact.
+        // forwarded reply -- well under the 4095 relay cap -- must come back truncated.
         let query = build_query(0x400, &["example", "com"], 1, 1);
         let mut reply = query.clone();
         reply[2] |= 0x80; // QR=1
@@ -7472,17 +7635,7 @@ mod tests {
             UpstreamTransport::Udp,
         );
 
-        assert_ne!(
-            out[2] & 0x02,
-            0,
-            "a 900-byte reply to a non-EDNS query must have TC set"
-        );
-        assert_eq!(out.len(), 900, "the body is left intact, not chopped");
-        assert_eq!(
-            out[3..],
-            reply[3..],
-            "only the flags byte carrying TC may differ"
-        );
+        assert_minimal_truncated(&out, &reply, false);
     }
 
     #[test]
@@ -7518,11 +7671,9 @@ mod tests {
         let edns = build_edns_query(0x403, &["example", "com"], 1, 1, 1232);
         assert_eq!(client_udp_limit(&edns), 1232);
 
-        // A value below 512 is taken verbatim. RFC 6891 6.2.3 would floor it at 512, but Go does
-        // not (`maxSize = int(ednsSize)`), so a Rust node that did would leave `TC` clear where a
-        // Go node on the same tailnet sets it.
+        // A value below 512 is treated as 512 (RFC 6891 6.2.3).
         let tiny = build_edns_query(0x404, &["example", "com"], 1, 1, 64);
-        assert_eq!(client_udp_limit(&tiny), 64);
+        assert_eq!(client_udp_limit(&tiny), 512);
 
         // An OPT record that is not the last record in the message is not read at all: upstream
         // only ever looks at the final 11 bytes.
@@ -7579,53 +7730,6 @@ mod tests {
             out[2] & 0x02,
             0,
             "an OPT record with options is no EDNS at all upstream: the 512-byte limit applies"
-        );
-        assert_eq!(out.len(), 900, "the body is left intact, not chopped");
-    }
-
-    /// An advertised size below 512 is honoured as-is. Go floors nothing: `maxSize = int(ednsSize)`
-    /// whenever an OPT record is present, and only a request with no OPT record falls back to 512.
-    #[test]
-    fn an_advertised_size_below_512_is_not_floored() {
-        let query = build_edns_query(0x40C, &["example", "com"], 1, 1, 200);
-        let mut reply = query.clone();
-        reply[2] |= 0x80; // QR=1
-        reply.resize(300, 0xAB);
-
-        let out = cap_response(&query, reply, ClientTransport::Udp, UpstreamTransport::Udp);
-        assert_ne!(
-            out[2] & 0x02,
-            0,
-            "300 bytes overflows the 200 the client asked for, so TC is set"
-        );
-        assert_eq!(out.len(), 300, "the body is left intact, not chopped");
-    }
-
-    /// Upstream runs the size check on answers the resolver builds itself, not only on forwarded
-    /// ones (`Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond` succeeds), so a
-    /// client that advertised less than the answer's size is owed `TC`.
-    #[test]
-    fn an_authoritative_answer_over_the_advertised_size_is_marked() {
-        let view = view_with_peer();
-        let buf = build_edns_query(0x40D, &["host", "user", "ts", "net"], 1, 1, 20);
-
-        let resp = answer(&view, &buf).expect("answers");
-        assert!(
-            resp.len() > 20,
-            "the fixture only works if the answer overflows the advertised 20 bytes"
-        );
-
-        let marked = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
-        assert_ne!(
-            marked[2] & 0x02,
-            0,
-            "an answer we composed ourselves can still overflow a small advertised buffer"
-        );
-        assert_eq!(marked.len(), resp.len(), "the body is left intact");
-        assert_eq!(
-            marked[3..],
-            resp[3..],
-            "only the flags byte carrying TC may differ"
         );
     }
 
@@ -8103,8 +8207,7 @@ mod tests {
 
     /// An authoritative negative answer with its SOA attached must still fit the classic 512-byte
     /// UDP limit, so the client-limit check leaves TC clear on it for a client that advertised no
-    /// EDNS buffer. (A client that advertises *less* than 512 is a different case and is marked —
-    /// see `an_authoritative_answer_over_the_advertised_size_is_marked`.)
+    /// EDNS buffer.
     #[test]
     fn nxdomain_with_soa_stays_within_the_client_udp_limit() {
         let view = view_with_peer();
@@ -8126,8 +8229,8 @@ mod tests {
 
     /// When the zone is so long that the NXDOMAIN + SOA exceeds 512 bytes, `decide` keeps the SOA
     /// (Go v1.106.0 `marshalResponse` does not truncate local answers at 512 bytes). A TCP client
-    /// receives the full reply with TC clear, while a UDP client without EDNS gets TC set by
-    /// `check_response_size_and_set_tc` so it retries over TCP.
+    /// receives the full reply with TC clear, while a UDP client without EDNS gets a truncated one
+    /// from `check_response_size_and_set_tc` so it retries over TCP.
     #[test]
     fn an_soa_over_512_is_kept_for_tcp_and_marked_tc_for_udp() {
         let long = "a".repeat(63);
@@ -8151,12 +8254,8 @@ mod tests {
             0,
             "TCP client gets full NXDOMAIN+SOA with TC clear"
         );
-        let udp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
-        assert_ne!(
-            u16::from_be_bytes([udp[2], udp[3]]) & 0x0200,
-            0,
-            "UDP client without EDNS gets TC set to retry over TCP"
-        );
+        let udp = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
+        assert_minimal_truncated(&udp, &resp, false);
     }
 
     /// The zone is the *longest* authoritative suffix containing the name, so a name under a
@@ -8455,7 +8554,7 @@ mod tests {
             b'm', 0,
         ]);
 
-        let trunc = truncated_response(&resp);
+        let trunc = truncated_response(&resp, None);
         assert_eq!(
             u16::from_be_bytes([trunc[4], trunc[5]]),
             1,

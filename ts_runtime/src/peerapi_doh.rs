@@ -150,8 +150,8 @@ const MAX_CLIENT_RESPONSE: usize = u16::MAX as usize;
 /// the encrypted WireGuard tunnel to the peer ([`OverlayDialer`]), and only while `plan` still names
 /// this exit node.
 ///
-/// When the delegated answer is relayed back to a **UDP** stub resolver it is marked truncated if
-/// it exceeds the buffer size `query` advertised (see [`check_response_size_and_set_tc`]), exactly
+/// When the delegated answer is relayed back to a **UDP** stub resolver it is truncated if it
+/// exceeds the buffer size `query` advertised (see [`check_response_size_and_set_tc`]), exactly
 /// as on the plain UDP forward. The DoH transport itself has no such limit; the limit belongs to the
 /// client we answer, not to the hop we fetched over — which is why `client` selects it, and why a
 /// [`ClientTransport::Tcp`] client (RFC 7766 §8: no message-size bound) is never marked. Upstream
