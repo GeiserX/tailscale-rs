@@ -766,9 +766,10 @@ impl Device {
     /// with IPv6 fallback when `enable_ipv6` is set). The host may be an IP literal (parsed
     /// directly, unmapping IPv4-mapped IPv6 `::ffff:a.b.c.d`) or a name resolved through the netmap
     /// and tailnet DNS. Unspecified remotes (`0.0.0.0`/`[::]`) and port `0` are rejected at dial time.
-    /// Shared by [`Device::dial`], [`Device::dial_tcp`], and [`Device::dial_udp`]. A `…6` network,
-    /// or any v6 destination, requires `Config::enable_ipv6` and otherwise returns
-    /// [`InternalErrorKind::BadRequest`] (a clean typed error rather than a downstream actor error).
+    /// Shared by [`Device::resolve_dial`], [`Device::dial`], [`Device::dial_tcp`], and
+    /// [`Device::dial_udp`]. A `…6` network, or any v6 destination, requires `Config::enable_ipv6`
+    /// and otherwise returns [`InternalErrorKind::BadRequest`] (a clean typed error rather than a
+    /// downstream actor error).
     async fn resolve_dial_addr(
         &self,
         network: dial::Network,
@@ -801,8 +802,8 @@ impl Device {
                     &cfg,
                     me.tailnet.as_deref(),
                     async |name, qtype| {
-                        let res = self.runtime.query_dns_tcp(name, qtype).await?;
-                        if let Some(ip) = res.first_address(name, qtype) {
+                        let res = self.runtime.query_dns_tcp(&name, qtype).await?;
+                        if let Some(ip) = res.first_address(&name, qtype) {
                             Ok(dial::DnsLookupOutcome::Address(ip))
                         } else if res.kept_local() {
                             Ok(dial::DnsLookupOutcome::LocalNoForward)
@@ -833,6 +834,23 @@ impl Device {
             .until_stop(async { Ok(self.channel.udp_bind((local_ip, 0).into()).await?) })
             .await?;
         Ok(ConnectedUdpSocket::new(sock, remote))
+    }
+
+    /// Look up the address that [`Device::dial`] would connect to, without a connect.
+    ///
+    /// `network` and `addr` are as for [`Device::dial`], and the same rules choose the address. Use
+    /// it to check an address before the connect, for example to refuse some of them. Then connect
+    /// to the returned address: a second lookup of the name can give another one.
+    ///
+    /// It does not check that this node can reach the address, or that somebody answers there.
+    ///
+    /// # Errors
+    /// [`InternalErrorKind::BadRequest`] for an unsupported `network`, a malformed/portless `addr`,
+    /// an unspecified remote or port `0`, an unresolvable name, or a v6 destination while IPv6 is
+    /// disabled; otherwise the error of the lookup.
+    pub async fn resolve_dial(&self, network: &str, addr: &str) -> Result<SocketAddr, Error> {
+        self.resolve_dial_addr(dial::parse_network(network)?, addr)
+            .await
     }
 
     /// Connect to a tailnet address over TCP or UDP, the Rust analog of Go
@@ -4050,6 +4068,20 @@ mod tests {
         })
         .await;
         assert_eq!(picked, Ok(Some(rec_v6)));
+    }
+
+    /// A program can dial inside `tokio::spawn`, which needs a future that is `Send`. The compiler
+    /// checks this: with a future that is not `Send`, the function does not build.
+    #[test]
+    fn dial_futures_are_send() {
+        fn send(_: impl Send) {}
+        fn check(dev: &Device, addr: &str) {
+            send(dev.dial("tcp", addr));
+            send(dev.dial_tcp(addr));
+            send(dev.dial_udp(addr));
+            send(dev.resolve_dial("tcp", addr));
+        }
+        let _ = check;
     }
 
     #[tokio::test]

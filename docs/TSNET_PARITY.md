@@ -114,7 +114,7 @@ protocol (e.g. `Listen` → `tcp_listen` + `listen_packet`).
 
 | Go method (tsnet.go) | Rust equivalent (`src/lib.rs` unless noted) | Verdict | Notes |
 |---|---|---|---|
-| `Dial(ctx, network, address)` :356 | `dial(network, addr) -> DialConn` :610; also `dial_tcp` :641, `dial_udp` :667, `connect_by_name` :547, `tcp_connect` :739 | **PRESENT** | Rust offers typed variants + `connect_by_name` (MagicDNS) as a superset. |
+| `Dial(ctx, network, address)` :356 | `dial(network, addr) -> DialConn` :610; also `dial_tcp` :641, `dial_udp` :667, `connect_by_name` :547, `tcp_connect` :739, `resolve_dial` | **PRESENT** | Rust offers typed variants + `connect_by_name` (MagicDNS) as a superset. `resolve_dial` gives the address without a connect. |
 | `HTTPClient()` :399 | `http_connector() -> TailnetConnector` :838 (`src/http.rs`) | **PRESENT** | Hyper connector, feature-gated `hyper`. Same "HTTP over the tailnet" role. |
 | `LocalClient() (*local.Client, …)` :411 | `tsnet::Server::local_client()` (`src/tsnet.rs:945`); on `Device`, methods directly | **PRESENT** (facade) | See §5.5b and §4. |
 | `Loopback() (addr, proxyCred, localAPICred, …)` :445 | `loopback() -> (SocketAddr, String, LoopbackHandle)` :772 (`src/loopback.rs`); the facade's `Loopback` carries both credentials (`src/tsnet.rs:469`) | **PARTIAL** | `Device`: one cred, SOCKS5-only. Facade: two creds, LocalAPI answers status only. See §5.1. |

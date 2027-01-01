@@ -30,6 +30,8 @@ async fn a_node_reaches_its_own_listeners() {
         let by_address = SocketAddr::new(own, 80).to_string();
         for addr in [by_address.as_str(), "node:80"] {
             let network = format!("tcp{family}");
+            let found = node.resolve_dial(&network, addr).await;
+            assert_eq!(found, Ok(SocketAddr::new(own, 80)));
             let (client, server) = within("the connection", async {
                 tokio::join!(node.dial(&network, addr), listener.accept())
             })
