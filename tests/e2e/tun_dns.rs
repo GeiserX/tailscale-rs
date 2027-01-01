@@ -18,6 +18,7 @@ use ts_test_util::{in_new_netns, sh};
 use crate::{
     nodes::{Net, round_trip, sees_peer},
     tun::{NAME, prints, tun_config},
+    tun_peerapi::{PEERAPI, until_address},
     within,
 };
 
@@ -242,18 +243,36 @@ async fn root_a_tun_device_sets_dns_without_systemd_resolved() {
     serve_on_host((Ipv4Addr::new(127, 0, 0, 3), 53).into(), FROM_DHCP).await;
 
     let net = Net::start().await;
-    let peer = net.join("peer").await;
+    let peer = Arc::new(net.join("peer").await);
     let peer_v4 = peer.ipv4_addr().await.unwrap().to_string();
-    let tun = net.join_with(tun_config(&net)).await;
+    let config = Config {
+        peerapi_port: Some(PEERAPI),
+        advertise_exit_node: true,
+        forward_exit_egress: true,
+        ..tun_config(&net)
+    };
+    let tun = net.join_with(config).await;
+    let ip = tun.ipv4_addr().await.unwrap().into();
+    sees_peer(&peer, |p| p.display_name.starts_with("tun")).await;
     let looks_up = |name: &str| format!("getent ahostsv4 {name}");
     prints(&looks_up("peer.example.ts.net"), &peer_v4).await;
     prints(&looks_up("a.example.org"), &FROM_HOST.to_string()).await;
     assert!(read().contains("nameserver 100.100.100.100\n"));
+    // An exit node asks the same server for its peers, and not itself.
+    until_address(&peer, ip, "b.example.org", FROM_HOST).await;
 
     let from_dhcp = "nameserver 127.0.0.3\n";
     std::fs::write(RESOLV_CONF, from_dhcp).unwrap();
     prints(&looks_up("peer.example.ts.net"), &peer_v4).await;
     prints(&looks_up("a.example.org"), &FROM_DHCP.to_string()).await;
+    until_address(&peer, ip, "b.example.org", FROM_DHCP).await;
+    // Also when the tailnet has a server for the programs of the host.
+    let of_tailnet = IpAddr::from(peer.ipv4_addr().await.unwrap());
+    serve_on_tailnet(&peer, of_tailnet, FROM_PEER).await;
+    net.control
+        .set_dns(json!({ "Resolvers": [{ "Addr": of_tailnet.to_string() }] }));
+    prints(&looks_up("c.example.org"), &FROM_PEER.to_string()).await;
+    until_address(&peer, ip, "d.example.org", FROM_DHCP).await;
     prints(
         &format!("cat {RESOLV_CONF}"),
         "nameserver 100.100.100.100\n",

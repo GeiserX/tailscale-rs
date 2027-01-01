@@ -402,6 +402,7 @@ impl HostGuard {
                 // Not before: until its own settings are back, the host asks MagicDNS for all names. Go
                 // forgets them first (v1.106.8 `net/dns/manager.go`, `setLocked`).
                 self.set_base_resolvers(Vec::new());
+                self.set_hidden_resolver(None);
             }
             Ok(())
         });
@@ -444,10 +445,21 @@ impl HostGuard {
         let unreadable =
             |e| format!("Tailscale failed to fetch the DNS configuration of your device: {e}");
         let mut base = Vec::new();
-        if !config.match_domains.iter().any(|d| d == primary)
-            && !self.host.splits_dns(&config.if_name).map_err(unreadable)?
-        {
-            let host = self.host.base_dns(&config.if_name).map_err(unreadable)?;
+        let has_primary = config.match_domains.iter().any(|d| d == primary);
+        let host = match self.host.splits_dns(&config.if_name) {
+            Ok(true) => None,
+            Ok(false) => Some(self.host.base_dns(&config.if_name)),
+            Err(e) => Some(Err(e)),
+        };
+        // An exit node asks it for its peers. Without it, the resolvers of the tailnet answer them.
+        let hidden = match &host {
+            Some(Ok(host)) => host.nameservers.first().copied(),
+            _ => None,
+        };
+        // Also without a server for MagicDNS below: the one from before may be gone.
+        self.set_hidden_resolver(hidden);
+        if let Some(host) = host.filter(|_| !has_primary) {
+            let host = host.map_err(unreadable)?;
             if host.nameservers.is_empty() {
                 return Err(
                     "Your device has no system DNS servers for Tailscale to forward queries to, so \
@@ -479,6 +491,18 @@ impl HostGuard {
             let changed = view.base_resolvers != base;
             if changed {
                 Arc::make_mut(view).base_resolvers = base;
+            }
+            changed
+        });
+    }
+
+    /// The resolver of the host that an exit node asks for its peers while its file names this node.
+    fn set_hidden_resolver(&self, hidden: Option<std::net::IpAddr>) {
+        let hidden = hidden.map(|ip| SocketAddr::new(ip, MAGIC_DNS_PORT));
+        self.dns_view.send_if_modified(|view| {
+            let changed = view.hidden_host_resolver != hidden;
+            if changed {
+                Arc::make_mut(view).hidden_host_resolver = hidden;
             }
             changed
         });
@@ -8760,7 +8784,11 @@ pub(crate) mod tests {
                 assert_eq!(base().await, ["192.0.2.54:53"]);
             }
 
-            // The host asks MagicDNS until its own settings are back.
+            // The host asks MagicDNS until its own settings are back, and so its file still names this node.
+            let hidden = async || {
+                let view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+                view.hidden_host_resolver.map(|server| server.to_string())
+            };
             (log.lock().unwrap().dns_results).push_back(Err("read-only".into()));
             let off = DnsConfig::default();
             actor.ask(state_update(None, Some(off))).await.unwrap();
@@ -8774,9 +8802,11 @@ pub(crate) mod tests {
             );
             assert!(warning().unwrap().contains("read-only"));
             assert_eq!(base().await, ["192.0.2.54:53"]);
+            assert_eq!(hidden().await.as_deref(), Some("192.0.2.54:53"));
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert_eq!(warning(), None);
             assert!(base().await.is_empty());
+            assert_eq!(hidden().await, None);
 
             // The tailnet has a resolver for all names, but this node has no route to it.
             let mut dns = dns_cfg(&["tailnet.ts.net"]);
@@ -8803,6 +8833,55 @@ pub(crate) mod tests {
             assert!(base().await.is_empty());
             let applied = log.lock().unwrap().dns_calls.last().unwrap().clone();
             assert_eq!(applied.search_domains, ["tailnet.ts.net"]);
+
+            // An exit node still asks the one of the host for its peers, and follows a change. One that it
+            // cannot read takes no DNS away.
+            assert_eq!(hidden().await.as_deref(), Some("192.0.2.54:53"));
+            let change = |to| {
+                let mut log = log.lock().unwrap();
+                log.dns_overwritten = true;
+                log.base_dns = Some(to);
+            };
+            change(Ok(ts_host_net::BaseDns {
+                nameservers: vec!["192.0.2.55".parse().unwrap()],
+                search_domains: Vec::new(),
+            }));
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert_eq!(hidden().await.as_deref(), Some("192.0.2.55:53"));
+            change(Err("no such file".into()));
+            let before = calls();
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert_eq!(hidden().await, None);
+            assert_eq!(calls(), before + 1);
+            assert_eq!(warning(), None);
+
+            // It stays when the settings fail, as the file can still name this node. One from before does
+            // not stay when there is none for MagicDNS.
+            let one = || {
+                Ok(ts_host_net::BaseDns {
+                    nameservers: vec!["192.0.2.56".parse().unwrap()],
+                    search_domains: Vec::new(),
+                })
+            };
+            change(one());
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert_eq!(hidden().await.as_deref(), Some("192.0.2.56:53"));
+            (log.lock().unwrap().dns_results).push_back(Err("read-only".into()));
+            change(one());
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert!(warning().unwrap().contains("read-only"));
+            assert_eq!(hidden().await.as_deref(), Some("192.0.2.56:53"));
+            for gone in [Err("no such file".into()), Ok(Default::default())] {
+                let dns = dns_cfg(&["tailnet.ts.net"]);
+                log.lock().unwrap().base_dns = Some(one());
+                actor.ask(state_update(None, Some(dns))).await.unwrap();
+                actor.ask(super::super::CheckDns).await.unwrap();
+                assert_eq!(hidden().await.as_deref(), Some("192.0.2.56:53"));
+                change(gone);
+                actor.ask(super::super::CheckDns).await.unwrap();
+                assert!(warning().is_some());
+                assert_eq!(hidden().await, None);
+            }
         }
 
         /// The retry after a refused address brings the IPv6 nameserver along.

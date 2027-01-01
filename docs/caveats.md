@@ -186,9 +186,20 @@ know itself to that server, as a Go exit node does with the DNS server of its ho
 for which the tailnet sets another DNS server (split DNS). So the server sees these private names, and they
 resolve only if it knows them.
 
-Without `exit_node_dns`, an App Connector uses the DNS server of its host in the same way. Any other exit
-node uses the DNS servers of the tailnet. If it can reach no default one of them, it can use the DNS servers
-of its host for the other names. That is so only in TUN mode on a Linux host that cannot split DNS.
+Without `exit_node_dns`, an exit node and an App Connector use the DNS server of their host in the same way.
+It is the first one in `/etc/resolv.conf`. The node checks that file for a change at each question. In TUN
+mode on a Linux host that cannot split DNS, the node puts its own address into that file. It then uses the
+server that was there before, and never asks itself. If it finds no server of the host, it uses the DNS
+servers of the tailnet. Without these the question fails. Windows has no such file, so set `exit_node_dns`
+there.
+
+- **A DNS program that takes its own servers from `/etc/resolv.conf` can make a loop.** This needs a host
+  that cannot split DNS and a program on `127.0.0.1` that was the server of the host. When the node puts its
+  own address into the file, that program asks the node, and the node asks the program. Names outside the
+  tailnet then fail, for the host and for peers. A Go node does the same. Name the servers in the settings of
+  that program instead.
+- **In netstack mode, the tailnet address of the node itself is no DNS server.** The host cannot reach a
+  server at that address. In TUN mode it can.
 
 With `exit_proxy`, the node does not use `exit_node_dns` or the DNS servers of its host for these
 questions, because they would show the address that the proxy hides.

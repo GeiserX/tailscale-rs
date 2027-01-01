@@ -34,9 +34,8 @@
 //! tailnet-reverse queries upstream and leak the probed IP. A faithful narrowing must therefore
 //! forward only the *peer-name / ExtraRecord* authoritative cases while keeping the tailnet-reverse
 //! NXDOMAIN guards — tracked as a follow-up, not the blanket change. The forward *target* does follow
-//! Go once the exit host's resolver is known ([`Env::exit_host_resolver`][crate::env::Env::exit_host_resolver]):
-//! every name we forward goes to it, split-DNS names included. Without one, this path forwards to the
-//! tailnet's configured resolvers over the overlay.
+//! Go: every name we forward goes to the resolver of this host ([`PeerDnsResolver`]), split-DNS names
+//! included. Without one, this path forwards to the tailnet's configured resolvers over the overlay.
 //!
 //! ## Which peers we answer at all
 //!
@@ -60,8 +59,8 @@
 //!   `forward_exit_egress == false`)
 //!   never resolves a peer's public name through its real host resolver, so the cloud host's real
 //!   IP can't leak. A residential node that sets `forward_exit_egress = true` opts into serving
-//!   recursion. That recursion goes to the exit host's own resolver over a host socket when one is
-//!   configured and no exit proxy is (the same egress the node's exit traffic takes), and otherwise
+//!   recursion. That recursion goes to the exit host's own resolver over a host socket when it has one
+//!   and no exit proxy is set (the same egress the node's exit traffic takes), and otherwise
 //!   to the tailnet's resolvers (same as MagicDNS). With an exit proxy, those that are asked over HTTPS
 //!   and have no route in the tailnet are reached through it ([`DnsView::for_peers`]).
 //!
@@ -391,7 +390,7 @@ pub(crate) async fn handle_conn(
     // Sample the host resolver per request (after headers/body arrive and right before resolving),
     // so that a change takes effect for requests sent on already-accepted connections.
     let exit_proxy = host_resolver.exit_proxy.as_ref();
-    let host_resolver = host_resolver.current();
+    let host_resolver = host_resolver.current(view.hidden_host_resolver);
     let asked = query.clone();
     let view = view.for_peers(exit_proxy);
     let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
@@ -407,16 +406,56 @@ pub(crate) async fn handle_conn(
     write_dns_response(&mut stream, &response, extra_headers).await
 }
 
-/// Where Go's `stubResolverForOS` reads the resolver of the host.
-pub(crate) const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// Where Go's `stubResolverForOS` reads the resolver of the host. No unit test asks the one of the
+/// machine it runs on.
+pub(crate) const RESOLV_CONF: &str = if cfg!(test) {
+    "/nonexistent/resolv.conf"
+} else {
+    "/etc/resolv.conf"
+};
 
-/// The host resolver for peerAPI DoH, read again for each query.
+/// The `resolv.conf` of the host. It is read again only when its time or its size changed, as in Go
+/// (v1.106.8 `net/dns/resolver/tsdns.go:722-754`, `stubResolverForOS`).
+struct SystemFile {
+    path: std::path::PathBuf,
+    /// Only a server is kept: a file that names none can be one that is being written just now.
+    last: std::sync::Mutex<Option<(std::time::SystemTime, u64, SocketAddr)>>,
+}
+
+impl SystemFile {
+    /// No such file needs more. The rest of a longer one does not count.
+    const MAX_LEN: u64 = 64 * 1024;
+
+    /// The first server that it names.
+    fn nameserver(&self) -> Option<SocketAddr> {
+        use std::io::Read;
+        let version = |m: std::fs::Metadata| Some((m.modified().ok()?, m.len()));
+        let meta = std::fs::metadata(&self.path).ok().filter(|m| m.is_file())?;
+        let now = version(meta)?;
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, size, server)) = *last
+            && (at, size) == now
+        {
+            return Some(server);
+        }
+        let mut contents = Vec::new();
+        let file = std::fs::File::open(&self.path).ok()?;
+        // Another file can have taken its place since.
+        let (time, len) = version(file.metadata().ok()?)?;
+        file.take(Self::MAX_LEN).read_to_end(&mut contents).ok()?;
+        let server = parse_resolv_conf_nameserver(&String::from_utf8_lossy(&contents));
+        *last = server.map(|server| (time, len, server));
+        server
+    }
+}
+
+/// The host resolver for peerAPI DoH, looked up for each query.
 #[derive(Clone)]
 pub(crate) struct PeerDnsResolver {
     /// The live [`Config::exit_node_dns`](ts_control::Config::exit_node_dns).
     explicit: watch::Receiver<Option<SocketAddr>>,
     /// The `resolv.conf` to use while `explicit` is unset.
-    system: Option<Arc<std::path::Path>>,
+    system: Option<Arc<SystemFile>>,
     /// The way out for the questions of peers, in place of the sockets of the host.
     exit_proxy: Option<Arc<ts_forwarder::ProxyExitDialer>>,
 }
@@ -438,7 +477,10 @@ impl PeerDnsResolver {
     ) -> Self {
         Self {
             explicit,
-            system: Some(resolv_conf.into()),
+            system: Some(Arc::new(SystemFile {
+                path: resolv_conf,
+                last: Default::default(),
+            })),
             exit_proxy: None,
         }
     }
@@ -451,35 +493,44 @@ impl PeerDnsResolver {
 
     #[cfg(test)]
     pub(crate) fn system_file(&self) -> Option<&std::path::Path> {
-        self.system.as_deref()
+        self.system.as_deref().map(|file| file.path.as_path())
     }
 
-    /// The resolver to use now. `None` leaves the query to the tailnet's resolvers.
-    pub(crate) fn current(&self) -> Option<SocketAddr> {
+    /// The resolver to use now. `None` leaves the query to the tailnet's resolvers. `hidden` is the
+    /// resolver that the file of the host named before this node changed it. It counts only while the file
+    /// names this node: the question would come back.
+    pub(crate) fn current(&self, hidden: Option<SocketAddr>) -> Option<SocketAddr> {
         if self.exit_proxy.is_some() {
             return None;
         }
         let explicit = *self.explicit.borrow();
         explicit.or_else(|| {
-            let contents = std::fs::read_to_string(self.system.as_deref()?).ok()?;
-            parse_resolv_conf_nameserver(&contents)
+            let server = self.system.as_deref()?.nameserver()?;
+            if is_this_node(server.ip()) {
+                hidden
+            } else {
+                Some(server)
+            }
         })
     }
 }
 
 /// The first nameserver in the contents of a `resolv.conf`, as Go picks it (v1.106.0
-/// `net/dns/resolver/tsdns.go:533-553`, `723-755`). `None` when that is the MagicDNS address: the
-/// query would come back to this node, so the tailnet's resolvers take it.
+/// `net/dns/resolver/tsdns.go:533-553`, `723-755`).
 fn parse_resolv_conf_nameserver(contents: &str) -> Option<SocketAddr> {
-    let ip = contents.lines().find_map(|line| {
+    contents.lines().find_map(|line| {
         let line = line.split(['#', ';']).next()?;
         let mut words = line.split_whitespace();
         (words.next() == Some("nameserver")).then_some(())?;
-        words.next()?.parse::<std::net::IpAddr>().ok()
-    })?;
+        let ip = words.next()?.parse().ok()?;
+        Some(SocketAddr::new(ip, 53))
+    })
+}
+
+/// Whether `ip` is the address of MagicDNS, where this node itself answers.
+fn is_this_node(ip: std::net::IpAddr) -> bool {
     let magic_dns = ["100.100.100.100", "fd7a:115c:a1e0::53"];
-    let is_magic_dns = magic_dns.iter().any(|m| m.parse() == Ok(ip));
-    (!is_magic_dns).then(|| SocketAddr::new(ip, 53))
+    magic_dns.iter().any(|m| m.parse() == Ok(ip))
 }
 
 /// Go `packet.TCPSyn`: the SYN bit of a TCP flags byte. `CheckTCP` builds its probe packet with
@@ -585,7 +636,8 @@ pub(crate) fn dns_source_allowed(
 /// - Authoritative answer => returned as-is from [`decide_for_peer`].
 /// - Any query to a node that is neither an exit node nor an App Connector => `403`, before all of these
 ///   (fail-closed, no leak).
-/// - Recursive forward => forwarded over the overlay via [`forward_query`].
+/// - Recursive forward => asked at the `host_resolver` over a socket of the host, if there is one.
+///   Otherwise forwarded over the overlay via [`forward_query`].
 ///
 /// A forwarded answer is **never** marked `TC` for size on this path. We are the DoH *server*, and
 /// the peer that POSTed the query is the one holding the datagram budget: it runs its own
@@ -603,7 +655,7 @@ async fn resolve(
 ) -> Vec<u8> {
     match server_decide(plan.view(), query, forward_exit_egress, host_resolver) {
         ServerDecision::Reply(resp) => resp,
-        // Go's exit-node DNS forwards to the exit host's own (OS) resolver; with one configured,
+        // Go's exit-node DNS forwards to the exit host's own (OS) resolver; when there is one,
         // `server_decide` made it the only upstream, and we ask it over an ordinary host socket. The
         // egress gate there already applied.
         ServerDecision::Forward {
@@ -2165,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn resolv_conf_gives_its_first_nameserver_unless_it_is_magic_dns() {
+    fn resolv_conf_gives_its_first_nameserver() {
         for (conf, expected) in [
             (
                 "# comment\nsearch example\nnameserver 192.0.2.8 # inline\nnameserver 192.0.2.1\n",
@@ -2175,32 +2227,93 @@ mod tests {
                 "nameserver fe80::1%en0\nnameserver 2001:db8::1",
                 Some("[2001:db8::1]:53"),
             ),
-            ("nameserver 100.100.100.100\nnameserver 192.0.2.1\n", None),
-            ("nameserver fd7a:115c:a1e0::53\n", None),
+            (
+                "nameserver 100.100.100.100\nnameserver 192.0.2.1\n",
+                Some("100.100.100.100:53"),
+            ),
             ("", None),
         ] {
             let expected = expected.map(|a| a.parse().unwrap());
             assert_eq!(parse_resolv_conf_nameserver(conf), expected, "{conf:?}");
         }
+        for (ip, this_node) in [
+            ("100.100.100.100", true),
+            ("fd7a:115c:a1e0::53", true),
+            ("192.0.2.1", false),
+            ("100.64.0.2", false),
+        ] {
+            assert_eq!(is_this_node(ip.parse().unwrap()), this_node, "{ip}");
+        }
     }
 
     #[test]
-    fn the_system_resolver_is_read_for_each_query_and_gives_way_to_the_explicit_one() {
+    fn the_system_resolver_follows_its_file_and_gives_way_to_the_explicit_one() {
         let path = std::env::temp_dir().join(format!("ts-resolv-test-{}", std::process::id()));
         let (explicit, explicit_rx) = watch::channel(None);
         let resolver = PeerDnsResolver::with_system(explicit_rx, path.clone());
+        // Each time at another second, as some file systems do not tell two quick changes apart.
+        let seconds = std::cell::Cell::new(0);
+        let write = |contents: &str| {
+            std::fs::write(&path, contents).unwrap();
+            seconds.set(seconds.get() + 1);
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds.get());
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        };
         let addr = |a: &str| Some(a.parse::<SocketAddr>().unwrap());
 
-        assert_eq!(resolver.current(), None, "no file");
-        std::fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
-        assert_eq!(resolver.current(), addr("192.0.2.1:53"));
-        std::fs::write(&path, "nameserver 192.0.2.2\n").unwrap();
-        assert_eq!(resolver.current(), addr("192.0.2.2:53"));
+        assert_eq!(resolver.current(None), None, "no file");
+        write("nameserver 192.0.2.1\n");
+        assert_eq!(resolver.current(None), addr("192.0.2.1:53"));
+        write("nameserver 192.0.2.2\n");
+        assert_eq!(resolver.current(None), addr("192.0.2.2:53"));
         explicit.send_replace(addr("192.0.2.3:53"));
-        assert_eq!(resolver.current(), addr("192.0.2.3:53"));
+        assert_eq!(resolver.current(None), addr("192.0.2.3:53"));
         explicit.send_replace(None);
-        assert_eq!(resolver.current(), addr("192.0.2.2:53"));
-        drop(std::fs::remove_file(&path));
+        assert_eq!(resolver.current(None), addr("192.0.2.2:53"));
+
+        // This node put its own address there: what it named before counts, and never this node.
+        let hidden = addr("192.0.2.9:53");
+        assert_eq!(resolver.current(hidden), addr("192.0.2.2:53"));
+        for this_node in ["100.100.100.100", "fd7a:115c:a1e0::53"] {
+            write(&format!("nameserver {this_node}\nnameserver 192.0.2.8\n"));
+            assert_eq!(resolver.current(hidden), hidden);
+            assert_eq!(resolver.current(None), None);
+        }
+        // Without this node in the file, the host asks no server, and so do its peers.
+        write("search example\n");
+        assert_eq!(resolver.current(hidden), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(resolver.current(hidden), None);
+        explicit.send_replace(addr("192.0.2.3:53"));
+        assert_eq!(resolver.current(hidden), addr("192.0.2.3:53"));
+
+        // Without a change it is not read again.
+        explicit.send_replace(None);
+        write("nameserver 192.0.2.4\n");
+        assert_eq!(resolver.current(None), addr("192.0.2.4:53"));
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "nameserver 192.0.2.5\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        assert_eq!(resolver.current(None), addr("192.0.2.4:53"));
+
+        // Without a server in it, it is: it can have been read while it was written.
+        write("# nothing here yet\n");
+        assert_eq!(resolver.current(None), None);
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "nameserver 1.2.3.4\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        assert_eq!(resolver.current(None), addr("1.2.3.4:53"));
+
+        // And only so much of it.
+        let long = "#".repeat(70_000);
+        write(&format!("nameserver 192.0.2.6\n{long}\n"));
+        assert_eq!(resolver.current(None), addr("192.0.2.6:53"));
+        write(&format!("{long}\nnameserver 192.0.2.7\n"));
+        assert_eq!(resolver.current(None), None);
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A peer's questions to this server over a netstack pair: `100.64.0.1` is a peer that the packet
@@ -2594,6 +2707,48 @@ mod tests {
             let expected = through.then(|| format!("CONNECT {ip}:443 HTTP/1.1"));
             assert_eq!(asked.try_recv().ok(), expected, "{ip}");
         }
+    }
+
+    /// An exit node asks the resolver of its host, not those of the tailnet. Without one, and without
+    /// any in the tailnet, the peer gets an error.
+    #[tokio::test]
+    async fn an_exit_node_asks_the_resolver_of_its_host_first() {
+        let dns = PeerDns::start().await;
+        let (in_tailnet, connections, _tailnet_task) = closing_server().await;
+        let (server, _task) = host_resolver(|| {}).await;
+        // The node has put its own address into the file.
+        let file = format!("ts-resolv-this-node-{}", std::process::id());
+        let file = std::env::temp_dir().join(file);
+        std::fs::write(&file, "nameserver 100.100.100.100\n").unwrap();
+        let resolver = PeerDnsResolver::with_system(watch::channel(None).1, file.clone());
+        let set = |host: Option<SocketAddr>, tailnet: bool| {
+            dns.view_tx.send_modify(|view| {
+                let view = Arc::make_mut(view);
+                view.hidden_host_resolver = host;
+                let doh = ts_control::DnsResolver {
+                    transport: ts_control::ResolverTransport::Doh {
+                        url: format!("https://{in_tailnet}/dns-query"),
+                        bootstrap_resolution: vec![],
+                    },
+                    use_with_exit_node: false,
+                };
+                view.cfg.resolvers = tailnet.then_some(doh).into_iter().collect();
+            });
+        };
+        for (host, tailnet, rcode, asked_tailnet) in [
+            (Some(server), true, 0, 0),
+            (Some(server), false, 0, 0),
+            (None, true, RCODE_SERVFAIL, 1),
+            (None, false, RCODE_SERVFAIL, 1),
+        ] {
+            set(host, tailnet);
+            let response = dns.ask_with(DOH_PEER, &resolver, || true, None).await;
+            let asked = connections.load(std::sync::atomic::Ordering::SeqCst);
+            let case = format!("host {host:?}, tailnet {tailnet}");
+            assert_eq!(doh_rcode(&response), rcode, "{case}");
+            assert_eq!(asked, asked_tailnet, "{case}");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// On a host that cannot split DNS, MagicDNS knows the resolvers of the host. A peer's question gets

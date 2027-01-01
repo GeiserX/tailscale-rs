@@ -237,6 +237,9 @@ pub(crate) struct DnsView {
     /// the host asks MagicDNS for all names because it cannot split DNS (Go v1.106.8
     /// `net/dns/manager.go`, `compileConfig`, where they become the route `.`).
     pub(crate) base_resolvers: Vec<DnsResolver>,
+    /// The first DNS server of the host from before this node put its own address in the place of it.
+    /// Only for the questions of peers, see [`PeerDnsResolver`](crate::peerapi_doh::PeerDnsResolver).
+    pub(crate) hidden_host_resolver: Option<SocketAddr>,
     /// Whether this node accepts peer-advertised subnet routes (`--accept-routes`, from
     /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
     /// the installed overlay routes.
