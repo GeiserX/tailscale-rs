@@ -16,6 +16,7 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::UdpSocket as 
 use crate::{
     class::{FlowClass, RouteTable, route_gone},
     dialer::RealDialer,
+    flow_log,
     flows::{Flows, Permit},
     ipv6_reject::{ip_builder, reject_ipv6},
     syn_gate::Reply,
@@ -159,7 +160,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             continue;
                         };
                         let Some(class) = routes.borrow().classify(dst.ip()) else {
-                            tracing::warn!(%dst, %peer, "drop: destination not advertised");
+                            flow_log::not_advertised(peer, dst);
                             refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                             continue;
                         };
@@ -169,7 +170,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                         let dialed = tokio::select! {
                             biased;
                             () = gone() => {
-                                tracing::warn!(%dst, %peer, "drop: udp dst not advertised");
+                                flow_log::not_advertised(peer, dst);
                                 refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
@@ -181,19 +182,19 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                         let dialed = match dialed {
                             Ok(Ok(d)) => d,
                             Ok(Err(e)) => {
-                                tracing::warn!(%dst, %peer, ?class, error = %e, "udp dial refused or failed");
+                                flow_log::not_dialed(&capacity, class, peer, dst, Some(&e));
                                 refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
                             Err(_elapsed) => {
-                                tracing::warn!(%dst, %peer, ?class, "drop: udp dial timed out");
+                                flow_log::not_dialed(&capacity, class, peer, dst, None);
                                 refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
                         };
                         // The route can go away at the end of the dial.
                         if !routes.borrow().still_covers(dst, class, &*dialer) {
-                            tracing::warn!(%dst, %peer, "drop: udp dst not advertised");
+                            flow_log::not_advertised(peer, dst);
                             refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                             continue;
                         }

@@ -12,6 +12,7 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::TcpStream as 
 use crate::{
     class::{RouteTable, route_gone},
     dialer::RealDialer,
+    flow_log,
     flows::Flows,
 };
 
@@ -105,10 +106,11 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
         };
         let routes = routes.clone();
         let dialer = dialer.clone();
+        let flows = flows.clone();
         splices.spawn(async move {
             // Hold it for the whole splice lifetime; released on drop.
             let _permit = permit;
-            splice_one(overlay, routes, dialer).await;
+            splice_one(overlay, routes, dialer, &flows).await;
         });
     }
 }
@@ -118,6 +120,7 @@ async fn splice_one<D: RealDialer>(
     overlay: OverlayTcpStream,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
+    flows: &Flows,
 ) {
     // The original packet destination, captured under any-IP acceptance. This is what the peer
     // intended to reach, and what we must dial.
@@ -126,7 +129,7 @@ async fn splice_one<D: RealDialer>(
 
     let class = routes.borrow().classify(dst.ip());
     let Some(class) = class else {
-        tracing::warn!(%dst, %peer, "drop: destination not advertised");
+        flow_log::not_advertised(peer, dst);
         return;
     };
 
@@ -147,11 +150,11 @@ async fn splice_one<D: RealDialer>(
     let real = match dialed {
         Ok(Ok(real)) => real,
         Ok(Err(e)) => {
-            tracing::warn!(%dst, %peer, ?class, error = %e, "tcp dial refused or failed");
+            flow_log::not_dialed(flows, class, peer, dst, Some(&e));
             return;
         }
         Err(_elapsed) => {
-            tracing::warn!(%dst, %peer, ?class, "drop: tcp dial timed out");
+            flow_log::not_dialed(flows, class, peer, dst, None);
             return;
         }
     };

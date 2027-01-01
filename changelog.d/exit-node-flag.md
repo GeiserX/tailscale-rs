@@ -15,3 +15,7 @@
   answer, and names with split DNS in the tailnet resolve only if the server of the host knows them. If the
   host has no server, those of the tailnet answer as before. `exit_node_dns` still comes first, and an
   `exit_proxy` still keeps the questions away from the host.
+* **logging:** The log of an exit node no longer names the peers and the addresses that they visit, except at the
+  debug level. A warning without them, at most once a minute, tells that connections to the internet fail.
+  Failed connections of a subnet route are logged as a warning with both addresses. The line for a destination that is not advertised
+  is at the debug level too.

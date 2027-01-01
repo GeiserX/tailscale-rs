@@ -343,9 +343,10 @@ fn refuse_forbidden_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), Di
 
 /// [`refuse_forbidden_exit_dst`] with the attached-subnet source passed in, so [`ProxyExitDialer`]
 /// and tests can supply it. Both exit dialers refuse through here, so a peer gets the same answer
-/// whichever way its exit traffic leaves this host. `attached` is only called for an exit flow that passed the fixed ranges, so subnet flows and
-/// already-refused exit flows never enumerate interfaces. If the interfaces cannot be read the flow
-/// is refused: Go also drops its whole default route when `interfaceRoutes` fails.
+/// whichever way its exit traffic leaves this host. `attached` is only called for an exit flow that
+/// passed the fixed ranges, so subnet flows and already-refused exit flows never enumerate interfaces.
+/// If the interfaces cannot be read the flow is refused: Go also drops its whole default route when
+/// `interfaceRoutes` fails.
 fn refuse_exit_dst_with(
     class: FlowClass,
     dst: SocketAddr,
@@ -371,7 +372,7 @@ fn refuse_exit_dst_with(
         }
         Ok(_) => Ok(()),
         Err(e) => {
-            tracing::warn!(%dst, error = %e, "exit dial refused: cannot read this host's interfaces (fail closed)");
+            tracing::debug!(%dst, error = %e, "exit dial refused: cannot read this host's interfaces (fail closed)");
             Err(DialError::Io(e))
         }
     }
@@ -801,7 +802,7 @@ impl RealDialer for ProxyExitDialer {
                 Ok(stream)
             }
             Err(e) => {
-                tracing::warn!(%dst, scheme = ?self.config.scheme, error = %e, "proxy dial failed (fail-closed, no direct fallback)");
+                tracing::debug!(%dst, scheme = ?self.config.scheme, error = %e, "proxy dial failed (fail-closed, no direct fallback)");
                 Err(e)
             }
         }
