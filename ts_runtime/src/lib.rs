@@ -3553,7 +3553,13 @@ async fn apply_advertised_routes(
     Ok(())
 }
 
-/// Advertise the App Connector's routes each time they change.
+/// Minimum interval between consecutive App Connector route pushes to the forwarder and control.
+///
+/// Bounds control update traffic to at most 4 updates/second under hostile DNS churn while keeping
+/// the first change immediate and coalescing trailing updates into one push.
+const APPC_ROUTE_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Advertise the App Connector's routes each time they change, coalescing rapid bursts.
 async fn app_connector_routes_loop(
     connector: Arc<app_connector::AppConnector>,
     advertise: Arc<std::sync::Mutex<AdvertiseState>>,
@@ -3561,8 +3567,55 @@ async fn app_connector_routes_loop(
     forwarder: WeakActorRef<ForwarderActor>,
     control: WeakActorRef<ControlRunner>,
 ) {
+    app_connector_routes_loop_with(
+        connector,
+        advertise,
+        advertise_apply,
+        APPC_ROUTE_PUSH_MIN_INTERVAL,
+        |advertise, routes| {
+            let forwarder = forwarder.clone();
+            let control = control.clone();
+            async move {
+                let (Some(forwarder), Some(control)) = (forwarder.upgrade(), control.upgrade())
+                else {
+                    return std::ops::ControlFlow::Break(());
+                };
+                if let Err(e) =
+                    apply_advertised_routes(&advertise, routes, &forwarder, &control).await
+                {
+                    tracing::warn!(error = %e, "could not advertise the app connector's routes");
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    )
+    .await;
+}
+
+/// Core coalescing loop for App Connector route pushes.
+///
+/// Applies the first change immediately, then waits until `min_interval` has elapsed since the
+/// last push before applying any further updates. Because `connector.changed().await` consumes its
+/// permit before reading `connector.routes`, no update that lands after the read can be missed.
+async fn app_connector_routes_loop_with<F, Fut>(
+    connector: Arc<app_connector::AppConnector>,
+    advertise: Arc<std::sync::Mutex<AdvertiseState>>,
+    advertise_apply: Arc<tokio::sync::Mutex<()>>,
+    min_interval: Duration,
+    mut apply: F,
+) where
+    F: FnMut(Arc<std::sync::Mutex<AdvertiseState>>, Vec<ipnet::IpNet>) -> Fut,
+    Fut: std::future::Future<Output = std::ops::ControlFlow<()>>,
+{
+    let mut last_push: Option<tokio::time::Instant> = None;
     loop {
         connector.changed().await;
+        if let Some(prev) = last_push {
+            let elapsed = prev.elapsed();
+            if elapsed < min_interval {
+                tokio::time::sleep(min_interval - elapsed).await;
+            }
+        }
         let _ordered = advertise_apply.lock().await;
         let routes = {
             let adv = advertise.lock().unwrap_or_else(|p| p.into_inner());
@@ -3572,11 +3625,10 @@ async fn app_connector_routes_loop(
             }
             routes
         };
-        let (Some(forwarder), Some(control)) = (forwarder.upgrade(), control.upgrade()) else {
+        let flow = apply(Arc::clone(&advertise), routes).await;
+        last_push = Some(tokio::time::Instant::now());
+        if flow.is_break() {
             return;
-        };
-        if let Err(e) = apply_advertised_routes(&advertise, routes, &forwarder, &control).await {
-            tracing::warn!(error = %e, "could not advertise the app connector's routes");
         }
     }
 }
@@ -4942,6 +4994,73 @@ mod tests {
         runtime
             .graceful_shutdown(Some(Duration::from_secs(5)))
             .await;
+    }
+
+    /// Hostile DNS churn (many distinct answers arriving in a tight burst) must coalesce into a
+    /// bounded number of control/forwarder pushes instead of pushing once per query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_connector_routes_loop_coalesces_rapid_dns_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let connector = Arc::new(app_connector::tests::connector(&["app.example"], &[]));
+        // Drain the initial notify from configure so we measure only the DNS burst.
+        let _ = futures::FutureExt::now_or_never(connector.changed());
+
+        let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState::default()));
+        let advertise_apply = Arc::new(tokio::sync::Mutex::new(()));
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let last_pushed = Arc::new(std::sync::Mutex::new(Vec::<ipnet::IpNet>::new()));
+
+        let pushes_task = Arc::clone(&pushes);
+        let last_task = Arc::clone(&last_pushed);
+        let task = tokio::spawn(app_connector_routes_loop_with(
+            Arc::clone(&connector),
+            Arc::clone(&advertise),
+            Arc::clone(&advertise_apply),
+            Duration::from_millis(400),
+            move |adv, routes| {
+                let pushes = Arc::clone(&pushes_task);
+                let last = Arc::clone(&last_task);
+                async move {
+                    pushes.fetch_add(1, Ordering::SeqCst);
+                    adv.lock().unwrap().connector_routes = routes.clone();
+                    *last.lock().unwrap() = routes;
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+        ));
+
+        // Feed 20 distinct DNS answers spaced 5 ms apart (~100 ms total, well inside one 400 ms
+        // throttle window). Without throttling each answer wakes the loop and pushes separately.
+        for last_octet in 1u8..=20 {
+            connector.learn(&app_connector::tests::answer("app.example", &[last_octet]));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Wait until all 20 routes are delivered in the trailing coalesced push.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if last_pushed.lock().unwrap().len() == 20 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for 20 coalesced routes, got {}",
+                last_pushed.lock().unwrap().len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Give one extra window to make sure no spurious extra push happens after convergence.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        task.abort();
+
+        let count = pushes.load(Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&count),
+            "20 rapid DNS answers within one 400 ms window must coalesce into <=3 control pushes, got {count}"
+        );
+        assert_eq!(last_pushed.lock().unwrap().len(), 20);
     }
 
     /// CodeRabbit on #740: a profile path that cannot be made absolute (here an empty one) stays
