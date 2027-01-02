@@ -3,6 +3,22 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## Next version
+
+Your code does not have to change for this version. A node now does some things differently:
+
+- **A node that was removed from the tailnet does not come back by itself.** Its state is now `NodeRemoved`, or
+  `Expired` with a newer Headscale. To bring it back, call `Device::login`, or start your program again with
+  an auth key that is still valid. Before, the node registered again each time it lost its connection to
+  control. With a valid auth key, it then came back as a new node. Without one, it stayed in its old state.
+- **This is also so for an ephemeral node.** If it is offline for long, control removes it. A program that runs
+  such a node must now log in again when the state is `NodeRemoved` or `Expired`.
+- **A removed node does not hold back the traffic of the host.** In TUN mode, the host gets its own routes and
+  DNS servers back, also if an exit node is selected. Its traffic then leaves directly. This was already so for
+  a node with an expired key. `Status::health` has the warning `exit-node-bypassed` while this is so.
+- **The state is `NeedsMachineAuth` when an admin takes back the approval of a node that runs.** Before, it
+  stayed `Running`.
+
 ## 0.77.1
 
 Your code does not have to change for this version, unless your node has `block_incoming` on and peers use it as

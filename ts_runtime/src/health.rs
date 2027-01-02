@@ -74,6 +74,9 @@ pub mod codes {
     /// Fork-specific warning while the peer relay server runs next to an exit node that takes its
     /// packets.
     pub const RELAY_SERVER_WITH_EXIT_NODE: &str = "relay-server-with-exit-node";
+    /// Fork-specific warning while an exit node is selected and the traffic of the host goes around
+    /// it, because this node has no valid login.
+    pub const EXIT_NODE_BYPASSED: &str = "exit-node-bypassed";
     /// Network down warnable code referenced by `DependsOn` (`tsconst/health.go:10`).
     pub const NETWORK_STATUS: &str = "network-status";
     /// Stopped-backend warnable code referenced by `DependsOn` (`tsconst/health.go:11`).
@@ -483,6 +486,23 @@ pub static RELAY_SERVER_WITH_EXIT_NODE: Warnable = Warnable {
     time_to_visible: Duration::ZERO,
 };
 
+/// An exit node is selected, and this node has no valid login: its key expired, control removed it,
+/// or it logged out. The host then has its own routes and DNS servers, as with Go (`NeedsLogin`,
+/// v1.106.8 `ipn/ipnlocal/local.go:7305-7315`), which does not warn about that.
+pub static EXIT_NODE_BYPASSED: Warnable = Warnable {
+    code: codes::EXIT_NODE_BYPASSED,
+    title: "Exit node not in use",
+    severity: Severity::High,
+    text: |_| {
+        "This device has no valid login to the tailnet, so its internet traffic does not go through \
+         the exit node. Log in again to use the exit node."
+            .to_string()
+    },
+    depends_on: &[codes::WANT_RUNNING_FALSE],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
 /// Whether the sockets of the peer relay server follow the routes of the host here, so that those of
 /// an exit node take its packets into the tunnel. On Linux the policy rules keep them out.
 pub(crate) const RELAY_FOLLOWS_HOST_ROUTES: bool = cfg!(any(windows, target_os = "macos"));
@@ -759,6 +779,8 @@ struct TrackerInner {
     /// Whether the peer relay server runs, and the selected exit node. Only where the two do not work
     /// together.
     relay_and_exit_rx: Option<RelayAndExit>,
+    /// Whether the traffic of the host goes around the selected exit node.
+    exit_node_bypassed_rx: Option<watch::Receiver<bool>>,
     /// The version control offers.
     client_version_rx: Option<watch::Receiver<Option<ts_control::ClientVersion>>>,
     /// Whether to warn about that version (Go `AutoUpdatePrefs.Check`), live.
@@ -783,6 +805,7 @@ impl TrackerInner {
             dns_health_rx: None,
             router_health_rx: None,
             relay_and_exit_rx: None,
+            exit_node_bypassed_rx: None,
             client_version_rx: None,
             auto_update_check_rx: None,
             auto_update_apply: false,
@@ -1016,6 +1039,14 @@ impl TrackerInner {
                 self.set_unhealthy_since(&ROUTER, args, f.since_mono, f.since_wall);
             }
             Some(None) => self.set_healthy(&ROUTER),
+            None => {}
+        }
+
+        match self.exit_node_bypassed_rx.as_ref().map(|rx| *rx.borrow()) {
+            Some(true) => {
+                self.set_unhealthy_at(&EXIT_NODE_BYPASSED, Args::new(), now_mono, now_wall);
+            }
+            Some(false) => self.set_healthy(&EXIT_NODE_BYPASSED),
             None => {}
         }
 
@@ -1480,6 +1511,17 @@ impl HealthTracker {
     pub(crate) fn router_health(&self) -> Option<FailureRx> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.router_health_rx.clone()
+    }
+
+    /// Warn while `bypassed` says that the traffic of the host goes around the selected exit node.
+    /// Sampled on reads and followed on change like
+    /// [`attach_invalid_filter`](Self::attach_invalid_filter).
+    pub(crate) fn attach_exit_node_bypassed(&self, bypassed: watch::Receiver<bool>) {
+        self.follow(bypassed.clone());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.exit_node_bypassed_rx = Some(bypassed);
+        inner.sync_inputs();
+        self.publisher.wake();
     }
 
     /// Warn while the peer relay server runs (`relay`) and an exit node is selected (`exit`). Both are
@@ -2396,6 +2438,24 @@ mod tests {
             state.warnings[codes::INVALID_PACKET_FILTER].broken_since,
             Some(changed_at)
         );
+    }
+
+    /// The warning about the traffic around the exit node comes and goes with its cell.
+    #[test]
+    fn a_bypassed_exit_node_is_a_warning_until_it_is_used_again() {
+        let tracker = HealthTracker::new();
+        let bypassed = watch::Sender::new(false);
+        tracker.attach_exit_node_bypassed(bypassed.subscribe());
+        assert!(!tracker.is_unhealthy(codes::EXIT_NODE_BYPASSED));
+        bypassed.send_replace(true);
+        let state = tracker.current_state();
+        let warning = &state.warnings[codes::EXIT_NODE_BYPASSED];
+        assert!(
+            warning.text.contains("does not go through the exit node"),
+            "{warning:?}"
+        );
+        bypassed.send_replace(false);
+        assert!(!tracker.is_unhealthy(codes::EXIT_NODE_BYPASSED));
     }
 
     /// A failure that repeats keeps its start time, with its latest text. One that comes back after

@@ -567,6 +567,9 @@ pub struct Env {
     /// Which firewall the TUN's routes use and why ([`ts_host_net::HostNet::firewall_mode`]), empty
     /// while there is none.
     pub(crate) firewall_mode: Arc<watch::Sender<&'static str>>,
+    /// Whether the traffic of the host goes around the selected exit node, because the tunnel has no
+    /// valid login. The TUN transport writes it with the routes.
+    pub(crate) exit_node_bypassed: Arc<watch::Sender<bool>>,
     /// The peer that an address or a name last selected as the exit node, with that selector. The
     /// route updater writes it, and keeps it while the peer is not in the network map, as Go keeps
     /// the ID in its preferences.
@@ -882,6 +885,7 @@ impl Env {
             tun_iface: Arc::new(watch::Sender::new(None)),
             last_netcheck_report: Arc::new(watch::Sender::new(None)),
             firewall_mode: Arc::default(),
+            exit_node_bypassed: Arc::default(),
             resolved_exit_node: Arc::default(),
             underlay_addr: Arc::default(),
         };

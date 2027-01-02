@@ -160,27 +160,6 @@ pub const TAILNET_LOCK_REFUSAL: &str = "this login needs a new node key, and Tai
 pub const TAILNET_LOCK_DEMAND: &str = "control asks for a Tailnet Lock signature of the new node key: \
      use an auth key that is signed for Tailnet Lock";
 
-/// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
-///
-/// A nonempty `Error` overrides all other fields (Go v1.106.0,
-/// `control/controlclient/direct.go:857-859`). Otherwise an auth URL means an interactive login,
-/// authorized or not: Go returns it either way and `authRoutine` follows it
-/// (`direct.go:885-905`). Without one, an unauthorized machine waits for admin approval.
-fn classify_register_response(resp: &RegisterResponse) -> Result<(), RegistrationError> {
-    if !resp.error.is_empty() {
-        return Err(RegistrationError::Rejected(resp.error.to_string()));
-    }
-    if !resp.auth_url.is_empty() {
-        return Err(RegistrationError::MachineNotAuthorized(Some(
-            resp.auth_url.parse()?,
-        )));
-    }
-    if !resp.machine_authorized {
-        return Err(RegistrationError::MachineNotAuthorized(None));
-    }
-    Ok(())
-}
-
 /// What control answered to a submitted login's registration, in Go's order of precedence
 /// (`direct.go:857-899`). An `Error` is [`RegistrationError::Rejected`], not an answer.
 #[derive(Debug, Eq, PartialEq)]
@@ -235,8 +214,8 @@ fn classify_login(resp: &RegisterResponse) -> Result<LoginAnswer, RegistrationEr
 }
 
 /// The Hostinfo of a register request. The routes, hostname and NetInfo are the node's current
-/// ones from `carried`, like every map request's, so the re-register on a reconnect does not revert
-/// a runtime change at control (Go `doLogin` builds it with the same `hostInfoLocked`).
+/// ones from `carried`, like every map request's, so a later login does not revert a runtime change
+/// at control (Go `doLogin` builds it with the same `hostInfoLocked`).
 pub(super) fn register_hostinfo<'a>(
     config: &'a crate::Config,
     carried: &'a CarriedNodeState,
@@ -277,8 +256,8 @@ pub(super) fn register_hostinfo<'a>(
             .then(|| ssh_host_keys.iter().map(Into::into).collect()),
         // The node's current NetInfo, as every map request carries it (Go `hostInfoLocked`,
         // `control/controlclient/direct.go:577-580`, sent by `doLogin` at `:651`). Control keeps
-        // the home DERP region and NAT facts from the first contact, and a re-register on a
-        // reconnect does not blank them.
+        // the home DERP region and NAT facts from the first contact, and a later login
+        // does not blank them.
         net_info: carried.net_info(),
         ..Default::default()
     };
@@ -287,13 +266,10 @@ pub(super) fn register_hostinfo<'a>(
     host_info
 }
 
-/// Register `node_keystate`'s node key with control, as a reconnect does. An expired key or a
-/// signature demand is no error: the map poll that follows shows the self node with its expiry, and
-/// a login can then replace the key. A non-empty `node_key_signature` goes out as
-/// `RegisterRequest.NodeKeySignature`, which writes it as Go's `encoding/json` writes a `[]byte`
-/// (Go `doLogin`, `direct.go:771`); an empty one is left out.
+/// [`register_once`] with every argument of the request, for tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn register(
+pub(super) async fn register(
     config: &crate::Config,
     carried: &CarriedNodeState,
     control_url: &Url,
@@ -312,13 +288,13 @@ pub async fn register(
         node_keystate,
         node_key_signature,
         http2_conn,
-        classify_register_response,
     )
-    .await
+    .await?
+    .into_result()
 }
 
 /// Register the node once, before a client loop runs. An expired key and a signature demand are
-/// errors here, where [`register`] leaves them to the map poll that follows it.
+/// errors here.
 pub(super) async fn register_once(
     config: &crate::Config,
     auth_key: Option<&str>,
@@ -339,8 +315,8 @@ pub(super) async fn register_once(
     .into_result()
 }
 
-/// [`register`] for a submitted login: the answer is classified in Go's order, so the caller can
-/// tell a pending URL, an expiry and a signature demand from a commit.
+/// Register `node_keystate`'s node key with control. The answer is classified in Go's order, so the
+/// caller can tell a pending URL, an expiry and a signature demand from a commit.
 pub(super) async fn register_login(
     config: &crate::Config,
     carried: &CarriedNodeState,
@@ -359,14 +335,16 @@ pub(super) async fn register_login(
         node_keystate,
         &[],
         http2_conn,
-        classify_login,
     )
     .await
 }
 
+/// A non-empty `node_key_signature` goes out as `RegisterRequest.NodeKeySignature`, which writes it
+/// as Go's `encoding/json` writes a `[]byte` (Go `doLogin`, `direct.go:771`); an empty one is left
+/// out.
 #[tracing::instrument(skip_all, fields(control_url = %crate::origin(control_url)))]
 #[allow(clippy::too_many_arguments)]
-async fn register_with<T>(
+async fn register_with(
     config: &crate::Config,
     carried: &CarriedNodeState,
     control_url: &Url,
@@ -375,8 +353,7 @@ async fn register_with<T>(
     node_keystate: &ts_keys::NodeState,
     node_key_signature: &[u8],
     http2_conn: &Http2<BytesBody>,
-    classify: impl FnOnce(&RegisterResponse) -> Result<T, RegistrationError>,
-) -> Result<T, RegistrationError> {
+) -> Result<LoginAnswer, RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
@@ -544,7 +521,7 @@ async fn register_with<T>(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    classify(&register_resp).map_err(|error| match error {
+    classify_login(&register_resp).map_err(|error| match error {
         RegistrationError::Rejected(reason) => {
             let offered = register_resp.auth_url.parse().ok();
             let reason = scrub(reason, auth_key, followup);
@@ -868,6 +845,11 @@ mod tests {
         }
     }
 
+    /// The result of a registration that cannot go on by itself.
+    fn outcome(resp: &RegisterResponse) -> Result<(), RegistrationError> {
+        classify_login(resp)?.into_result()
+    }
+
     /// A minimal-but-valid `RegisterResponse` wire body. The `MachineAuthorized`/`AuthURL`/`Error`
     /// fields are interpolated so each test can mirror a real control response shape.
     fn register_response_json(machine_authorized: bool, auth_url: &str, error: &str) -> String {
@@ -890,7 +872,7 @@ mod tests {
         let body = register_response_json(false, "", "invalid key: API key does not exist");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        let err = classify_register_response(&resp).unwrap_err();
+        let err = outcome(&resp).unwrap_err();
         assert_eq!(
             err,
             RegistrationError::Rejected("invalid key: API key does not exist".to_string())
@@ -915,7 +897,7 @@ mod tests {
                         let body = wire.to_string();
                         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
                         assert_eq!(
-                            classify_register_response(&resp),
+                            outcome(&resp),
                             Err(RegistrationError::Rejected(reason.to_owned())),
                             "{field}, authorized={authorized}, expired={expired}, url={url:?}"
                         );
@@ -965,7 +947,7 @@ mod tests {
         let body = register_response_json(false, "bad url", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            classify_register_response(&resp),
+            outcome(&resp),
             Err(RegistrationError::Internal(InternalErrorKind::Url))
         );
     }
@@ -977,7 +959,7 @@ mod tests {
         let body = register_response_json(false, "", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        let err = classify_register_response(&resp).unwrap_err();
+        let err = outcome(&resp).unwrap_err();
         assert_eq!(err, RegistrationError::MachineNotAuthorized(None));
     }
 
@@ -987,7 +969,7 @@ mod tests {
         let body = register_response_json(false, "https://login.example.com/a/abc123", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        let err = classify_register_response(&resp).unwrap_err();
+        let err = outcome(&resp).unwrap_err();
         assert_eq!(
             err,
             RegistrationError::MachineNotAuthorized(Some(
@@ -1002,7 +984,7 @@ mod tests {
         let body = register_response_json(true, "", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        assert!(classify_register_response(&resp).is_ok());
+        assert!(outcome(&resp).is_ok());
     }
 
     /// `MachineNotAuthorized(None)` — the await-admin-approval case — must map to the DISTINCT
@@ -1035,7 +1017,7 @@ mod tests {
         assert_eq!(err, crate::Error::MachineNotAuthorized(url));
     }
 
-    /// Regression: a hard `Rejected(msg)` (bad/expired/unknown key — what `classify_register_response`
+    /// Regression: a hard `Rejected(msg)` (bad/expired/unknown key — what `classify_login`
     /// returns for any nonempty `Error`) maps to `crate::Error::Registration(msg)`,
     /// which is DISTINCT from the transient `NeedsMachineAuth`. The runner routes `Registration` to
     /// its terminal `Failed` arm, so a genuine auth failure still terminates — tsr-dvu must NOT turn
@@ -1179,32 +1161,6 @@ mod tests {
         }
         assert_eq!(scrub("bad key".into(), Some(""), None), "bad key");
         assert_eq!(scrub("bad key".into(), None, None), "bad key");
-    }
-
-    /// The classifier of a registration nobody submitted ignores `NodeKeyExpired` and a signature, and follows an auth URL
-    /// whether or not the machine is authorized, as Go does (`direct.go:885-905`).
-    #[test]
-    fn classify_register_response_ignores_expiry_and_signature() {
-        let body = response("", Some("c2ln"), true, "", true);
-        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
-        assert_eq!(classify_register_response(&resp), Ok(()));
-        for authorized in [false, true] {
-            let body = response(
-                "",
-                Some("c2ln"),
-                true,
-                "https://login.example/a",
-                authorized,
-            );
-            let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
-            assert_eq!(
-                classify_register_response(&resp),
-                Err(RegistrationError::MachineNotAuthorized(Some(
-                    "https://login.example/a".parse().unwrap()
-                ))),
-                "authorized={authorized}"
-            );
-        }
     }
 
     /// Go `tka/sig_test.go:479` wrapped pre-auth key vector: `register()` must strip the `--TL...`

@@ -2888,7 +2888,7 @@ pub(crate) mod tka_tests {
     /// this module's TKA tests do — both run the same filter, and a second hand-rolled fixture could
     /// drift from it.
     pub(crate) fn peer_node(stable_id: &str, node_key: [u8; 32], key_signature: Vec<u8>) -> Node {
-        Node {
+        let mut node = Node {
             id: 1,
             stable_id: StableNodeId(stable_id.to_string()),
             hostname: stable_id.to_string(),
@@ -2926,7 +2926,9 @@ pub(crate) mod tka_tests {
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
             extra: Default::default(),
-        }
+        };
+        node.extra.machine_authorized = true;
+        node
     }
 
     /// Encode a `Direct` [`ts_tka::NodeKeySignature`] CBOR exactly as `ts_tka`'s private `to_cbor`

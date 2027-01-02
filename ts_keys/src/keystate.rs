@@ -227,7 +227,7 @@ impl NodeState {
     /// anchor on *it* (capture it fresh as `old_node_key`) rather than re-sending a now-stale prior
     /// key. Paired with [`rotate_node_key`](NodeState::rotate_node_key)'s preserve-if-`Some` guard:
     /// the anchor is captured once per rotation episode and cleared once the episode is confirmed.
-    /// A no-op when no anchor is held (the steady-state case — every successful map-poll re-register
+    /// A no-op when no anchor is held (the steady-state case — every successful registration
     /// calls this and it harmlessly does nothing while `old_node_key` is already `None`).
     pub fn clear_old_node_key(&mut self) {
         self.old_node_key = None;
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn node_state_clear_old_node_key_is_noop_when_none() {
-        // The steady-state call: every successful map-poll re-register calls `clear_old_node_key`, and
+        // The steady-state call: every successful registration calls `clear_old_node_key`, and
         // it must harmlessly do nothing while no anchor is held (and leave the live keys untouched).
         let mut state = NodeState::generate();
         let node_before = state.node_keys.public;

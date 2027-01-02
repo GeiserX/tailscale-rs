@@ -915,6 +915,7 @@ impl Runtime {
         health.attach_invalid_filter(invalid_filter_rx.clone());
         health.attach_dns_health(dns_health_rx);
         health.attach_router_health(router_health_rx);
+        health.attach_exit_node_bypassed(env.exit_node_bypassed.subscribe());
         if netstack.is_none() && health::RELAY_FOLLOWS_HOST_ROUTES {
             health.attach_relay_and_exit_node(
                 env.relay_server_running.subscribe(),

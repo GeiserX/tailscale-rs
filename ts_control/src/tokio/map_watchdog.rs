@@ -12,7 +12,6 @@ pub(super) const MAP_RESPONSE_TIMEOUT: core::time::Duration = core::time::Durati
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PollPhase {
     Connect,
-    Register,
     MapResponseHeaders,
     StartupMapRequest,
     ReadingFrame,
@@ -23,7 +22,6 @@ impl PollPhase {
     fn as_str(self) -> &'static str {
         match self {
             Self::Connect => "connect",
-            Self::Register => "register",
             Self::MapResponseHeaders => "map_response_headers",
             Self::StartupMapRequest => "startup_map_request",
             Self::ReadingFrame => "reading_frame",
@@ -381,7 +379,7 @@ mod tests {
         let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
         let poll = async {
             tokio::time::sleep(core::time::Duration::from_secs(10)).await;
-            watchdog.set_phase(PollPhase::Register);
+            watchdog.set_phase(PollPhase::Connect);
             tokio::time::sleep(core::time::Duration::from_secs(20)).await;
             watchdog.set_phase(PollPhase::MapResponseHeaders);
             core::future::pending().await

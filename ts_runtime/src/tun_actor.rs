@@ -2772,6 +2772,16 @@ impl TunActor {
             if exit_node_configured && !self.withdrawn {
                 self.exit_node_applied = true;
             }
+            let bypassed = exit_node_configured && self.withdrawn;
+            let changed = self
+                .env
+                .exit_node_bypassed
+                .send_if_modified(|held| std::mem::replace(held, bypassed) != bypassed);
+            if changed && bypassed {
+                tracing::warn!(
+                    "this node has no valid login; the traffic of the host does not go through the exit node until it has one"
+                );
+            }
         }
         if result.is_ok() {
             self.logged_route_failure = None;
@@ -10276,7 +10286,8 @@ pub(crate) mod tests {
         // link change keeps DNS off; the next snapshot that is not withdrawn restores both.
         #[tokio::test]
         async fn a_withdrawn_tunnel_clears_host_routes_and_dns_until_recovery() {
-            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (_guard, messages) = ts_test_util::log_messages();
+            let (actor, env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
             let (host, log) = FakeHostNet::pair();
             actor
                 .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
@@ -10316,8 +10327,14 @@ pub(crate) mod tests {
                 assert_eq!(l.dns_calls.last().unwrap().nameservers, magic_dns());
             }
 
+            assert!(!*env.exit_node_bypassed.borrow());
+
             actor.ask(withdrawn.clone()).await.unwrap();
             actor.ask(MajorLinkChange).await.unwrap();
+            let before = log.lock().unwrap().route_calls.len();
+            actor.ask(super::super::UnderlayMoved).await.unwrap();
+            assert!(log.lock().unwrap().route_calls.len() > before);
+            assert!(*env.exit_node_bypassed.borrow());
             {
                 let l = log.lock().unwrap();
                 let routes = l.route_calls.last().unwrap();
@@ -10337,6 +10354,10 @@ pub(crate) mod tests {
             assert!(routes.routed.contains(&default_v4));
             assert!(routes.routed.contains(&peer_v4));
             assert_eq!(l.dns_calls.last().unwrap().nameservers, magic_dns());
+            assert!(!*env.exit_node_bypassed.borrow());
+            let mut messages = messages.lock().unwrap().clone();
+            messages.retain(|message| message.contains("does not go through the exit node"));
+            assert_eq!(messages.len(), 1, "{messages:?}");
         }
 
         /// The routes come back after a failed try, because the firewall follows a new port or because

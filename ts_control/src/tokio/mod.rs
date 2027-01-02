@@ -28,6 +28,7 @@ pub use ping::unescape_path;
 #[cfg(feature = "acme")]
 pub(crate) use rate_limit::parse_http_date;
 pub use rate_limit::wait_retry_after;
+#[cfg(test)]
 use register::register;
 pub use status::{
     AuthFailure, AuthKind, AuthOutcome, ControlTimeSample, Epoch, FoldCursor, LoginGen, MapChange,

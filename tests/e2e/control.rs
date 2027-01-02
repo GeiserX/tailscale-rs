@@ -143,6 +143,9 @@ struct State {
     filter: Value,
     /// The capabilities of a node that registers, besides the defaults.
     new_caps: Value,
+    /// Whether the map request of an unknown node gets a map with an expired node, as Headscale
+    /// 0.29.9 answers it, and not a 404.
+    unknown_is_expired: bool,
     /// Why control refuses every login, if it does.
     refusal: String,
     /// Whether a login without an auth key needs a person at a URL.
@@ -386,6 +389,24 @@ impl Control {
             n.expiry = "2026-01-02T00:00:00Z".into();
             n.expired.push(n.key.clone());
         });
+    }
+
+    /// Tell an unknown node that its key expired, as Headscale 0.29.9 does, and not with a 404.
+    pub fn answer_unknown_nodes(&self) {
+        self.inner.change(|s| s.unknown_is_expired = true);
+    }
+
+    /// Remove the node `name`, as an admin does. Its map requests are then those of an unknown node.
+    pub fn remove(&self, name: &str) -> Node {
+        let node = self.node(name);
+        self.inner.change(|s| drop(s.nodes.remove(&node.machine)));
+        node
+    }
+
+    /// Know a removed node again, as it was.
+    pub fn put_back(&self, node: Node) {
+        self.inner
+            .change(|s| drop(s.nodes.insert(node.machine.clone(), node)));
     }
 
     /// Close every open connection, as a restart of control does.
@@ -663,7 +684,19 @@ impl Inner {
             }
         });
         if !known {
-            return not_found();
+            if !(stream && self.lock().unknown_is_expired) {
+                return not_found();
+            }
+            let node = json!({
+                "Key": req["NodeKey"],
+                "KeyExpiry": "1970-01-01T00:00:01Z",
+                "Expired": true,
+            });
+            let map = json!({ "Node": node }).to_string().into_bytes();
+            let len = (map.len() as u32).to_le_bytes();
+            let frame = Frame::data([&len[..], &map].concat().into());
+            let once = futures_util::stream::once(async move { Ok(frame) });
+            return Response::new(BoxBody::new(StreamBody::new(once)));
         }
         if !stream {
             return Response::new(full(String::new()));
@@ -675,7 +708,8 @@ impl Inner {
             async move {
                 changed.changed().await.ok()?;
                 changed.borrow_and_update();
-                let map = this.map_response(&machine).to_string();
+                // The poll of a removed node ends.
+                let map = this.map_response(&machine)?.to_string();
                 let mut frame = (map.len() as u32).to_le_bytes().to_vec();
                 frame.extend(map.into_bytes());
                 Some((Ok(Frame::data(frame.into())), changed))
@@ -684,8 +718,9 @@ impl Inner {
         Response::new(BoxBody::new(StreamBody::new(maps)))
     }
 
-    fn map_response(&self, machine: &str) -> Value {
+    fn map_response(&self, machine: &str) -> Option<Value> {
         let s = self.lock();
+        let me = s.nodes.get(machine)?.to_json(true);
         let peers: Vec<_> = s
             .nodes
             .values()
@@ -708,8 +743,8 @@ impl Inner {
             "SrcIPs": ["*"],
             "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }],
         }]);
-        json!({
-            "Node": s.nodes[machine].to_json(true),
+        Some(json!({
+            "Node": me,
             "DERPMap": s.derp_map,
             "Domain": "example.com",
             "DNSConfig": dns,
@@ -721,7 +756,7 @@ impl Inner {
                 { "ID": 4, "LoginName": "", "DisplayName": "Nameless" },
             ],
             "SSHPolicy": s.ssh_policy,
-        })
+        }))
     }
 }
 
