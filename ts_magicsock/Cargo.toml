@@ -46,10 +46,10 @@ zerocopy = { workspace = true, features = ["std"] }
 libc = "0.2"
 
 [features]
-# Off by default. Exposes `MagicSock::confirm_direct_path_for_test` and
-# `confirm_relay_path_for_test`, which install a trusted path with no packet exchanged, so another
-# crate's tests can read the real path state. Never enable it from a normal (non-dev) dependency:
-# the `dev_only_features` check fails if any crate does.
+# Off by default. Exposes `MagicSock::confirm_direct_path_for_test`, `confirm_relay_path_for_test`,
+# and `LoopbackRelayGuard` so another crate's tests can exercise real relay paths on loopback or
+# read path state. Never enable it from a normal (non-dev) dependency: the `dev_only_features`
+# check fails if any crate does.
 test-util = []
 
 [dev-dependencies]

@@ -69,6 +69,8 @@ pub use relay_server::{
     DEFAULT_STEADY_STATE_LIFETIME, MAX_VNI, MIN_VNI, RelayClientInfo, RelayServerConfig,
     RelayServerError, RelayServerSession, RelayServerStatus, SERVER_RETRY_AFTER, UdpRelayServer,
 };
+#[cfg(feature = "test-util")]
+pub use sock::LoopbackRelayGuard;
 pub use sock::{
     BindingVerifier, DerpPingWaiter, DerpSource, DirectTransport, DiscoUdpPong, MagicSock,
     PeerCapVersionLookup, RebindRequest, ReceivedData, RelayAllocHandler, RelayedDisco,

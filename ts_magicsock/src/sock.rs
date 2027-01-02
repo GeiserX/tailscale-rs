@@ -897,6 +897,38 @@ type RelaySendTap = mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>;
 #[cfg(test)]
 type RelaySendTapRx = mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>;
 
+/// Process-wide reference count for [`LoopbackRelayGuard`]. Only compiled under the dev-only
+/// `test-util` feature (enforced by `checks::dev_only_features`).
+#[cfg(feature = "test-util")]
+static ALLOW_LOOPBACK_RELAY_FOR_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard that waives the loopback (`127.0.0.0/8`, `::1`) rejection in
+/// `MagicSock::relay_addr_allowed` for offline downstream integration tests.
+///
+/// Only compiled under the dev-only `test-util` feature; never present in shipped builds.
+/// Every other address class (private RFC 1918, link-local, multicast, broadcast) keeps the
+/// exact production refusal.
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+pub struct LoopbackRelayGuard(());
+
+#[cfg(feature = "test-util")]
+impl LoopbackRelayGuard {
+    /// Enable loopback relay candidates until the returned guard is dropped.
+    pub fn enable() -> Self {
+        ALLOW_LOOPBACK_RELAY_FOR_TEST.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for LoopbackRelayGuard {
+    fn drop(&mut self) {
+        ALLOW_LOOPBACK_RELAY_FOR_TEST.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl MagicSock {
     /// Bind the underlay UDP socket.
     ///
@@ -4724,6 +4756,12 @@ impl MagicSock {
     fn relay_addr_allowed(&self, addr: &SocketAddr) -> bool {
         #[cfg(test)]
         if self.allow_loopback_relay.load(Ordering::Relaxed)
+            && addr.ip().to_canonical().is_loopback()
+        {
+            return true;
+        }
+        #[cfg(feature = "test-util")]
+        if ALLOW_LOOPBACK_RELAY_FOR_TEST.load(Ordering::Relaxed) > 0
             && addr.ip().to_canonical().is_loopback()
         {
             return true;
