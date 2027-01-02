@@ -92,6 +92,24 @@ Record breaking or significant changes here. All dates are UTC.
 * **appc:** coalesce rapid app connector route pushes to control ([0295f02](https://github.com/GeiserX/tailscale-rs/commit/0295f02ef35bf1271bf50c6d849a2c1e44168d35))
 * **appc:** refuse domain names containing control characters ([251f66e](https://github.com/GeiserX/tailscale-rs/commit/251f66efa01cb556ac6eae0483cb4ddd2cee6e23))
 
+<!-- changelog.d -->
+### Change details
+
+* **app connector:** A node with `advertise_app_connector` now also learns the IPv6 addresses of its apps and
+  advertises them. It can also advertise the 4via6 routes of the tailnet policy. Before, it learned IPv4 addresses
+  only.
+  * `Device::app_connector_route_info` gives what it has learned, and `Device::watch_app_connector_routes` tells
+    when that changes. Store it and set the new `Config::app_connector_initial_routes` at the next start: the
+    routes are then there before a peer asks for a name again.
+  * `Device::advertised_routes` gives all routes that the node advertises now.
+  * It no longer advertises link-local and reserved addresses, also if the policy or a DNS answer names them. A
+    route from the policy that contains such a range is refused as a whole. A 4via6 route must be at least a `/96` and
+    have a site ID of at most 65535. From DNS answers, it no longer learns addresses of the tailnet.
+  * When many names are learned at once, it sends control at most about four updates in a second.
+* **relay server:** `RelayServerStatus` has two new fields. `last_error` has the error if the server could not
+  open its port, and `disabled_by_control` tells that control keeps it off.
+<!-- /changelog.d -->
+
 ## [0.77.3](https://github.com/GeiserX/tailscale-rs/compare/v0.77.2...v0.77.3) (2027-01-02)
 
 
