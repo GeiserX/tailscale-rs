@@ -2772,17 +2772,8 @@ impl TunActor {
             if exit_node_configured && !self.withdrawn {
                 self.exit_node_applied = true;
             }
-            let bypassed = exit_node_configured && self.withdrawn;
-            let changed = self
-                .env
-                .exit_node_bypassed
-                .send_if_modified(|held| std::mem::replace(held, bypassed) != bypassed);
-            if changed && bypassed {
-                tracing::warn!(
-                    "this node has no valid login; the traffic of the host does not go through the exit node until it has one"
-                );
-            }
         }
+        self.update_bypass_warning();
         if result.is_ok() {
             self.logged_route_failure = None;
         }
@@ -2790,6 +2781,21 @@ impl TunActor {
             .as_ref()
             .is_err_and(ts_host_net::HostNetError::should_retry);
         Some(result)
+    }
+
+    /// Say whether an exit node is selected while the host has the routes of a withdrawn tunnel. A
+    /// selection can change there although the host refuses the routes, so this follows both.
+    fn update_bypass_warning(&self) {
+        let bypassed = self.routes_withdrawn && self.env.exit_node().is_some();
+        let changed = self
+            .env
+            .exit_node_bypassed
+            .send_if_modified(|held| std::mem::replace(held, bypassed) != bypassed);
+        if changed && bypassed {
+            tracing::warn!(
+                "this node has no valid login; the traffic of the host does not go through the exit node until it has one"
+            );
+        }
     }
 }
 
@@ -2989,6 +2995,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
                 self.log_route_failure(e);
             }
             select();
+            self.update_bypass_warning();
             self.reconcile_host_dns();
             self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             Ok(())
@@ -10358,6 +10365,43 @@ pub(crate) mod tests {
             let mut messages = messages.lock().unwrap().clone();
             messages.retain(|message| message.contains("does not go through the exit node"));
             assert_eq!(messages.len(), 1, "{messages:?}");
+        }
+
+        /// While the tunnel is withdrawn, a new selection counts although the host refuses the routes.
+        /// The warning about the bypassed exit node follows it at once, in both directions.
+        #[tokio::test]
+        async fn the_bypass_warning_follows_the_selection_when_the_host_refuses_the_routes() {
+            let (actor, env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let exit =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            let peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor
+                .ask(Arc::new(PeerState {
+                    withdrawn: true,
+                    ..(*peer_state_with(&[&peer])).clone()
+                }))
+                .await
+                .unwrap();
+            for (selector, want) in [(Some(exit), true), (None, false)] {
+                let busy = Err("route busy".to_owned());
+                log.lock().unwrap().route_results.push_back(busy);
+                prefs.exit_node.send_replace(selector);
+                actor
+                    .ask(super::super::ApplyHostRoutesNow::default())
+                    .await
+                    .unwrap();
+                assert!(log.lock().unwrap().route_results.is_empty());
+                assert_eq!(*env.exit_node_bypassed.borrow(), want);
+            }
         }
 
         /// The routes come back after a failed try, because the firewall follows a new port or because
