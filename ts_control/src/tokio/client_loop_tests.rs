@@ -517,35 +517,41 @@ async fn dropping_connects_stream_keeps_the_client_running() {
     );
 }
 
-/// `connect`'s URL cell: a reconnect registration's URL sets it, and the next status that reports
+/// `connect`'s URL cell: a registration's URL sets it, and the next status that reports
 /// the node logged in with no login pending clears it.
 #[tokio::test(start_paused = true)]
 async fn connects_url_cell_follows_the_login() {
     const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
     // The second attempt waits for the test, so the URL can be seen before the login succeeds.
     let authorized = Arc::new(tokio::sync::Notify::new());
-    let mut client = start_waiting(Setup::default(), {
-        let authorized = authorized.clone();
-        move |attempt| {
+    let mut client = start_waiting(
+        Setup {
+            unregistered: true,
+            ..Default::default()
+        },
+        {
             let authorized = authorized.clone();
-            Box::pin(async move {
-                if attempt == 0 {
-                    return rejecting(|path, _| {
-                        (path == "/machine/register").then_some(Rejection {
-                            status: 200,
-                            retry_after: None,
-                            body: URL_RESPONSE,
-                        })
-                    });
-                }
-                authorized.notified().await;
-                FakeControl {
-                    stream_prefix: frames(&[SELF_AND_PEER]),
-                    ..FakeControl::with_keep_alives()
-                }
-            })
-        }
-    });
+            move |attempt| {
+                let authorized = authorized.clone();
+                Box::pin(async move {
+                    if attempt == 0 {
+                        return rejecting(|path, _| {
+                            (path == "/machine/register").then_some(Rejection {
+                                status: 200,
+                                retry_after: None,
+                                body: URL_RESPONSE,
+                            })
+                        });
+                    }
+                    authorized.notified().await;
+                    FakeControl {
+                        stream_prefix: frames(&[SELF_AND_PEER]),
+                        ..FakeControl::with_keep_alives()
+                    }
+                })
+            }
+        },
+    );
     let mut tasks = JoinSet::new();
     let (auth_url_tx, mut auth_url_rx) = watch::channel(None);
     let mut stream = Box::pin(map_frames(
@@ -577,16 +583,22 @@ async fn connects_url_cell_follows_the_login() {
 #[tokio::test(start_paused = true)]
 async fn connects_url_cell_clears_on_logout() {
     const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
-    let mut client = start(|_| {
-        rejecting(|path, json| {
-            let login = json.get("Expiry").is_none_or(serde_json::Value::is_null);
-            (path == "/machine/register" && login).then_some(Rejection {
-                status: 200,
-                retry_after: None,
-                body: URL_RESPONSE,
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            ..Default::default()
+        },
+        |_| {
+            rejecting(|path, json| {
+                let login = json.get("Expiry").is_none_or(serde_json::Value::is_null);
+                (path == "/machine/register" && login).then_some(Rejection {
+                    status: 200,
+                    retry_after: None,
+                    body: URL_RESPONSE,
+                })
             })
-        })
-    });
+        },
+    );
     let mut tasks = JoinSet::new();
     let (auth_url_tx, mut auth_url_rx) = watch::channel(None);
     let _stream = Box::pin(map_frames(
@@ -834,10 +846,9 @@ async fn login_ends_a_rate_limited_update_wait() {
     assert_eq!(sent_at - rejected_at, Duration::from_secs(10));
 }
 
-/// Every request carries the whole current node state on the wire: the register, the streaming
-/// request and the post-connect update of a poll that starts after the state changed, and each
-/// later update. An empty route list withdraws every route instead of falling back to the
-/// configured ones.
+/// Every map request carries the whole current node state on the wire: the streaming request and
+/// the post-connect update of a poll that starts after the state changed, and each later update. An
+/// empty route list withdraws every route instead of falling back to the configured ones.
 #[tokio::test(start_paused = true)]
 async fn requests_on_the_wire_carry_the_current_node_state() {
     let config = crate::Config {
@@ -871,8 +882,7 @@ async fn requests_on_the_wire_carry_the_current_node_state() {
         .set_routable_ips(vec!["203.0.113.0/24".parse().unwrap()]);
     client.handle.set_hostname("renamed".to_owned());
 
-    // The reconnect's register, streaming request and post-connect update.
-    let (register, _) = client.next_request("/machine/register", |_| true).await;
+    // The reconnect's streaming request and post-connect update.
     let (streaming, _) = client
         .next_request("/machine/map", |json| json["Stream"] == true)
         .await;
@@ -883,7 +893,6 @@ async fn requests_on_the_wire_carry_the_current_node_state() {
         post_connect = client.next_update().await.0;
     }
     for (what, request) in [
-        ("register", &register),
         ("streaming", &streaming),
         ("post-connect update", &post_connect),
     ] {
@@ -1442,14 +1451,28 @@ async fn a_refused_frame_drops_the_session_cursor() {
             cache: Some(NetmapCacheWriter::new(NetmapCache::new(&dir))),
             ..Default::default()
         };
-        let mut client = start_with(setup, move |attempt| FakeControl {
-            stream_prefix: if attempt == 0 {
-                frames(&[OPENING, refused])
-            } else {
-                frames(&[FRESH])
-            },
-            stream_ends_after: (attempt == 0).then_some(Duration::from_secs(1)),
-            ..FakeControl::with_keep_alives()
+        // The next poll waits for the test: its first frame takes the cache away until it is
+        // installed.
+        let reconnect = Arc::new(tokio::sync::Notify::new());
+        let mut client = start_waiting(setup, {
+            let reconnect = reconnect.clone();
+            move |attempt| {
+                let reconnect = reconnect.clone();
+                Box::pin(async move {
+                    if attempt > 0 {
+                        reconnect.notified().await;
+                    }
+                    FakeControl {
+                        stream_prefix: if attempt == 0 {
+                            frames(&[OPENING, refused])
+                        } else {
+                            frames(&[FRESH])
+                        },
+                        stream_ends_after: (attempt == 0).then_some(Duration::from_secs(1)),
+                        ..FakeControl::with_keep_alives()
+                    }
+                })
+            }
         });
         let streaming = |json: &serde_json::Value| json["Stream"] == true;
         let (first, _) = client.next_request("/machine/map", streaming).await;
@@ -1490,6 +1513,7 @@ async fn a_refused_frame_drops_the_session_cursor() {
             );
         }
 
+        reconnect.notify_one();
         let (next, _) = client.next_request("/machine/map", streaming).await;
         assert!(next["MapSessionHandle"].is_null(), "{name}: {next}");
         assert!(next["MapSessionSeq"].is_null(), "{name}: {next}");
@@ -1633,12 +1657,21 @@ async fn a_superseded_goals_result_is_purged() {
                 body: URL_RESPONSE,
             })
         }),
-        _ => FakeControl::with_keep_alives(),
+        // Nobody follows the URL.
+        _ => FakeControl {
+            register_script: Some(Arc::new(|request| {
+                let followup = !request["Followup"].is_null();
+                Some((ok(), followup.then_some(HOLD)))
+            })),
+            ..FakeControl::with_keep_alives()
+        },
     });
-    let seed = client.login_gen;
-    // The reconnect's URL for the seed goal is held behind the maps.
+    client.next_update().await;
+    // The first goal's URL is held behind the maps.
+    let first = client.login(LoginFlags::default());
     client.next_request("/machine/register", |_| true).await;
-    client.next_request("/machine/register", |_| true).await;
+    let followup = |json: &serde_json::Value| !json["Followup"].is_null();
+    client.next_request("/machine/register", followup).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let goal = client.login(LoginFlags::default());
     let mut results = Vec::new();
@@ -1650,28 +1683,33 @@ async fn a_superseded_goals_result_is_purged() {
         );
     }
     let (login_gen, kind, logged_in) = results.remove(0);
-    assert_ne!(login_gen, seed, "the superseded goal's URL was purged");
+    assert_ne!(login_gen, first, "the superseded goal's URL was purged");
     assert_eq!(login_gen, goal);
     assert!(matches!(kind, AuthKind::Succeeded), "{kind:?}");
     assert!(logged_in);
 }
 
-/// The registration at the start of every poll runs under the goal the caller seeded the client
-/// with, so its outcomes pass the caller's check before any explicit login: here a URL on a
-/// reconnect, then the success that clears it.
+/// The first registration runs under the goal the caller seeded the client with, so its outcomes
+/// pass the caller's check before any explicit login: here a URL, then the success that clears it.
 #[tokio::test(start_paused = true)]
-async fn reconnect_registration_reports_under_the_seed_goal() {
+async fn the_first_registration_reports_under_the_seed_goal() {
     const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
-    let mut client = start(|attempt| match attempt {
-        0 => rejecting(|path, _| {
-            (path == "/machine/register").then_some(Rejection {
-                status: 200,
-                retry_after: None,
-                body: URL_RESPONSE,
-            })
-        }),
-        _ => FakeControl::with_keep_alives(),
-    });
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            ..Default::default()
+        },
+        |attempt| match attempt {
+            0 => rejecting(|path, _| {
+                (path == "/machine/register").then_some(Rejection {
+                    status: 200,
+                    retry_after: None,
+                    body: URL_RESPONSE,
+                })
+            }),
+            _ => FakeControl::with_keep_alives(),
+        },
+    );
     let seed = client.login_gen;
     let st = client.next_status().await;
     let auth = st.auth.expect("a login result");
@@ -2136,18 +2174,16 @@ fn registrations(client: &mut Loop) -> usize {
 async fn expire_all_nodes_reaches_the_open_poll() {
     let expire_all = ExpireAllNodes::default();
     let mut client = start(expiring(&expire_all));
-    let (register, _) = client.next_request("/machine/register", |_| true).await;
     let (poll, _) = client
         .next_request("/machine/map", |json| json["Stream"] == true)
         .await;
-    assert_eq!(poll["NodeKey"], register["NodeKey"]);
     let (_, up) = client.next_frame().await;
-    let me = expiring_self(&up, &register["NodeKey"]);
+    let me = expiring_self(&up, &poll["NodeKey"]);
     assert_eq!(me.key_expiry(), None, "up: the self node does not expire");
 
     expire_all.set(true);
     let (_, expired) = client.next_frame().await;
-    let me = expiring_self(&expired, &register["NodeKey"]);
+    let me = expiring_self(&expired, &poll["NodeKey"]);
     let now = crate::tokio::netmap_cache_writer::now();
     let expiry = me.key_expiry().expect("an expiry");
     assert!(
@@ -2159,7 +2195,7 @@ async fn expire_all_nodes_reaches_the_open_poll() {
 
     expire_all.set(false);
     let (_, back) = client.next_frame().await;
-    let me = expiring_self(&back, &register["NodeKey"]);
+    let me = expiring_self(&back, &poll["NodeKey"]);
     assert_eq!(
         me.key_expiry(),
         None,
@@ -2167,7 +2203,7 @@ async fn expire_all_nodes_reaches_the_open_poll() {
     );
 
     assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "one poll");
-    assert_eq!(registrations(&mut client), 0, "no second registration");
+    assert_eq!(registrations(&mut client), 0, "no registration");
 }
 
 // ---- Go's login exchange (`doLogin`, `doLoginOrRegen`) ----
@@ -2710,8 +2746,8 @@ async fn expired_new_key_is_an_error() {
     );
 }
 
-/// A signature demand ends the goal as `Rejected`, discards B, and the reconnect registers A with
-/// no anchor, as a goal-less registration.
+/// A signature demand ends the goal as `Rejected` and discards B. The next poll uses A and registers
+/// nothing.
 #[tokio::test(start_paused = true)]
 async fn signature_demand_ends_the_goal() {
     let (mut client, a) = up(&[demand()], 1, &[]).await;
@@ -2723,13 +2759,13 @@ async fn signature_demand_ends_the_goal() {
         next_auth(&mut client).await,
         AuthKind::Rejected(reason) if reason == TAILNET_LOCK_DEMAND
     ));
-    assert_eq!(next_reg(&mut client).await, reg(&a, None), "A again");
     let rest = settled(&mut client).await;
-    assert!(polls(&rest).is_empty(), "{rest:?}");
+    assert!(registers(&rest).is_empty(), "{rest:?}");
+    assert_eq!(polls(&rest), [a], "A again");
 }
 
 /// After an unapproved commit of B, a signature demand or an `Error` ends the goal, but B stays
-/// committed: the reconnect registers B with its anchor, and a logout expires B.
+/// committed: the next poll uses B and registers nothing, and a logout expires B.
 #[tokio::test(start_paused = true)]
 async fn end_after_unapproved_commit_keeps_it() {
     for (name, ending) in [
@@ -2749,11 +2785,9 @@ async fn end_after_unapproved_commit_keeps_it() {
             matches!(next_auth(&mut client).await, AuthKind::Rejected(_)),
             "{name}"
         );
-        assert_eq!(
-            next_reg(&mut client).await,
-            reg(&b, Some(&a)),
-            "{name}: the reconnect"
-        );
+        let rest = settled(&mut client).await;
+        assert!(registers(&rest).is_empty(), "{name}: {rest:?}");
+        assert_eq!(polls(&rest), [b.as_str()], "{name}");
         assert_eq!(
             logged_out_key(&mut client).await,
             expiry_from(&b, &a),
@@ -2762,8 +2796,8 @@ async fn end_after_unapproved_commit_keeps_it() {
     }
 }
 
-/// `Error` with any other field set is `Rejected`: B is discarded and the reconnect registers A,
-/// with no `OldNodeKey` since A had none. Main kept B.
+/// `Error` with any other field set is `Rejected`: B is discarded, and the next poll uses A and
+/// registers nothing.
 #[tokio::test(start_paused = true)]
 async fn rejected_login_drops_the_trial() {
     for (name, answer) in [
@@ -2783,7 +2817,9 @@ async fn rejected_login_drops_the_trial() {
             matches!(next_auth(&mut client).await, AuthKind::Rejected(r) if r == "bad"),
             "{name}"
         );
-        assert_eq!(next_reg(&mut client).await, reg(&a, None), "{name}");
+        let rest = settled(&mut client).await;
+        assert!(registers(&rest).is_empty(), "{name}: {rest:?}");
+        assert_eq!(polls(&rest), [a], "{name}");
     }
 }
 
@@ -2800,11 +2836,9 @@ async fn locked_login_cannot_regenerate_an_unsigned_key() {
         next_auth(&mut client).await,
         AuthKind::Rejected(_)
     ));
-    assert_eq!(
-        next_reg(&mut client).await,
-        reg(&a, None),
-        "reconnect uses the committed key"
-    );
+    let rest = settled(&mut client).await;
+    assert!(registers(&rest).is_empty(), "{rest:?}");
+    assert_eq!(polls(&rest), [a], "the next poll uses the committed key");
 }
 
 /// Check again for each follow-up (Go direct.go:717-722,741-751).
@@ -3056,11 +3090,10 @@ async fn call_two_interrupted() {
     }
 }
 
-/// No regeneration in a URL follow-up (a submitted goal): `NodeKeyExpired` after a URL fails at
-/// once, with one POST and no key. And a client-made goal runs the old classifier, which ignores
-/// `NodeKeyExpired` on an authorized answer: it succeeds and polls under A.
+/// No regeneration in a URL follow-up: `NodeKeyExpired` after a URL fails at once, with one POST and
+/// no key.
 #[tokio::test(start_paused = true)]
-async fn no_regeneration_in_url_followup_or_client_goal() {
+async fn no_regeneration_in_url_followup() {
     let (mut client, a) = up(&[at_url(false), expired()], 2, &[]).await;
     client.login(UNFLAGGED);
     assert_eq!(next_reg(&mut client).await, reg(&a, None));
@@ -3077,30 +3110,6 @@ async fn no_regeneration_in_url_followup_or_client_goal() {
         registers(&rest).is_empty() && polls(&rest).iter().all(|k| k == &a),
         "{rest:?}"
     );
-
-    for (name, first) in [("url", at_url(false)), ("approval", unapproved())] {
-        let keys = ts_keys::NodeState::generate();
-        let a = keys.node_keys.public.to_string();
-        let mut client = start_with(
-            Setup {
-                keys,
-                ..Default::default()
-            },
-            script(0, &[first, expired()], 99, &[]),
-        );
-        let first = next_auth(&mut client).await;
-        assert!(
-            matches!(first, AuthKind::Url(_) | AuthKind::NeedsMachineApproval),
-            "{name}: {first:?}"
-        );
-        assert!(
-            matches!(next_auth(&mut client).await, AuthKind::Succeeded),
-            "{name}"
-        );
-        let seen = settled(&mut client).await;
-        assert_eq!(registers(&seen), [reg(&a, None), reg(&a, None)], "{name}");
-        assert_eq!(polls(&seen).last(), Some(&a), "{name}: polls under A");
-    }
 }
 
 /// An unapproved answer with no URL ends a URL follow-up: the goal's URL is gone, so a later
@@ -3123,37 +3132,29 @@ async fn unapproved_answer_ends_the_url_followup() {
     assert!(matches!(next_auth(&mut client).await, AuthKind::Succeeded));
 }
 
-/// Registrations nobody submitted keep the old classifier: an authorized answer, even one that
-/// says `NodeKeyExpired` or demands a signature, polls under the committed key, with no outcome
-/// and no new key.
+/// Go `mapRoutine` (v1.106.8 `auto.go:584-648`): a client that is logged in only polls. However its
+/// polls end, with an error of control or with the connection, it waits and polls again. It
+/// registers nothing, so no login URL and no login result come up.
 #[tokio::test(start_paused = true)]
-async fn unrequested_registrations_are_unchanged() {
-    for (name, answer) in [("expired", expired()), ("demand", demand())] {
-        let keys = ts_keys::NodeState::generate();
-        let a = keys.node_keys.public.to_string();
-        let mut client = start_with(
-            Setup {
-                keys,
-                ..Default::default()
-            },
-            script(0, &[answer], 99, &[SELF_AND_PEER]),
-        );
-        let st = loop {
-            let st = client.next_status().await;
-            assert!(st.auth.is_none(), "{name}: no outcome: {:?}", st.auth);
-            if st.map.is_some() {
-                break st;
+async fn a_logged_in_client_never_registers_again() {
+    for status in [None, Some(401), Some(404), Some(429), Some(500), Some(502)] {
+        let mut client = start(move |_| FakeControl {
+            stream_ends_after: Some(Duration::from_secs(1)),
+            ..match status {
+                Some(status) => FakeControl::rejecting_map_requests(status),
+                None => FakeControl::with_keep_alives(),
             }
-        };
-        assert_eq!(st.persist.unwrap().node_key().to_string(), a, "{name}");
-        let seen = settled(&mut client).await;
-        assert_eq!(
-            registers(&seen),
-            [reg(&a, None)],
-            "{name}: one registration"
-        );
-        assert_eq!(polls(&seen), [a], "{name}: one poll under A");
-        assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "{name}");
+        });
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        let seen = drain_requests(&mut client);
+        assert!(registers(&seen).is_empty(), "{status:?}: {seen:?}");
+        let polled = polls(&seen).len();
+        assert!(polled > 3, "{status:?}: it polls again: {polled}");
+        assert!(polled < 60, "{status:?}: it waits between polls: {polled}");
+        while let Ok(st) = client.statuses.0.try_recv() {
+            assert!(st.auth.is_none(), "{status:?}: {:?}", st.auth);
+            assert!(st.logged_in, "{status:?}");
+        }
     }
 }
 
@@ -3189,6 +3190,7 @@ async fn logout_after_an_approved_start_names_no_old_key() {
     let mut client = start_with(
         Setup {
             keys,
+            unregistered: true,
             ..Default::default()
         },
         |_| FakeControl {
@@ -3200,6 +3202,44 @@ async fn logout_after_an_approved_start_names_no_old_key() {
     let current = next_map_status(&mut client).await;
     assert_eq!(current.persist.unwrap().node_key().to_string(), b);
     assert_eq!(logged_out_key(&mut client).await, expiry(&b));
+}
+
+/// The same for a client that registers before its loop runs.
+#[tokio::test(start_paused = true)]
+async fn a_login_after_an_approved_start_names_no_old_key() {
+    let mut keys = ts_keys::NodeState::generate();
+    let b = keys.node_keys.public.to_string();
+    let a = ts_keys::NodeState::generate().node_keys.public;
+    keys.old_node_key = Some(a);
+    let (tx, mut received) = mpsc::unbounded_channel();
+    let connector = Connector::Fake(Arc::new(move || {
+        let tx = tx.clone();
+        Box::pin(async move {
+            let control = FakeControl::with_keep_alives();
+            let (conn, mut rx) = crate::tokio::fake_control::connect_with(control).await;
+            tokio::spawn(async move {
+                while let Some(request) = rx.recv().await {
+                    tx.send(request).ok();
+                }
+            });
+            Ok(conn)
+        })
+    }));
+    let mut params = LoopParams {
+        config: crate::Config::default(),
+        keys,
+        auth_key: None,
+        epoch: Epoch::initial(),
+        login_gen: LoginGen::next(),
+        connector,
+        netmap_cache: None,
+    };
+    for old in [Some(a.to_string()), None] {
+        params.register().await.unwrap();
+        let (path, json, _) = received.recv().await.unwrap();
+        assert_eq!(path, "/machine/register");
+        assert_eq!(as_reg(&json), reg(&b, old.as_deref()));
+    }
 }
 
 /// A new goal drops the trial of the one it replaces: the next registration sends A.
@@ -3415,11 +3455,12 @@ async fn only_a_map_404_reports_node_removal_and_the_next_poll_can_recover() {
             ),
             other => panic!("unexpected map poll outcome: {other:?}"),
         }
-        client.next_request("/machine/register", |_| true).await;
-        client.next_request("/machine/map", streaming).await;
+        let (path, poll, _) = client.received.recv().await.unwrap();
+        assert!(path == "/machine/map" && streaming(&poll), "{path}: {poll}");
         let (_, map) = client.next_frame().await;
         assert_eq!(map.self_node.as_ref().unwrap().id, 1);
         assert_eq!(client.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(registrations(&mut client), 0);
     }
 }
 
@@ -3766,10 +3807,16 @@ async fn pause_resets_the_backoff() {
 /// registration when the link returns.
 #[tokio::test(start_paused = true)]
 async fn pause_in_registration() {
-    let mut client = start(|attempt| FakeControl {
-        register_delay: (attempt == 0).then_some(Duration::from_secs(60)),
-        ..FakeControl::with_keep_alives()
-    });
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            ..Default::default()
+        },
+        |attempt| FakeControl {
+            register_delay: (attempt == 0).then_some(Duration::from_secs(60)),
+            ..FakeControl::with_keep_alives()
+        },
+    );
     client.next_request("/machine/register", |_| true).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     client.handle.set_paused(true);
@@ -4155,7 +4202,13 @@ async fn hosted_service_register_and_drop_send_lite_updates_with_services_hash()
 /// Inspect the JSON on the fake server, including the first non-streaming update.
 #[tokio::test(start_paused = true)]
 async fn register_and_both_map_requests_declare_the_hybrid_release() {
-    let mut client = start(|_| FakeControl::with_keep_alives());
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            ..Default::default()
+        },
+        |_| FakeControl::with_keep_alives(),
+    );
     let (register, _) = client.next_request("/machine/register", |_| true).await;
     let (poll, _) = client
         .next_request("/machine/map", |r| r["Stream"] == true)
@@ -4314,7 +4367,10 @@ async fn a_services_change_between_the_hash_read_and_the_request_is_sent_once() 
 /// leaves the keys as they were sends nothing.
 #[tokio::test(start_paused = true)]
 async fn ssh_host_keys_follow_the_running_servers() {
-    let setup = Setup::default();
+    let setup = Setup {
+        unregistered: true,
+        ..Default::default()
+    };
     let servers = setup.config.ssh_servers.clone();
     let mut client = start_with(setup, |attempt| FakeControl {
         stream_ends_after: (attempt == 0).then_some(Duration::from_secs(20)),
@@ -4337,12 +4393,11 @@ async fn ssh_host_keys_follow_the_running_servers() {
     assert_eq!(drain(&mut client), Vec::<String>::new());
 
     // Attempt 0's map stream ends; the reconnect carries the keys too.
-    let (register, _) = client.next_request("/machine/register", |_| true).await;
     let (poll, _) = client
         .next_request("/machine/map", |r| r["Stream"] == true)
         .await;
     let (update, _) = client.next_update().await;
-    for body in [register, poll, update] {
+    for body in [poll, update] {
         assert_eq!(body["Hostinfo"]["sshHostKeys"], serde_json::json!([key]));
     }
 
@@ -4520,7 +4575,7 @@ async fn set_ingress_enabled_pushes_a_change_the_flag_already_has() {
 }
 
 /// An ingress toggle while an update is in flight reaches control, and a reconnect carries the
-/// live `IngressEnabled` state on both `/machine/register` and the new streaming `/machine/map`.
+/// live `IngressEnabled` state on the new streaming `/machine/map`.
 #[tokio::test(start_paused = true)]
 async fn set_ingress_enabled_survives_inflight_update_and_reconnect() {
     let mut setup = Setup::default();
@@ -4551,12 +4606,8 @@ async fn set_ingress_enabled_survives_inflight_update_and_reconnect() {
     let (on_again, _) = client.next_update().await;
     assert_eq!(on_again["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
 
-    // Attempt 0's map stream ends at 20 s; the reconnect must register and stream with
+    // Attempt 0's map stream ends at 20 s; the reconnect must stream with
     // IngressEnabled=true and WireIngress omitted.
-    let (re_reg, _) = client.next_request("/machine/register", |_| true).await;
-    assert_eq!(re_reg["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
-    assert_eq!(re_reg["Hostinfo"]["WireIngress"].as_bool(), None);
-
     let (re_poll, _) = client
         .next_request("/machine/map", |r| r["Stream"] == true)
         .await;
@@ -4566,7 +4617,7 @@ async fn set_ingress_enabled_survives_inflight_update_and_reconnect() {
 
 /// Flipping `Config::ingress_active` directly (as plain `FunnelManager::advertise` does without a
 /// `ControlHandle`) is never hidden by `CarriedNodeState`: both start and withdrawal reach control
-/// on subsequent reconnects (`/machine/register` and `/machine/map`).
+/// with the map request of the next reconnect.
 #[tokio::test(start_paused = true)]
 async fn plain_ingress_active_atomic_changes_reach_control_on_reconnect() {
     let mut setup = Setup::default();
@@ -4585,9 +4636,6 @@ async fn plain_ingress_active_atomic_changes_reach_control_on_reconnect() {
     // Start Funnel via the atomic alone (plain `FunnelManager::advertise`): reconnect 1 sees true.
     active.store(true, Ordering::Relaxed);
     assert!(client.handle.ingress_enabled());
-    let (reg1, _) = client.next_request("/machine/register", |_| true).await;
-    assert_eq!(reg1["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
-    assert_eq!(reg1["Hostinfo"]["WireIngress"].as_bool(), None);
     let (poll1, _) = client
         .next_request("/machine/map", |r| r["Stream"] == true)
         .await;
@@ -4599,9 +4647,6 @@ async fn plain_ingress_active_atomic_changes_reach_control_on_reconnect() {
     // sees false and restores WireIngress=true.
     active.store(false, Ordering::Relaxed);
     assert!(!client.handle.ingress_enabled());
-    let (reg2, _) = client.next_request("/machine/register", |_| true).await;
-    assert_eq!(reg2["Hostinfo"]["IngressEnabled"].as_bool(), None);
-    assert_eq!(reg2["Hostinfo"]["WireIngress"].as_bool(), Some(true));
     let (poll2, _) = client
         .next_request("/machine/map", |r| r["Stream"] == true)
         .await;

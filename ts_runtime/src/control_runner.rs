@@ -3628,6 +3628,7 @@ impl ControlRunner {
             self.backend.on_self_node(
                 node.key_expired_at_unix(now.timestamp())
                     .then_some(node.node_key),
+                node.extra.machine_authorized,
             );
             // The block goes out at once, never behind a map held for a sync. Go stores
             // `keyExpired` on arrival (`local.go:1995-2002`), before the sync (`:2106-2107`), and

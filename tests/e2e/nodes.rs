@@ -306,6 +306,87 @@ async fn an_expired_node_waits_for_its_program() {
     assert_eq!(device.ipv4_addr().await.unwrap(), address);
 }
 
+/// A node that an admin removed waits for its program, though it has an auth key, as a Go node does.
+/// Its connections fail, and none goes over the network of the host. When control knows the node
+/// again, it goes on without a login.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_node_waits_for_its_program() {
+    removed_node_waits(false).await;
+}
+
+/// Headscale does not refuse the map request of a removed node. It sends a map with nothing but an
+/// expired node, without an address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_headscale_removed_waits_for_its_program() {
+    removed_node_waits(true).await;
+}
+
+async fn removed_node_waits(headscale: bool) {
+    let second = std::time::Duration::from_secs(1);
+    let net = Net::start().await;
+    let auth_key = Some("tskey-auth-test".to_owned());
+    let device = Device::new(&net.config("a"), auth_key).await.unwrap();
+    let peer = net.join("b").await;
+    within("the login", device.wait_until_running(None))
+        .await
+        .unwrap();
+    let (mut client, mut server) = connect(&device, &peer, 80).await;
+    round_trip(&mut client, &mut server, b"before").await;
+
+    let mut state = device.watch_state();
+    let removed = if headscale {
+        net.control.answer_unknown_nodes();
+        DeviceState::Expired
+    } else {
+        DeviceState::NodeRemoved
+    };
+    let node = net.control.remove("a");
+    within("the removal", state.wait_for(|s| *s == removed))
+        .await
+        .unwrap();
+
+    let on_peer = SocketAddr::new(peer.ipv4_addr().await.unwrap().into(), 81);
+    let _listener = peer.tcp_listen(on_peer).await.unwrap();
+    let on_host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for to in [on_peer, on_host.local_addr().unwrap()] {
+        let dial = tokio::time::timeout(second, device.tcp_connect(to)).await;
+        assert!(!matches!(dial, Ok(Ok(_))), "a connection to {to}");
+    }
+    assert!(
+        tokio::time::timeout(second, on_host.accept())
+            .await
+            .is_err(),
+        "the host carried a connection"
+    );
+    assert_eq!(*state.borrow(), removed);
+    assert_eq!(net.control.machines(), 1, "no login by itself");
+
+    net.control.put_back(node.clone());
+    within(
+        "the node again",
+        state.wait_for(|s| matches!(s, DeviceState::Running)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(net.control.node("a").logins, node.logins);
+    let (mut client, mut server) = connect(&device, &peer, 82).await;
+    round_trip(&mut client, &mut server, b"after").await;
+
+    // The program can also log in, and the auth key is enough.
+    net.control.remove("a");
+    within("the second removal", state.wait_for(|s| *s == removed))
+        .await
+        .unwrap();
+    device.login(LoginFlags::default()).await.unwrap();
+    within(
+        "the node after its login",
+        state.wait_for(|s| matches!(s, DeviceState::Running)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(net.control.machines(), 2);
+}
+
 /// Wait for the login URL of `device`, and approve it as a person does.
 async fn visit(net: &Net, device: &Device) {
     let mut state = device.watch_state();

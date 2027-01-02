@@ -38,7 +38,8 @@ pub enum DeviceState {
     /// waiters ([`wait_until_running`](crate::Runtime::wait_until_running) keeps waiting, never
     /// settling on it); the runtime polls registration and, once an admin approves, auto-transitions
     /// to [`Running`](Self::Running) with no re-registration (Go's `ipn.State::NeedsMachineAuth` →
-    /// `Starting`). No `browse_to_url` is derived from it (there is no URL).
+    /// `Starting`). No `browse_to_url` is derived from it (there is no URL). A node that runs gets here
+    /// too when an admin takes its approval back.
     NeedsMachineAuth,
     /// The node key expired, or control removed the node, and a login is in progress: one that the
     /// program started with `Device::login`, until the first netmap after it, or the automatic one
@@ -59,8 +60,9 @@ pub enum DeviceState {
     /// The node key has expired (control reported the self-node's key expiry is in the past). The
     /// node must re-authenticate to continue. Surfaced from the netmap self-node, not registration.
     Expired,
-    /// Control removed this node (HTTP 404 on the map poll). The runner keeps
-    /// retrying. A new netmap with a self node supersedes the removal.
+    /// Control removed this node (HTTP 404 on the map poll). The node does not log in by itself. It
+    /// keeps asking for a netmap, and a new one with a self node supersedes the removal. Newer versions
+    /// of Headscale say that the key expired instead ([`Expired`](Self::Expired)).
     NodeRemoved,
     /// The last registration attempt failed; this carries the typed reason. The control runner
     /// backs off and registers again, as Go `authRoutine` does, so a later attempt can still reach

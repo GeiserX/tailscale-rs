@@ -1494,6 +1494,39 @@ async fn a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it() {
     assert_eq!(rig.blocks().await, 1);
 }
 
+/// An admin can take back the approval of a node that runs: its self node says so, and no
+/// registration is needed. The order of the states is Go's (`nextStateLocked`, v1.106.8
+/// `ipn/ipnlocal/local.go:7392-7433`): a removal and an expired key come before the approval. So do
+/// Headscale's maps for an expired node, which also say that it is not authorized.
+#[tokio::test]
+async fn the_self_node_tells_of_a_withdrawn_approval_after_a_removal_and_an_expired_key() {
+    let rig = Rig::start().await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let map = async |expiry, authorized| {
+        let mut node = rig.self_node(rig.own, expiry);
+        node.extra.machine_authorized = authorized;
+        rig.status(map_status(E0, node, &[row("a", 2, 2)], None))
+            .await;
+    };
+    map(live, true).await;
+    rig.state(DeviceState::Running).await;
+    map(live, false).await;
+    rig.state(DeviceState::NeedsMachineAuth).await;
+    assert_eq!(rig.blocks().await, 0, "Go keeps the tunnel then");
+
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    map(Some(DateTime::UNIX_EPOCH), false).await;
+    rig.state(DeviceState::Expired).await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+
+    map(live, false).await;
+    rig.state(DeviceState::NeedsMachineAuth).await;
+    map(live, true).await;
+    rig.state(DeviceState::Running).await;
+}
+
 /// A 404 before any map blocks too: there is nothing to withdraw yet, and the first map's peers
 /// are installed once it arrives.
 #[tokio::test]

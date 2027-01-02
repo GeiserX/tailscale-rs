@@ -342,10 +342,13 @@ impl AsyncControlClient {
     /// Connect to the control plane, register this node, and start the client's run loop, which
     /// reports everything it learns as one ordered [`Status`] stream (Go `controlclient.Auto`).
     ///
-    /// `epoch` is stamped on every status until a logout replaces it, and `gen` is the login goal
-    /// this registration and every reconnect's registration run under until a new login replaces
-    /// it. The caller records both before it calls this, so the first status it receives already
-    /// matches what it accepts.
+    /// `epoch` is stamped on every status until a logout replaces it, and `login_gen` is the login goal
+    /// of this registration, until a new login replaces it. The caller records both before it calls
+    /// this, so the first status it receives already matches what it accepts.
+    ///
+    /// This call registers one time and returns the error if that fails. The run loop never registers by
+    /// itself: only a login through the [`ControlHandle`] does that. If control removes the node, the
+    /// stream has [`StatusError::NodeRemoved`].
     ///
     /// An expired node key fails with [`InternalErrorKind::NodeKeyExpired`](crate::InternalErrorKind)
     /// and a demand for a re-signed key with [`Error::Registration`]: this call makes no other key.
@@ -361,10 +364,8 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         config.validate()?;
-        let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
-        let h2_client = params.connector.connect().await?;
-        tracing::info!("connected to control, registering");
-        register_once(config, auth_key, None, node_keys, &h2_client).await?;
+        let mut params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
+        params.register().await?;
         tracing::info!("registered, starting the map poll");
 
         Ok(Self::spawn(ClientLoop::new(params)))
@@ -628,8 +629,8 @@ impl AsyncControlClient {
     /// [`start_registered`](Self::start_registered), which this method discards. Read the netmap
     /// through [`NetmapView`](crate::NetmapView) over the [`Status`] stream there.
     ///
-    /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
-    /// authorized again, and is cleared by the next status that reports the node logged in with
+    /// `auth_url_tx` gets the URL that control answers to a login through the
+    /// [`handle`](Self::handle), and is cleared by the next status that reports the node logged in with
     /// no login pending, or by the first status of a new epoch (a logout). It is updated as the
     /// statuses are read for the stream, at most one response ahead of its reader, and also after
     /// the stream is dropped.
@@ -1298,9 +1299,9 @@ fn reconnect_delay_after_poll(
 }
 
 /// How long to wait before the next map-poll reconnect, given how the poll ended. A rate-limited
-/// poll (its re-register or its map request answered 429, or 503 with a `Retry-After`) waits the
-/// delay control asked for, capped at [`MAX_RETRY_WINDOW`](crate::MAX_RETRY_WINDOW), and leaves the
-/// local backoff alone, as Go `mapRoutine` skips `bo.BackOff` and calls `waitRetryAfter`
+/// poll (its map request answered 429, or 503 with a `Retry-After`) waits the delay control asked
+/// for, capped at [`MAX_RETRY_WINDOW`](crate::MAX_RETRY_WINDOW), and leaves the local backoff alone,
+/// as Go `mapRoutine` skips `bo.BackOff` and calls `waitRetryAfter`
 /// (`control/controlclient/auto.go`). Any other ending takes [`reconnect_delay_after_poll`].
 fn reconnect_delay(
     outcome: &Result<(), Error>,
@@ -1445,6 +1446,17 @@ pub(super) struct LoopParams {
 }
 
 impl LoopParams {
+    /// Register the node key once, before the loop runs.
+    async fn register(&mut self) -> Result<(), Error> {
+        let conn = self.connector.connect().await?;
+        tracing::info!("connected to control, registering");
+        let auth_key = self.auth_key.as_deref();
+        register_once(&self.config, auth_key, None, &self.keys, &conn).await?;
+        // Control has the new key now. A later login must not name the key before it.
+        self.keys.clear_old_node_key();
+        Ok(())
+    }
+
     fn new(
         config: &crate::Config,
         node_keys: &ts_keys::NodeState,
@@ -1481,8 +1493,7 @@ struct Shared {
     map_url: Url,
 }
 
-/// Go `Auto.loginGoal`. Only a submitted login has a registration running independently
-/// of the map poll. Reconnects can also report a URL or approval wait, but never make a key.
+/// Go `Auto.loginGoal`. Only a login registers, independently of the map poll.
 #[derive(Debug, Default)]
 struct Goal {
     /// The client's first registration ([`AsyncControlClient::start`]). A rejection does not end
@@ -1521,9 +1532,7 @@ struct AuthMachine {
 }
 
 impl AuthMachine {
-    /// The outcome a registration under `self.gen` reports, and its effect on the goal. A
-    /// successful registration on a reconnect, with no goal, reports nothing, as Go does not
-    /// register then.
+    /// The outcome a registration under `self.gen` reports, and its effect on the goal.
     fn on_registered(&mut self, result: Result<(), RegistrationError>) -> Option<AuthOutcome> {
         let login_gen = self.login_gen;
         let kind = match result {
@@ -1554,9 +1563,8 @@ impl AuthMachine {
     }
 }
 
-/// One map attempt's events: connect, register, the streaming request, then each frame.
+/// One map attempt's events: the streaming request, then each frame.
 enum AttemptEvent {
-    Registered(Result<(), RegistrationError>),
     Streaming(Http2<BytesBody>),
     Frame(MapFrame),
     Ended(Result<(), Error>),
@@ -1579,7 +1587,6 @@ struct Attempt {
     /// Whether the first map status of the attempt has been produced.
     opened_map: bool,
     received_frame: bool,
-    register_failed: bool,
     conn: Option<Http2<BytesBody>>,
 }
 
@@ -2384,7 +2391,7 @@ impl ClientLoop {
             || map.wait.is_some()
             || !(self.auth.logged_in || self.auth.goal.is_some())
             // A pending URL allows the old key to poll, but a login after logout has no
-            // live registration. No reconnect registers a key over an outstanding login.
+            // live registration.
             || (self.m.login.is_some()
                 && !(self.auth.logged_in && self.auth.goal.as_ref().is_some_and(|g| g.url.is_some())))
         {
@@ -2415,15 +2422,8 @@ impl ClientLoop {
         self.last_consent_url = None;
         let watchdog = MapPollWatchdog::new(self.connected.clone());
         let deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
-        let start = if let Some(conn) = map.registered.take() {
-            PollStart::Registered(conn)
-        } else if self.m.login.is_some() {
-            PollStart::Committed
-        } else {
-            PollStart::Register
-        };
         let events = attempt_events(
-            start,
+            map.registered.take(),
             self.shared.clone(),
             self.keys.clone(),
             self.carried.clone(),
@@ -2447,7 +2447,6 @@ impl ClientLoop {
             needs_full: false,
             opened_map: false,
             received_frame: false,
-            register_failed: false,
             conn: None,
         });
     }
@@ -2473,10 +2472,9 @@ impl ClientLoop {
         let Some((attempt, was_in_poll)) = self.end_attempt() else {
             return;
         };
-        // The poll's end is reported with its error; a failed registration has reported its
-        // own outcome already.
+        // The poll's end is reported with its error.
         match &outcome {
-            Err(e) if !attempt.register_failed => {
+            Err(e) => {
                 let st = Status {
                     // Go control/controlclient/auto.go:625-645 reports removal
                     // through the ordinary retrying poll loop.
@@ -2532,21 +2530,6 @@ impl ClientLoop {
 
     fn on_map_event(&mut self, event: AttemptEvent) {
         match event {
-            AttemptEvent::Registered(result) => {
-                if let Some(attempt) = self.m.map.attempt.as_mut() {
-                    attempt.register_failed = result.is_err();
-                }
-                if result.is_ok() {
-                    // Control accepted this node key: a later rotation anchors on it.
-                    self.keys.clear_old_node_key();
-                }
-                if let Some(outcome) = self.auth.on_registered(result) {
-                    self.outbox.push(Status {
-                        auth: Some(outcome),
-                        ..self.status()
-                    });
-                }
-            }
             AttemptEvent::Streaming(conn) => {
                 if let Some(attempt) = self.m.map.attempt.as_mut() {
                     attempt.conn = Some(conn);
@@ -2827,20 +2810,16 @@ const DELIVERY_BUDGET: usize = 4;
 #[path = "client_loop_tests.rs"]
 mod loop_tests;
 
-enum PollStart {
-    /// Ordinary startup or reconnect.
-    Register,
-    /// The submitted login has just registered this key.
-    Registered(Http2<BytesBody>),
-    /// Poll the committed key while its replacement is awaiting authorization.
-    Committed,
-}
-
-/// One map attempt as a stream of events: connect, register, send the streaming request, then
-/// decompress each frame. Everything in flight lives in the
-/// stream, so the loop pauses the attempt by not polling it.
+/// One map attempt as a stream of events: connect, unless a login left `conn`, send the streaming
+/// request, then decompress each frame. Everything in flight lives in the stream, so the loop pauses
+/// the attempt by not polling it.
+///
+/// It never registers, as in Go (`mapRoutine`, v1.106.8 `auto.go:584-648`). Control answers the
+/// registration of a removed node like that of a new one, with a login URL, so a node that registered
+/// here would never learn that it was removed. What changed while the connection was down goes out
+/// with the update that follows [`AttemptEvent::Streaming`].
 fn attempt_events(
-    start: PollStart,
+    conn: Option<Http2<BytesBody>>,
     shared: Arc<Shared>,
     keys: ts_keys::NodeState,
     carried: watch::Receiver<CarriedNodeState>,
@@ -2848,18 +2827,11 @@ fn attempt_events(
     watchdog: MapPollWatchdog,
 ) -> BoxStream<'static, AttemptEvent> {
     enum Step {
-        Connect,
         Request(Option<Http2<BytesBody>>),
         Frames(BoxStream<'static, Result<MapFrame, Error>>),
-        Fail(Error),
         Done,
     }
-    let first = match start {
-        PollStart::Register => Step::Connect,
-        PollStart::Registered(conn) => Step::Request(Some(conn)),
-        PollStart::Committed => Step::Request(None),
-    };
-    futures_util::stream::unfold(first, move |step| {
+    futures_util::stream::unfold(Step::Request(conn), move |step| {
         let (shared, keys, carried, session, watchdog) = (
             shared.clone(),
             keys.clone(),
@@ -2869,40 +2841,16 @@ fn attempt_events(
         );
         async move {
             match step {
-                Step::Connect => {
-                    watchdog.set_phase(PollPhase::Connect);
-                    let conn = match shared.connector.connect().await {
-                        Ok(conn) => conn,
-                        Err(e) => return Some((AttemptEvent::Ended(Err(e)), Step::Done)),
-                    };
-                    // Re-register on every reconnect, with the current routes and hostname, so a
-                    // reconnect does not revert a runtime change at control.
-                    watchdog.set_phase(PollPhase::Register);
-                    let state = carried.borrow().clone();
-                    let result = crate::tokio::register(
-                        &shared.config,
-                        &state,
-                        &shared.config.server_url,
-                        shared.auth_key.as_deref(),
-                        None,
-                        &keys,
-                        &[],
-                        &conn,
-                    )
-                    .await;
-                    let next = match &result {
-                        Ok(()) => Step::Request(Some(conn)),
-                        Err(e) => Step::Fail(e.clone().into()),
-                    };
-                    Some((AttemptEvent::Registered(result), next))
-                }
                 Step::Request(conn) => {
                     let conn = match conn {
                         Some(conn) => conn,
-                        None => match shared.connector.connect().await {
-                            Ok(conn) => conn,
-                            Err(e) => return Some((AttemptEvent::Ended(Err(e)), Step::Done)),
-                        },
+                        None => {
+                            watchdog.set_phase(PollPhase::Connect);
+                            match shared.connector.connect().await {
+                                Ok(conn) => conn,
+                                Err(e) => return Some((AttemptEvent::Ended(Err(e)), Step::Done)),
+                            }
+                        }
                     };
                     let state = carried.borrow().clone();
                     let requests = MapRequests::new(&keys, &shared.config);
@@ -2932,7 +2880,6 @@ fn attempt_events(
                     Some(Err(e)) => (AttemptEvent::Ended(Err(e)), Step::Done),
                     None => (AttemptEvent::Ended(Ok(())), Step::Done),
                 }),
-                Step::Fail(e) => Some((AttemptEvent::Ended(Err(e)), Step::Done)),
                 Step::Done => None,
             }
         }
@@ -3560,8 +3507,9 @@ mod tests {
     type Sent = (&'static str, Option<Vec<ipnet::IpNet>>, Option<String>);
 
     /// The routes and hostname of each request the run loop builds from `carried`: a side update,
-    /// and after a reconnect the re-register, the streaming map request and the post-connect
-    /// Hostinfo update. Built with the run loop's own [`MapRequests`] and `register_hostinfo`.
+    /// the register of a later login, and after a reconnect the streaming map request and the
+    /// post-connect Hostinfo update. Built with the run loop's own [`MapRequests`] and
+    /// `register_hostinfo`.
     fn routes_and_hostname(carried: &CarriedNodeState, config: &crate::Config) -> [Sent; 4] {
         let node_keys = ts_keys::NodeState::generate();
         let requests = MapRequests::new(&node_keys, config);
@@ -3576,7 +3524,7 @@ mod tests {
         [
             map("side update", requests.update(carried)),
             fields(
-                "re-register after a reconnect",
+                "register of a later login",
                 crate::tokio::register::register_hostinfo(
                     config,
                     &after_reconnect,
@@ -3719,7 +3667,7 @@ mod tests {
     }
 
     /// The port-mapping facets ride on every request built from the carried state (the
-    /// streaming re-register after a reconnect included, since the state lives in `run`); UPnP stays
+    /// map request after a reconnect included, since the state lives in `run`); UPnP stays
     /// unset; `HavePortMap` false is omitted like Go's `omitzero`; a port-map-only endpoint list does
     /// not make `WorkingUDP` true.
     #[allow(clippy::field_reassign_with_default)]
@@ -4116,8 +4064,8 @@ mod tests {
     }
 
     /// The register request `register()` sends carries the carried runtime routes and hostname in
-    /// its Hostinfo, not the start-up ones from `config`, so the re-register on a reconnect does
-    /// not revert them at control. Read from the request body a fake control server received.
+    /// its Hostinfo, not the start-up ones from `config`, so a later login does not revert
+    /// them at control. Read from the request body a fake control server received.
     #[tokio::test]
     async fn register_on_the_wire_carries_runtime_routes_and_hostname() {
         let config = crate::Config {
@@ -4408,7 +4356,8 @@ mod nodeattr_inert_tests {
     }
 
     impl Client {
-        /// Register and run one map poll that control answers with `body` and then closes.
+        /// Run one map poll that control answers with `body` and then closes. The first one
+        /// registers the client before.
         async fn poll(
             &mut self,
             config: &crate::Config,
@@ -4427,12 +4376,14 @@ mod nodeattr_inert_tests {
             body: &str,
             commands: Vec<super::tests::Command>,
         ) -> Poll {
-            if self.client.is_none() {
+            let first = self.client.is_none();
+            if first {
                 let (tx, rx) = mpsc::unbounded_channel::<String>();
                 let rx = Arc::new(tokio::sync::Mutex::new(rx));
                 let setup = super::loop_tests::Setup {
                     config: config.clone(),
                     keys: node_keys.clone(),
+                    unregistered: true,
                     ..Default::default()
                 };
                 self.client = Some(super::loop_tests::start_waiting(setup, move |_| {
@@ -4480,15 +4431,16 @@ mod nodeattr_inert_tests {
             while let Ok((path, json, _)) = client.received.try_recv() {
                 requests.push((path, json));
             }
-            // A register, the streaming map request and at least one non-streaming update (the
-            // post-connect Hostinfo update), so a test reading every request covers all three.
+            // The streaming map request and at least one non-streaming update (the post-connect
+            // Hostinfo update), and a register before the first poll only, so a test reading every
+            // request covers all three.
             let map = |streaming: bool| {
                 requests.iter().any(|(path, json)| {
                     path == "/machine/map" && (json["Stream"] == true) == streaming
                 })
             };
             assert!(
-                requests.iter().any(|(path, _)| path == "/machine/register")
+                requests.iter().any(|(path, _)| path == "/machine/register") == first
                     && map(true)
                     && map(false),
                 "{requests:?}"

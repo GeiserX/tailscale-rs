@@ -57,6 +57,28 @@ The following platforms and architectures are supported:
 - macOS (`ARM64`)
 - Windows (`x86_64`)
 
+### An exit node does not hold traffic back
+
+This is about TUN mode on every system. The node sends the traffic of the host through the selected exit node
+only while it has a valid login. The host gets its own routes and DNS servers back, and its traffic leaves
+directly:
+
+- while the key of the node is expired,
+- after an admin or control removed the node from the tailnet,
+- after a logout, and
+- after the node stops.
+
+Go's client does the same. The node has no option yet to hold the traffic back. In the first three cases,
+`Status::health` has the warning `exit-node-bypassed`, and the log has one warning. In netstack mode, the
+connections of your program fail then. They never use the network of the host.
+
+### A removed node and `reauth_on_expiry`
+
+A node that was removed from the tailnet waits for a new login. But newer versions of Headscale tell a removed
+node that its key expired. With `reauth_on_expiry` on, the node then logs in with its auth key. If that key can
+be used more than once and is still valid, the node comes back to the tailnet by itself. To keep it out, also
+make its auth key invalid. The setting is off by default.
+
 ### Windows: TUN mode
 
 TUN mode on Windows needs administrator rights and `wintun.dll` next to the program. It sets the
@@ -76,8 +98,9 @@ hosted Windows Server runner. A whole node with an exit node has not run on a Wi
   - Any route on a physical adapter that is more specific than `/1` (static routes, a company VPN,
     DHCP option 121 routes), another VPN that installs equal `/1` routes, or another program that
     deletes our `/1` routes (until the next apply).
-  - Before the first network map arrives, while the node key is expired, and after the node stops,
-    logs out, or crashes. After a crash with an exit node active, the root NRPT rule stays in the
+  - Before the first network map arrives, while the node key is expired, and after the node was
+    removed from the tailnet, stops, logs out, or crashes.
+    After a crash with an exit node active, the root NRPT rule stays in the
     registry until the node starts again (or `clean_up_dns` runs); to remove it manually in an
     elevated PowerShell, list the rules for all names with
     `Get-DnsClientNrptRule | Where-Object { $_.Namespace -eq '.' }`. The rule of the node has
