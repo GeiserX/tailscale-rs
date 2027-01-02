@@ -629,10 +629,15 @@ impl AsyncControlClient {
     /// [`start_registered`](Self::start_registered), which this method discards. Read the netmap
     /// through [`NetmapView`](crate::NetmapView) over the [`Status`] stream there.
     ///
-    /// The client registers one time. If control removes the node, this stream gets no more maps and
-    /// does not say why. To see the removal, use [`start_registered`](Self::start_registered), whose
-    /// stream then has [`StatusError::NodeRemoved`]. To bring the node back, log in through the
-    /// [`handle`](Self::handle).
+    /// The client registers one time. What this stream shows after control removed the node depends
+    /// on the server:
+    /// - If control answers that it does not know the node, this stream gets no more maps and does
+    ///   not say why. The stream of [`start_registered`](Self::start_registered) then has
+    ///   [`StatusError::NodeRemoved`].
+    /// - Newer versions of Headscale send a map whose own node has an expired key
+    ///   ([`Node::key_expired`](crate::Node::key_expired)). No stream has `NodeRemoved` then.
+    ///
+    /// To bring the node back, log in through the [`handle`](Self::handle).
     ///
     /// `auth_url_tx` gets the URL that control answers to a login through the
     /// [`handle`](Self::handle), and is cleared by the next status that reports the node logged in with
