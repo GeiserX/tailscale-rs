@@ -410,6 +410,7 @@ impl kameo::Actor for NetstackActor {
         (env, config, netstack_up, netstack_down, tun): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
+        env.subscribe::<AddressesApplied>(&slf).await?;
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
         // Capture the gate up-front: the netstack is handed an IPv6 overlay address only when
@@ -524,11 +525,26 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
     }
 }
 
+/// Sent on the bus after a map. The netstack has the addresses of that map when every copy of this is
+/// gone: the bus keeps the order, and [`NetstackActor`] drops its copy when it gets there. Without a
+/// netstack nobody keeps one, so the sender of the map never waits for nothing.
+#[derive(Clone)]
+pub(crate) struct AddressesApplied(pub(crate) Arc<tokio::sync::oneshot::Sender<()>>);
+
+impl Message<AddressesApplied> for NetstackActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: AddressesApplied, _ctx: &mut Context<Self, Self::Reply>) {
+        drop(msg.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::net::{IpAddr, Ipv4Addr};
 
     use ipnet::{Ipv4Net, Ipv6Net};
+    use kameo::prelude::{Context, Message};
     use ts_control::{Node, NodeCapMap, StableNodeId, TailnetAddress};
 
     use super::overlay_addresses;
@@ -766,6 +782,32 @@ mod tests {
         driver.abort();
     }
 
+    /// A map that has nothing but the node itself.
+    fn state_update(node: ts_control::Node) -> ts_control::StateUpdate {
+        ts_control::StateUpdate {
+            session_handle: None,
+            seq: 0,
+            keep_alive: false,
+            derp: None,
+            node: Some(node),
+            peer_update: None,
+            peer_patches: Vec::new(),
+            user_profiles: Vec::new(),
+            ping: None,
+            packetfilter: None,
+            cap_grants: None,
+            pop_browser_url: None,
+            dial_plan: None,
+            dns_config: None,
+            ssh_policy: None,
+            tka: None,
+            online_change: Default::default(),
+            peer_seen_change: Default::default(),
+            control_time: None,
+            netmap_cache: None,
+        }
+    }
+
     /// The way of a peer's packet in TUN mode, from the TUN pump to a listener and back to the
     /// dataplane. The actor has the node's own addresses and nothing else, and IPv6 although the
     /// underlay has none.
@@ -792,28 +834,7 @@ mod tests {
         let actor = super::NetstackActor::spawn(args);
         actor.wait_for_startup().await;
         let vip = IpAddr::V4(Ipv4Addr::new(100, 65, 32, 1));
-        let update = ts_control::StateUpdate {
-            session_handle: None,
-            seq: 0,
-            keep_alive: false,
-            derp: None,
-            node: Some(self_node(vec![vip])),
-            peer_update: None,
-            peer_patches: Vec::new(),
-            user_profiles: Vec::new(),
-            ping: None,
-            packetfilter: None,
-            cap_grants: None,
-            pop_browser_url: None,
-            dial_plan: None,
-            dns_config: None,
-            ssh_policy: None,
-            tka: None,
-            online_change: Default::default(),
-            peer_seen_change: Default::default(),
-            control_time: None,
-            netmap_cache: None,
-        };
+        let update = state_update(self_node(vec![vip]));
         actor.ask(std::sync::Arc::new(update)).await.unwrap();
         let (channel,) = actor.ask(super::GetChannel).await.unwrap();
         let pump = ToNetstack { endpoints, queue };
@@ -879,6 +900,54 @@ mod tests {
         })
         .await
         .expect("the port goes back to the kernel");
+    }
+
+    /// Gives the actor the command channel of another netstack.
+    struct UseChannel(netstack::netcore::Channel);
+
+    impl Message<UseChannel> for super::NetstackActor {
+        type Reply = ();
+        async fn handle(&mut self, msg: UseChannel, _: &mut Context<Self, Self::Reply>) {
+            self.channel = msg.0;
+        }
+    }
+
+    /// Whoever sends a map and then [`super::AddressesApplied`] learns when the netstack has the
+    /// addresses of that map, and not when the actor only got the message.
+    #[tokio::test]
+    async fn the_addresses_are_applied_when_the_netstack_has_them() {
+        use core::time::Duration;
+
+        use kameo::actor::Spawn;
+        use netstack::HasChannel;
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let (_to_netstack, from_dataplane) = crate::dataplane::overlay_queue();
+        let (up, _to_peers) =
+            crate::dataplane::OverlayToDataplane::for_test(env.datapath_activity.clone());
+        let config = netstack::netcore::Config::default();
+        let args = (env.clone(), config.clone(), up, from_dataplane, None);
+        let actor = super::NetstackActor::spawn(args);
+        actor.wait_for_startup().await;
+        // Nobody runs this netstack yet, so it takes no command.
+        let (mut stack, _pipe) = super::piped_ingress_bounded(config);
+        actor
+            .ask(UseChannel(stack.command_channel()))
+            .await
+            .unwrap();
+
+        let update = state_update(self_node(vec![]));
+        env.publish(std::sync::Arc::new(update)).await.unwrap();
+        let (applied, mut done) = tokio::sync::oneshot::channel::<()>();
+        let applied = super::AddressesApplied(std::sync::Arc::new(applied));
+        env.publish(applied).await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut done).await;
+        assert!(early.is_err(), "the netstack does not have them yet");
+
+        let driver = tokio::spawn(async move { stack.run_tokio().await });
+        let end = tokio::time::timeout(Duration::from_secs(10), done).await;
+        assert!(end.expect("the actor lets go of it").is_err());
+        driver.abort();
     }
 
     /// A dataplane feeding a netstack that is not draining: the pump keeps the ring's worth and

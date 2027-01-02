@@ -152,6 +152,10 @@ pub(crate) struct Backend {
     /// off: the host keeps its routes and DNS servers, so nothing goes around an exit node.
     relogin: Relogin,
     expiry: Expiry,
+    /// `Running` stays out of the cell until [`release_running`](Self::release_running) gets this number.
+    running_hold: Option<u64>,
+    /// How many holds there were.
+    running_holds: u64,
     /// Structured health tracker updated on node removal and recovery
     /// (Go `ipn/ipnlocal/local.go:1924-1934`).
     health: crate::health::HealthTracker,
@@ -182,12 +186,14 @@ impl Backend {
             node_removed: false,
             relogin: Relogin::Spent,
             expiry: Expiry::Live,
+            running_hold: None,
+            running_holds: 0,
             health,
         }
     }
 
     /// The device state this backend's fields describe. The cell holds this value after every
-    /// method returns.
+    /// method returns, except for a `Running` that is [held](Self::hold_running).
     pub(crate) fn project(&self) -> DeviceState {
         match &self.phase {
             Phase::Failed(reason) => DeviceState::Failed(reason.clone()),
@@ -258,9 +264,39 @@ impl Backend {
         self.epoch_cell.subscribe()
     }
 
+    /// Until [`release_running`](Self::release_running), a node that gets to `Running` keeps the state
+    /// that it shows. For a map whose addresses are on their way to the netstack: a program that sees
+    /// `Running` may dial and listen at once. A node that shows `Running` already goes on doing so.
+    pub(crate) fn hold_running(&mut self) {
+        if *self.state.borrow() != DeviceState::Running {
+            self.running_holds += 1;
+            self.running_hold = Some(self.running_holds);
+        }
+    }
+
+    /// The number of the last hold, if it still stands.
+    pub(crate) fn running_hold(&self) -> Option<u64> {
+        self.running_hold
+    }
+
+    /// End the hold `number`. An earlier one says nothing about the map of a later one.
+    pub(crate) fn release_running(&mut self, number: u64) {
+        if self.running_hold == Some(number) {
+            self.running_hold = None;
+            self.publish_if_modified();
+        }
+    }
+
+    fn holds_back(&self, next: &DeviceState) -> bool {
+        self.running_hold.is_some() && *next == DeviceState::Running
+    }
+
     /// Publish the projection, waking watchers whatever the cell held.
     fn publish_replace(&self) {
         let next = self.project();
+        if self.holds_back(&next) {
+            return;
+        }
         #[cfg(test)]
         PUBLISHED.with_borrow_mut(|sent| sent.push(next.clone()));
         self.state.send_replace(next);
@@ -269,6 +305,9 @@ impl Backend {
     /// Publish the projection if it differs from the cell's value; returns whether it did.
     fn publish_if_modified(&self) -> bool {
         let next = self.project();
+        if self.holds_back(&next) {
+            return false;
+        }
         self.state.send_if_modified(|current| {
             if *current == next {
                 false

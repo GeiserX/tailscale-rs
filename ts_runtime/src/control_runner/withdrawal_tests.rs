@@ -1046,7 +1046,7 @@ async fn each_self_node_a_map_restates_replaces_the_armed_timer() {
 }
 
 /// A map that was held for a tailnet-lock sync: its expired self blocks at once, and a live
-/// extension merged into it does not lift the block until the held map is published.
+/// extension merged into it lifts neither the block nor the state until the held map is published.
 #[tokio::test]
 async fn a_block_is_not_held_with_the_map_that_causes_it() {
     let rig = Rig::with(Setup {
@@ -1094,12 +1094,14 @@ async fn a_block_is_not_held_with_the_map_that_causes_it() {
         lock,
     ))
     .await;
-    rig.state(DeviceState::Running).await;
+    rig.settle().await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Expired, "during the hold");
     assert!(rig.down("a", 2).await, "still withdrawn during the hold");
     assert!(rig.last().withdrawn);
 
     // The sync ends; the held map, extension merged in, is released with the verdict then.
     rig.runner.ask(tka_synced_without_a_chain()).await.unwrap();
+    rig.state(DeviceState::Running).await;
     rig.settle().await;
     assert!(!rig.last().withdrawn);
     assert!(rig.up("a", 2, 2).await, "recovered at the release");
@@ -1147,8 +1149,8 @@ async fn a_recovery_map_that_removes_a_peer_while_held_never_brings_it_back() {
         lock,
     ))
     .await;
-    rig.state(DeviceState::Running).await;
     rig.settle().await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Expired, "during the hold");
     assert!(
         rig.down("a", 2).await && gone(&rig, p).await,
         "withdrawn during the hold"
@@ -1156,6 +1158,7 @@ async fn a_recovery_map_that_removes_a_peer_while_held_never_brings_it_back() {
     assert!(rig.last().withdrawn);
 
     rig.runner.ask(tka_synced_without_a_chain()).await.unwrap();
+    rig.state(DeviceState::Running).await;
     rig.settle().await;
     assert!(!rig.last().withdrawn);
     assert!(
@@ -1448,16 +1451,24 @@ async fn a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step() {
     let runner = rig.runner.clone();
     let delivered = tokio::spawn(async move { runner.ask(status).await });
     // The map is published (the tracker unblocks, under the new self key) before the engine steps.
-    rig.state(DeviceState::Running).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.last().withdrawn {
+            rig.settle_bus().await;
+        }
+    })
+    .await
+    .expect("the map is published");
     rig.routes(&[("a", 2)]).await;
     rig.settle().await;
     assert!(!rig.last().withdrawn);
     assert_eq!(rig.last().self_key, Some(fresh.public));
     assert!(rig.down("a", 2).await, "no peer under the old key");
     assert_eq!(rig.dataplane.ask(TunnelKey).await.unwrap(), Some(rig.own));
+    assert_eq!(*rig.state.borrow(), DeviceState::Expired);
 
     unpark.send(()).unwrap();
     delivered.await.unwrap().unwrap();
+    rig.state(DeviceState::Running).await;
     assert_eq!(
         rig.dataplane.ask(TunnelKey).await.unwrap(),
         Some(fresh.public)
@@ -3435,6 +3446,7 @@ async fn a_held_recovery_discarded_by_a_logout_leaves_the_tunnel_withdrawn_until
     let _ = rig.runner.ask(Logout).await;
     rig.settle().await;
     assert!(rig.last().withdrawn, "the held recovery was dropped");
+    assert_ne!(*rig.state.borrow(), DeviceState::Running);
     let (epoch, ..) = rig.runner.ask(TimerState).await.unwrap();
 
     // The fresh key's map is accepted; the tunnel's key handoff waits behind a stalled DERP step.
@@ -3473,6 +3485,8 @@ async fn a_held_recovery_discarded_by_a_logout_leaves_the_tunnel_withdrawn_until
     delivered.await.unwrap().unwrap();
     rig.routes(&[("a", 2)]).await;
     assert!(rig.up("a", 2, 2).await, "recovered at the tunnel step");
+    // The hold of the dropped map does not keep the state of the fresh one back.
+    rig.state(DeviceState::Running).await;
 }
 
 /// A snapshot that waits behind a stalled dataplane is judged when it is applied, on control's
