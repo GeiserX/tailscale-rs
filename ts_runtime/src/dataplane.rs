@@ -971,6 +971,10 @@ impl kameo::Actor for DataplaneActor {
             dp.peerapi_port = env.peerapi_port;
             dp.peerapi_only_sources = env.peerapi_only_sources.clone();
             dp.wireguard.set_mtu(env.overlay_mtu);
+            // This filter does not depend on control, so it does not wait for the first one from there.
+            if env.block_incoming {
+                dp.packet_filter = PacketFilterState::shields_up().0;
+            }
         }
 
         // Before the first peer, so no transition is missed (Go sets it early in `NewLocalBackend`,
@@ -1713,6 +1717,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use kameo::actor::Spawn as _;
     use ts_bart::RoutingTable as _;
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
@@ -1733,6 +1738,18 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), dp.step())
             .await
             .expect("the run loop rereads its deadline at once");
+    }
+
+    /// With `block_incoming`, the shields are up before control sends the first filter.
+    #[tokio::test]
+    async fn the_shields_are_up_from_the_start() {
+        for block_incoming in [true, false] {
+            let mut env = crate::peer_tracker::tka_tests::test_env();
+            env.block_incoming = block_incoming;
+            let dataplane = DataplaneActor::spawn(env).ask(Lock).await.unwrap();
+            let shields_up = dataplane.inner().await.packet_filter.shields_up();
+            assert_eq!(shields_up, block_incoming);
+        }
     }
 
     /// A node with the given tailnet addresses. `ipv4`/`ipv6` are prefix strings so a test can hand
