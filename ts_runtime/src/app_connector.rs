@@ -11,11 +11,12 @@
 //! apart from the user's own `AdvertiseRoutes` and advertises the union. Go writes both into one
 //! preference and patches it with additions and removals, so it cannot tell them apart later.
 //!
-//! The learned addresses live in memory only. Control can ask a node to save them
-//! (`store-appc-routes`, Go `ipn/ipnlocal/local.go:9118-9160`); this one does not, so after a restart
-//! the next lookups of the peers bring them back.
+//! Embedders can persist learned addresses across restarts when control enables
+//! `store-appc-routes` (Go `ipn/ipnlocal/local.go:9118-9160`) by watching
+//! [`AppConnectorRouteSnapshot`] and seeding the next start via [`AppConnector::from_initial_routes`].
 //!
-//! The connector covers IPv4 only: IPv6 routes and `AAAA` answers are skipped.
+//! The connector handles both IPv4 (`A`) and IPv6 (`AAAA`) DNS answers as well as IPv4, IPv6, and
+//! 4via6 routes configured in policy.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -246,8 +247,7 @@ struct Configuration {
 }
 
 impl Configuration {
-    fn new(domains: Vec<String>, mut routes: Vec<IpNet>) -> Self {
-        routes.retain(|r| matches!(r, IpNet::V4(_)));
+    fn new(domains: Vec<String>, routes: Vec<IpNet>) -> Self {
         let mut config = Self {
             routes,
             ..Self::default()
@@ -539,9 +539,6 @@ impl AppConnector {
             }
             let mut control_routes = Vec::new();
             for r in ri.control {
-                if !matches!(r, IpNet::V4(_)) {
-                    continue;
-                }
                 if let Some(reason) = control_route_refusal_reason(r) {
                     state.refuse_disallowed(reason);
                 } else {
@@ -570,9 +567,6 @@ impl AppConnector {
                     }
                 }
                 for addr in addrs {
-                    if addr.is_ipv6() {
-                        continue;
-                    }
                     if let Some(reason) = learned_refusal_reason(addr) {
                         state.refuse_disallowed(reason);
                     } else {
@@ -725,9 +719,6 @@ impl AppConnector {
                     domain.last_answer = now;
                 }
                 for addr in addrs {
-                    if addr.is_ipv6() {
-                        continue;
-                    }
                     if let Some(reason) = learned_refusal_reason(addr) {
                         s.refuse_disallowed(reason);
                     } else {
@@ -1140,13 +1131,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn learns_exact_wildcard_and_cname_answers_and_skips_ipv6() {
+    fn learns_exact_wildcard_and_cname_answers_for_ipv4_and_ipv6() {
         let ac = connector(&["example.com", "*.corp.example"], &["2001:db8::/32"]);
         let answers = [
             build_dns_response(
                 "example.com",
                 &[
                     TestRr::A("Example.COM.", Ipv4Addr::new(192, 0, 2, 1)),
+                    // Covered by the control route `2001:db8::/32`, so stored under the domain
+                    // but deduplicated out of `ac.routes(&[])`.
+                    TestRr::Aaaa("example.com", "2001:db8::5".parse().unwrap()),
+                    // Outside the control route, so advertised as `/128`.
                     TestRr::Aaaa("example.com", "2001:db9::10".parse().unwrap()),
                 ],
             ),
@@ -1169,15 +1164,71 @@ pub(crate) mod tests {
         for a in &answers {
             ac.learn(a);
         }
-        assert_eq!(ac.routes(&[]), learned(&[1, 2, 3]));
+        assert_eq!(
+            ac.routes(&[]),
+            vec![
+                net("2001:db8::/32"),
+                net("192.0.2.1/32"),
+                net("192.0.2.2/32"),
+                net("192.0.2.3/32"),
+                net("2001:db9::10/128"),
+            ]
+        );
         let addr = |l| IpAddr::V4(Ipv4Addr::new(192, 0, 2, l));
         assert_eq!(
             ac.domain_routes(),
             BTreeMap::from([
                 ("api.corp.example".to_owned(), vec![addr(3)]),
-                ("example.com".to_owned(), vec![addr(1), addr(2)]),
+                (
+                    "example.com".to_owned(),
+                    vec![
+                        addr(1),
+                        addr(2),
+                        "2001:db8::5".parse().unwrap(),
+                        "2001:db9::10".parse().unwrap(),
+                    ],
+                ),
             ])
         );
+    }
+
+    #[test]
+    fn ipv6_aaaa_learning_and_4via6_policy_routes_and_disallowed_ipv6_refusals() {
+        let ac = connector(
+            &["app.example", "*.v6.example"],
+            &["fd7a:115c:a1e0:b1a::/64"],
+        );
+        let before = ac.state().refused_disallowed;
+        let resp = build_dns_response(
+            "app.example",
+            &[
+                TestRr::Aaaa("app.example", "2001:db8::42".parse().unwrap()),
+                // Non-tailnet ULA is permitted like RFC 1918.
+                TestRr::Aaaa("app.example", "fd00:1234::5".parse().unwrap()),
+                // Disallowed learned IPv6 addresses (7 total):
+                TestRr::Aaaa("app.example", "fe80::1".parse().unwrap()),
+                TestRr::Aaaa("app.example", "fd7a:115c:a1e0::1".parse().unwrap()),
+                TestRr::Aaaa("app.example", "fd7a:115c:a1e0:b1a::9".parse().unwrap()),
+                TestRr::Aaaa("app.example", "::ffff:127.0.0.1".parse().unwrap()),
+                TestRr::Aaaa("app.example", "::1".parse().unwrap()),
+                TestRr::Aaaa("app.example", "::".parse().unwrap()),
+                TestRr::Aaaa("app.example", "ff02::1".parse().unwrap()),
+            ],
+        );
+        ac.learn(&resp);
+        assert_eq!(
+            ac.routes(&[]),
+            vec![
+                net("fd7a:115c:a1e0:b1a::/64"),
+                net("2001:db8::42/128"),
+                net("fd00:1234::5/128"),
+            ]
+        );
+        assert_eq!(ac.state().refused_disallowed - before, 7);
+
+        // Seed round-trip preserves both IPv6 learned addresses and 4via6 admin routes.
+        let seeded = AppConnector::from_initial_routes(Some(ac.route_info()));
+        assert_eq!(seeded.routes(&[]), ac.routes(&[]));
     }
 
     /// `*.apps.example` covers the names under `apps.example` and not that name itself

@@ -272,7 +272,7 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
   both directions. Neither side gets an error, because the node does not handle IPv6 fragments.
 - **Short UDP receive queue.** A UDP socket of the program holds at most 32 datagrams, and at most 4 KiB
   of data, that the program did not read yet. It drops those that arrive while the queue is full.
-- **App connector.** It learns and advertises IPv4 addresses only.
+- **App connector.** Learns and advertises both IPv4 (`A`) and IPv6 (`AAAA`) addresses, as well as IPv4, IPv6, and 4via6 policy routes. Refuses link-local, loopback, multicast, unspecified, reserved, and (for learned DNS answers) tailnet CGNAT/ULA and IPv4-mapped IPv6 addresses.
 
 ### TUN mode: listeners of the program
 
