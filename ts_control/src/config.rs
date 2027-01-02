@@ -707,6 +707,12 @@ pub struct Config {
     #[serde(default)]
     pub advertise_app_connector: bool,
 
+    /// Previously persisted App Connector routes to seed when starting up with
+    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` (Go `appc.Config.RouteInfo`,
+    /// `ipn/ipnlocal/local.go:6424-6431`). Ignored when `advertise_app_connector` is `false`.
+    #[serde(default)]
+    pub app_connector_initial_routes: Option<AppConnectorRouteInfo>,
+
     /// The tailnet this node should join (Go `ipn.Prefs.Tailnet`, sent as `RegisterRequest.Tailnet`
     /// with every registration). It is a tailnet name or ID, or several with commas between them.
     /// Control then recommends that tailnet at login. With `required:` in front, it must refuse a
@@ -1288,6 +1294,7 @@ impl Default for Config {
             hosted_services: std::sync::Arc::new(crate::HostedServices::new()),
             ssh_servers: Default::default(),
             advertise_app_connector: false,
+            app_connector_initial_routes: None,
             tailnet: None,
             program: ProgramInfo::default(),
             auto_update_apply: None,
@@ -1404,6 +1411,25 @@ fn is_forbidden_via_target(net: ipnet::Ipv6Net) -> bool {
         range.contains(&target)
     }) && !chromeos.contains(&target)
         && !target.contains(&chromeos)
+}
+
+/// Persisted or observed subnet-mode App Connector route state (Go
+/// `types/appctype/appconnector.go:96-106`, `appctype.RouteInfo`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppConnectorRouteInfo {
+    /// Routes configured by control in the `"tailscale.com/app-connectors"` capability.
+    #[serde(rename = "Control", default, skip_serializing_if = "Vec::is_empty")]
+    pub control: Vec<ipnet::IpNet>,
+    /// Addresses learned per configured domain from DNS answers.
+    #[serde(
+        rename = "Domains",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub domains: std::collections::BTreeMap<String, Vec<core::net::IpAddr>>,
+    /// Configured wildcard domain suffixes (without the leading `*.`).
+    #[serde(rename = "Wildcards", default, skip_serializing_if = "Vec::is_empty")]
+    pub wildcards: Vec<String>,
 }
 
 /// The default-route pair an exit node advertises: `0.0.0.0/0` and `::/0`.
@@ -2130,6 +2156,7 @@ mod tests {
         assert_eq!(Config::default().validate(), Ok(()));
         let explicit_false = Config {
             advertise_app_connector: false,
+            app_connector_initial_routes: None,
             ..Default::default()
         };
         assert_eq!(explicit_false.validate(), Ok(()));

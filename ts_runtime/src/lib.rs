@@ -102,6 +102,7 @@ mod tun_actor;
 #[cfg_attr(not(feature = "tun"), allow(dead_code))]
 mod tun_endpoints;
 
+pub use app_connector::AppConnectorRouteSnapshot;
 pub use control_pinger::PingError;
 pub use device_state::{DeviceState, RegistrationError};
 pub use direct::{RelayClientInfo, RelayServerSession, RelayServerStatus};
@@ -734,7 +735,9 @@ impl Runtime {
         #[cfg_attr(not(feature = "tun"), allow(unused_mut))]
         let mut tun_netstack = None;
         let app_connector = if config.advertise_app_connector {
-            let connector = Arc::new(app_connector::AppConnector::default());
+            let connector = Arc::new(app_connector::AppConnector::from_initial_routes(
+                config.app_connector_initial_routes.clone(),
+            ));
             let observer =
                 c2n_state::AppConnectorObserver::spawn((env.clone(), Arc::clone(&connector)));
             security.watch(&observer);
@@ -2875,6 +2878,28 @@ impl Runtime {
             .ask(direct::PeerRelayServerStatus)
             .await
             .map_err(Into::into)
+    }
+
+    /// Return the live App Connector route state (`Control`, `Domains`, `Wildcards`) when running
+    /// with `advertise_app_connector = true`, or `None` otherwise.
+    pub fn app_connector_route_info(&self) -> Option<ts_control::AppConnectorRouteInfo> {
+        self.app_connector.as_ref().map(|c| c.route_info())
+    }
+
+    /// Watch updates to the App Connector's route state and `store-appc-routes` knob.
+    pub fn watch_app_connector_routes(
+        &self,
+    ) -> Option<watch::Receiver<app_connector::AppConnectorRouteSnapshot>> {
+        self.app_connector.as_ref().map(|c| c.watch())
+    }
+
+    /// Return all currently advertised routes (user subnet routes, exit-node defaults, and live
+    /// App Connector routes).
+    pub fn advertised_routes(&self) -> Vec<ipnet::IpNet> {
+        self.advertise
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .advertised()
     }
 
     /// Subscribe to netmap peer-change events: the **narrow** peer-set view.
