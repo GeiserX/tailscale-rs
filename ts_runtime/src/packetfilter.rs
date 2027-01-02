@@ -133,6 +133,18 @@ pub(crate) fn health_warnings(invalid_packet_filter: bool) -> Vec<String> {
 #[derive(Clone)]
 pub struct PacketFilterState(pub Arc<dyn ts_packetfilter::Filter + Send + Sync>);
 
+impl PacketFilterState {
+    /// The filter for [`Env::block_incoming`]. Go puts one without rules in the place of control's
+    /// (`NewShieldsUpFilter`, v1.106.8 `ipn/ipnlocal/local.go:3729`): what the node routes is closed
+    /// like the node itself.
+    pub(crate) fn shields_up() -> Self {
+        Self(Arc::new(ts_packetfilter::ShieldsUpFilter {
+            inner: ts_packetfilter::DropAllFilter,
+            self_addrs: Vec::new(),
+        }))
+    }
+}
+
 /// The live inbound packet filter, as an L7 peerAPI gate reads it on demand.
 ///
 /// The peerAPI DoH gate ([`peerapi_doh::dns_source_allowed`](crate::peerapi_doh::dns_source_allowed))
@@ -193,15 +205,11 @@ impl PacketfilterUpdater {
     /// ([`Env::block_incoming`]) or control has been caught granting an unlocked peer network access.
     /// In these two cases none of it is installed.
     fn published_filter(&self) -> PacketFilterState {
-        PacketFilterState(if self.env.block_incoming {
-            // Go puts a filter without rules in the place of control's (`NewShieldsUpFilter`, v1.106.8
-            // `ipn/ipnlocal/local.go:3729`): what the node routes is closed like the node itself. It
-            // is not the same as the deny-all below, as it tells a refused peer why.
-            Arc::new(ts_packetfilter::ShieldsUpFilter {
-                inner: ts_packetfilter::DropAllFilter,
-                self_addrs: Vec::new(),
-            })
-        } else if self.unlocked_nodes_permitted {
+        if self.env.block_incoming {
+            // Not the same as the deny-all below: it tells a refused peer why.
+            return PacketFilterState::shields_up();
+        }
+        PacketFilterState(if self.unlocked_nodes_permitted {
             // Control handed us an ACL that grants network access to a peer outside tailnet lock's
             // coverage, so the whole filter is untrustworthy and none of it is installed. Deny-all,
             // not allow-all: Go replaces the match list with `nil` and builds the filter from that,
