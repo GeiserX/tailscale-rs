@@ -75,6 +75,17 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.77.3](https://github.com/GeiserX/tailscale-rs/compare/v0.77.2...v0.77.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **control:** pause between map polls that end soon after their netmap ([b0cafe9](https://github.com/GeiserX/tailscale-rs/commit/b0cafe98b7cecf1d7918548fd880d57c11afab6f))
+* **control:** show that a new login waits for approval ([5cc43cd](https://github.com/GeiserX/tailscale-rs/commit/5cc43cdfc3bfb633e7332a7168ef2e797ebdd6f7))
+* **exit-node:** log an exit node that cannot be used once ([c91700a](https://github.com/GeiserX/tailscale-rs/commit/c91700a1a87701fd261cf5c0d25994b7dd66cc60))
+* **netstack:** abort queued and half-open connections when closing a TCP listener ([f206078](https://github.com/GeiserX/tailscale-rs/commit/f206078a8ce3e6b40c90ae95152ebfa0324c3459))
+* **tun:** keep the warning about a bypassed exit node up to date ([7048d5b](https://github.com/GeiserX/tailscale-rs/commit/7048d5beb85a81a09c988a39edc4b5b24e4cadd4))
+
 ## [0.77.2](https://github.com/GeiserX/tailscale-rs/compare/v0.77.1...v0.77.2) (2027-01-02)
 
 
