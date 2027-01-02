@@ -6,8 +6,8 @@
     routes are then there before a peer asks for a name again.
   * `Device::advertised_routes` gives all routes that the node advertises now.
   * It no longer advertises link-local and reserved addresses, also if the policy or a DNS answer names them. A
-    route from the policy that contains such a range is refused as a whole. From DNS answers, it no longer learns
-    addresses of the tailnet.
+    route from the policy that contains such a range is refused as a whole. A 4via6 route must be at least a `/96` and
+    have a site ID of at most 65535. From DNS answers, it no longer learns addresses of the tailnet.
   * When many names are learned at once, it sends control at most about four updates in a second.
-* **relay server:** `RelayServerStatus` has two new fields. `last_error` says why the server has no port, and
-  `disabled_by_control` tells that control keeps it off.
+* **relay server:** `RelayServerStatus` has two new fields. `last_error` has the error if the server could not
+  open its port, and `disabled_by_control` tells that control keeps it off.

@@ -274,7 +274,8 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
   of data, that the program did not read yet. It drops those that arrive while the queue is full.
 - **App connector.** It learns and advertises IPv4 and IPv6 addresses, and it can advertise the IPv4, IPv6 and
   4via6 routes of the tailnet policy. It never advertises unspecified, loopback, link-local, multicast or
-  reserved addresses, nor a default route. From DNS answers, it does not learn addresses of the tailnet.
+  reserved addresses, nor a default route. For IPv6 routes of the policy, the rules under "Routes that are
+  left out" hold too. From DNS answers, it does not learn addresses of the tailnet.
 
 ### TUN mode: listeners of the program
 
