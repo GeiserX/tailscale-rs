@@ -3125,7 +3125,11 @@ async fn unapproved_answer_ends_the_url_followup() {
         next_auth(&mut client).await,
         AuthKind::NeedsMachineApproval
     ));
-    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    // Control can read the poll of the URL follow-up after the follow-up itself, so that poll and
+    // its update can still be in front of this registration.
+    let (json, _) = client.next_request("/machine/register", |_| true).await;
+    assert!(json["Followup"].is_null(), "the URL is gone: {json}");
+    assert_eq!(as_reg(&json), reg(&a, None));
     let regenerated = next_reg(&mut client).await;
     assert_eq!(regenerated.old.as_deref(), Some(a.as_str()));
     assert_ne!(regenerated.key, a);
