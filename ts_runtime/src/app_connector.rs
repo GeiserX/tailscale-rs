@@ -88,45 +88,82 @@ pub(crate) enum ObserveError {
     Malformed,
 }
 
-/// Whether `ipp` is permitted as an auto-advertised App Connector route.
+/// Returns the refusal reason if `ipp` is disallowed as an admin-configured App Connector route
+/// (from `"tailscale.com/app-connectors"` capability `routes`), or `None` if permitted.
 ///
 /// Stricter than Go v1.106.8 `ipn/ipnlocal/local.go:9288-9301` (`allowedAutoRoute`):
 /// - Rejects prefixes with host bits set (`ipp != ipp.trunc()`, `local.go:9145-9148`).
 /// - Rejects default routes (`prefix_len == 0`).
-/// - Rejects `0.0.0.0/8` (RFC 1122), `127.0.0.0/8` (loopback), `100.64.0.0/10` (tailnet CGNAT /
-///   Quad100), `169.254.0.0/16` (link-local / cloud metadata), `224.0.0.0/4` (multicast), and
-///   `240.0.0.0/4` (reserved / broadcast).
-/// - Rejects `::/128`, `::1/128`, `fe80::/10` (link-local), `ff00::/8` (multicast), and
-///   `fd7a:115c:a1e0::/48` (tailnet ULA).
-pub(crate) fn allowed_auto_route(ipp: IpNet) -> bool {
-    if ipp != ipp.trunc() || ipp.prefix_len() == 0 {
-        return false;
+/// - Rejects `0.0.0.0/8` (RFC 1122), `127.0.0.0/8` (loopback), `169.254.0.0/16` (link-local /
+///   cloud metadata), `224.0.0.0/4` (multicast), and `240.0.0.0/4` (reserved / broadcast).
+/// - Rejects `::/128`, `::1/128`, `fe80::/10` (link-local), and `ff00::/8` (multicast).
+///
+/// Permits RFC 1918 private ranges and tailnet/4via6 prefixes (`fd7a:115c:a1e0:b1a::/64`) when
+/// explicitly written in admin policy, matching Go v1.106.8.
+pub(crate) fn control_route_refusal_reason(ipp: IpNet) -> Option<&'static str> {
+    if ipp != ipp.trunc() {
+        return Some("host_bits_set");
+    }
+    if ipp.prefix_len() == 0 {
+        return Some("default_route");
     }
     let addr = ipp.addr();
-    if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        || addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-        || addr == IpAddr::V6(Ipv6Addr::LOCALHOST)
-    {
-        return false;
+    if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        return Some("unspecified_v4");
     }
-    let disallowed_v4: [ipnet::Ipv4Net; 6] = [
-        ipnet::Ipv4Net::new(Ipv4Addr::new(0, 0, 0, 0), 8).expect("valid"),
-        ipnet::Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 0), 10).expect("valid"),
-        ipnet::Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).expect("valid"),
-        ipnet::Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16).expect("valid"),
-        ipnet::Ipv4Net::new(Ipv4Addr::new(224, 0, 0, 0), 4).expect("valid"),
-        ipnet::Ipv4Net::new(Ipv4Addr::new(240, 0, 0, 0), 4).expect("valid"),
+    if addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+        return Some("unspecified_v6");
+    }
+    if addr == IpAddr::V6(Ipv6Addr::LOCALHOST) {
+        return Some("loopback_v6");
+    }
+    let disallowed_v4: [(ipnet::Ipv4Net, &'static str); 5] = [
+        (
+            ipnet::Ipv4Net::new(Ipv4Addr::new(0, 0, 0, 0), 8).expect("valid"),
+            "unspecified_v4",
+        ),
+        (
+            ipnet::Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).expect("valid"),
+            "loopback_v4",
+        ),
+        (
+            ipnet::Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16).expect("valid"),
+            "link_local_v4",
+        ),
+        (
+            ipnet::Ipv4Net::new(Ipv4Addr::new(224, 0, 0, 0), 4).expect("valid"),
+            "multicast_v4",
+        ),
+        (
+            ipnet::Ipv4Net::new(Ipv4Addr::new(240, 0, 0, 0), 4).expect("valid"),
+            "reserved_v4",
+        ),
     ];
-    let disallowed_v6: [ipnet::Ipv6Net; 3] = [
-        ipnet::Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).expect("valid"),
-        ipnet::Ipv6Net::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).expect("valid"),
-        ipnet::Ipv6Net::new(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48)
-            .expect("valid"),
+    let disallowed_v6: [(ipnet::Ipv6Net, &'static str); 2] = [
+        (
+            ipnet::Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).expect("valid"),
+            "link_local_v6",
+        ),
+        (
+            ipnet::Ipv6Net::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).expect("valid"),
+            "multicast_v6",
+        ),
     ];
     match ipp {
-        IpNet::V4(v4) => !disallowed_v4.iter().any(|d| prefixes_overlap_v4(*d, v4)),
-        IpNet::V6(v6) => !disallowed_v6.iter().any(|d| prefixes_overlap_v6(*d, v6)),
+        IpNet::V4(v4) => disallowed_v4
+            .iter()
+            .find(|(d, _)| prefixes_overlap_v4(*d, v4))
+            .map(|(_, reason)| *reason),
+        IpNet::V6(v6) => disallowed_v6
+            .iter()
+            .find(|(d, _)| prefixes_overlap_v6(*d, v6))
+            .map(|(_, reason)| *reason),
     }
+}
+
+/// Whether `ipp` is permitted as an admin-configured App Connector route.
+pub(crate) fn allowed_auto_route(ipp: IpNet) -> bool {
+    control_route_refusal_reason(ipp).is_none()
 }
 
 fn prefixes_overlap_v4(a: ipnet::Ipv4Net, b: ipnet::Ipv4Net) -> bool {
@@ -257,6 +294,8 @@ struct State {
     /// Addresses not learned since the last log line, and the time of that line.
     refused: u64,
     refused_logged: Option<Instant>,
+    /// Total addresses or control routes refused because they fall in a disallowed range.
+    refused_disallowed: u64,
 }
 
 impl State {
@@ -298,6 +337,11 @@ impl State {
             return;
         }
         self.seeded = false;
+        for route in &config.routes {
+            if let Some(reason) = control_route_refusal_reason(*route) {
+                self.refuse_disallowed(reason);
+            }
+        }
         self.config = config;
         self.next_generation();
         let config = &self.config;
@@ -441,11 +485,21 @@ impl State {
             self.refused_logged = Some(now);
         }
     }
+    fn refuse_disallowed(&mut self, reason: &'static str) {
+        metric_addrs_refused_disallowed().add(1);
+        self.refused_disallowed += 1;
+        tracing::debug!(reason, "app connector refused disallowed route or address");
+    }
 }
 
 fn metric_addrs_not_learned() -> &'static ts_metrics::Metric {
     static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
     M.get_or_init(|| ts_metrics::Metric::new_counter("appc_addresses_not_learned"))
+}
+
+fn metric_addrs_refused_disallowed() -> &'static ts_metrics::Metric {
+    static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
+    M.get_or_init(|| ts_metrics::Metric::new_counter("appc_addresses_refused_disallowed"))
 }
 
 /// Subnet-mode App Connector (Go v1.106.8 `appc/appconnector.go`).
@@ -483,11 +537,17 @@ impl AppConnector {
                     wildcards.push(suffix.to_owned());
                 }
             }
-            let mut control_routes: Vec<IpNet> = ri
-                .control
-                .into_iter()
-                .filter(|r| matches!(r, IpNet::V4(_)) && allowed_auto_route(*r))
-                .collect();
+            let mut control_routes = Vec::new();
+            for r in ri.control {
+                if !matches!(r, IpNet::V4(_)) {
+                    continue;
+                }
+                if let Some(reason) = control_route_refusal_reason(r) {
+                    state.refuse_disallowed(reason);
+                } else {
+                    control_routes.push(r);
+                }
+            }
             control_routes.sort_by_key(|p| (p.addr(), p.prefix_len()));
             control_routes.dedup();
             state.config.wildcards = wildcards;
@@ -509,8 +569,15 @@ impl AppConnector {
                         });
                     }
                 }
-                for addr in addrs.into_iter().filter(|a| learnable(*a)) {
-                    state.learn(&name, addr, now, limits);
+                for addr in addrs {
+                    if addr.is_ipv6() {
+                        continue;
+                    }
+                    if let Some(reason) = learned_refusal_reason(addr) {
+                        state.refuse_disallowed(reason);
+                    } else {
+                        state.learn(&name, addr, now, limits);
+                    }
                 }
             }
             state.seeded = true;
@@ -657,8 +724,15 @@ impl AppConnector {
                 if let Some(domain) = s.domains.get_mut(&name) {
                     domain.last_answer = now;
                 }
-                for addr in addrs.into_iter().filter(|a| learnable(*a)) {
-                    changed |= s.learn(&name, addr, now, self.limits);
+                for addr in addrs {
+                    if addr.is_ipv6() {
+                        continue;
+                    }
+                    if let Some(reason) = learned_refusal_reason(addr) {
+                        s.refuse_disallowed(reason);
+                    } else {
+                        changed |= s.learn(&name, addr, now, self.limits);
+                    }
                 }
             }
             changed.then(|| s.snapshot())
@@ -706,16 +780,45 @@ impl AppConnector {
     }
 }
 
-/// Whether the connector may learn `addr` from an untrusted DNS answer.
+/// Returns the refusal reason if `addr` may not be learned from an untrusted DNS answer, or
+/// `None` if permitted.
 ///
-/// Rejects IPv6 (connector is IPv4-only), all [`allowed_auto_route`] ranges (unspecified,
-/// loopback, tailnet CGNAT, link-local/IMDS, multicast, reserved/broadcast), and RFC 1918
-/// private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) so a hostile DNS answer
-/// cannot steer peer traffic into this host's LAN/VPC.
-fn learnable(addr: IpAddr) -> bool {
+/// Matches Go v1.106.8 on RFC 1918 private addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`) — internal corporate apps are a primary App Connector use case, and control's
+/// tailnet policy approves which routes peers can reach.
+///
+/// Stricter than Go v1.106.8 `ipn/ipnlocal/local.go:9288-9301` (`allowedAutoRoute`): in addition
+/// to [`control_route_refusal_reason`] (`0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`,
+/// `224.0.0.0/4`, `240.0.0.0/4`, `::/128`, `::1/128`, `fe80::/10`, `ff00::/8`), refuses tailnet
+/// CGNAT (`100.64.0.0/10`), tailnet ULA (`fd7a:115c:a1e0::/48`), and IPv4-mapped IPv6
+/// (`::ffff:0:0/96`) on learned DNS answers so a hostile DNS answer cannot hijack tailnet peer or
+/// Quad100 traffic while still permitting admin policy 4via6 routes in
+/// [`control_route_refusal_reason`].
+fn learned_refusal_reason(addr: IpAddr) -> Option<&'static str> {
+    if let Some(reason) = control_route_refusal_reason(IpNet::from(addr)) {
+        return Some(reason);
+    }
     match addr {
-        IpAddr::V4(v4) => !v4.is_private() && allowed_auto_route(IpNet::from(addr)),
-        IpAddr::V6(_) => false,
+        IpAddr::V4(v4) => {
+            let tailnet_cgnat =
+                ipnet::Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 0), 10).expect("valid");
+            if tailnet_cgnat.contains(&v4) {
+                return Some("tailnet_cgnat_v4");
+            }
+            None
+        }
+        IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some() {
+                return Some("ipv4_mapped_v6");
+            }
+            let tailnet_ula =
+                ipnet::Ipv6Net::new(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48)
+                    .expect("valid");
+            if tailnet_ula.contains(&v6) {
+                return Some("tailnet_ula_v6");
+            }
+            None
+        }
     }
 }
 
@@ -1412,15 +1515,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hostile_dns_answers_cannot_advertise_private_tailnet_link_local_or_default_routes() {
-        // Disallowed everywhere (both control routes and DNS answers).
+    fn rfc1918_and_4via6_policy_routes_are_allowed_while_disallowed_ranges_are_refused_and_counted()
+    {
+        // Disallowed on both control routes and DNS answers.
         for bad in [
             "0.0.0.0/0",
             "0.0.0.0/8",
             "0.1.2.3/32",
-            "100.64.0.0/10",
-            "100.64.0.1/32",
-            "100.100.100.100/32",
             "127.0.0.1/32",
             "169.254.0.0/16",
             "169.254.169.254/32",
@@ -1432,52 +1533,86 @@ pub(crate) mod tests {
             "::1/128",
             "fe80::1/128",
             "ff02::1/128",
-            "fd7a:115c:a1e0::1/128",
         ] {
             assert!(!allowed_auto_route(net(bad)), "{bad} must be disallowed");
         }
-        // Admin-configured control routes still permit RFC 1918 CIDRs.
-        assert!(allowed_auto_route(net("10.1.0.0/16")));
-        assert!(allowed_auto_route(net("192.168.10.0/24")));
+        // Admin policy routes allow RFC 1918 and tailnet/4via6 prefixes (Go parity).
+        for good in [
+            "10.1.0.0/16",
+            "172.16.0.0/12",
+            "192.168.10.0/24",
+            "100.64.0.0/10",
+            "fd7a:115c:a1e0:b1a::/64",
+        ] {
+            assert!(allowed_auto_route(net(good)), "{good} must be allowed");
+        }
 
-        // Untrusted DNS answers must NEVER learn RFC 1918, tailnet CGNAT, IMDS, or unspecified.
-        let ac = connector(&["*.evil.example"], &[]);
-        let hostile = build_dns_response(
-            "a.evil.example",
+        // Tailnet ranges and IPv4-mapped IPv6 are refused ONLY for learned DNS addresses.
+        for (ip, expected_reason) in [
+            ("100.64.0.5", "tailnet_cgnat_v4"),
+            ("100.100.100.100", "tailnet_cgnat_v4"),
+            ("fd7a:115c:a1e0::1", "tailnet_ula_v6"),
+            ("fd7a:115c:a1e0:b1a::1", "tailnet_ula_v6"),
+            ("::ffff:127.0.0.1", "ipv4_mapped_v6"),
+            ("fe80::1", "link_local_v6"),
+            ("169.254.169.254", "link_local_v4"),
+            ("0.1.2.3", "unspecified_v4"),
+            ("240.0.0.1", "reserved_v4"),
+            ("255.255.255.255", "reserved_v4"),
+        ] {
+            assert_eq!(
+                learned_refusal_reason(ip.parse().unwrap()),
+                Some(expected_reason),
+                "{ip}"
+            );
+        }
+
+        // Untrusted DNS answers learn RFC 1918 + public addresses, and refuse & count disallowed ones.
+        let ac = connector(&["*.corp.example"], &[]);
+        let before = ac.state().refused_disallowed;
+        let mix = build_dns_response(
+            "a.corp.example",
             &[
-                TestRr::A("a.evil.example", Ipv4Addr::new(10, 0, 0, 1)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(172, 16, 0, 1)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(192, 168, 1, 1)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(100, 64, 0, 5)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(100, 100, 100, 100)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(169, 254, 169, 254)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(0, 1, 2, 3)),
-                TestRr::A("a.evil.example", Ipv4Addr::new(255, 255, 255, 255)),
-                // One legitimate public address alongside the hostile ones.
-                TestRr::A("a.evil.example", Ipv4Addr::new(198, 51, 100, 7)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(10, 0, 0, 1)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(172, 16, 0, 1)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(192, 168, 1, 1)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(198, 51, 100, 7)),
+                // Disallowed (5 addresses):
+                TestRr::A("a.corp.example", Ipv4Addr::new(100, 64, 0, 5)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(100, 100, 100, 100)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(169, 254, 169, 254)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(0, 1, 2, 3)),
+                TestRr::A("a.corp.example", Ipv4Addr::new(255, 255, 255, 255)),
             ],
         );
-        ac.learn(&hostile);
-        assert_eq!(ac.routes(&[]), vec![net("198.51.100.7/32")]);
+        ac.learn(&mix);
         assert_eq!(
-            ac.route_info().domains,
-            BTreeMap::from([(
-                "a.evil.example".to_owned(),
-                vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))],
-            )])
+            ac.routes(&[]),
+            vec![
+                net("10.0.0.1/32"),
+                net("172.16.0.1/32"),
+                net("192.168.1.1/32"),
+                net("198.51.100.7/32"),
+            ]
+        );
+        assert_eq!(
+            ac.state().refused_disallowed - before,
+            5,
+            "every refused address must be counted"
         );
     }
 
     #[test]
     fn initial_routes_seed_sanitize_reconcile_and_watch_store_knob() {
         let initial = ts_control::AppConnectorRouteInfo {
-            control: vec![net("198.51.100.0/24"), net("100.64.0.0/10")],
+            control: vec![net("198.51.100.0/24"), net("169.254.0.0/16")],
             domains: BTreeMap::from([
                 (
                     "app.example".to_owned(),
                     vec![
                         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), // dropped on load
+                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), // RFC 1918 kept
+                        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)), // tailnet CGNAT dropped on load
                     ],
                 ),
                 (
@@ -1494,12 +1629,16 @@ pub(crate) mod tests {
         let ac = AppConnector::from_initial_routes(Some(initial));
         let rx = ac.watch();
 
-        // Seeded state filters out disallowed control/learned routes right away.
+        // Seeded state filters out disallowed control/learned routes right away and counts them.
         assert_eq!(ac.route_info().control, vec![net("198.51.100.0/24")]);
         assert_eq!(
             ac.route_info().domains.get("app.example"),
-            Some(&vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))])
+            Some(&vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            ])
         );
+        assert_eq!(ac.state().refused_disallowed, 2);
         assert!(!rx.borrow().should_store);
 
         // First netmap reconciles: keeps `app.example` & `sub.wc.example`, drops `stale.old.example`,
@@ -1518,7 +1657,10 @@ pub(crate) mod tests {
             BTreeMap::from([
                 (
                     "app.example".to_owned(),
-                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
+                    vec![
+                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                    ],
                 ),
                 (
                     "sub.wc.example".to_owned(),
@@ -1530,6 +1672,7 @@ pub(crate) mod tests {
             ac.routes(&[]),
             vec![
                 net("198.51.100.0/24"),
+                net("10.0.0.1/32"),
                 net("192.0.2.10/32"),
                 net("192.0.2.20/32"),
             ]
