@@ -23,7 +23,8 @@ Your code does not have to change for this version. A node now does some things 
 - **The state is `NeedsMachineAuth` when an admin takes back the approval of a node that runs.** Before, it
   stayed `Running`.
 - **`AsyncControlClient::connect` in `geiserx_ts_control` does not log a removed node in again.** Its stream then
-  gets no more maps and does not say why. Use `start_registered` to see the removal.
+  gets no more maps and does not say why. Use `start_registered` to see the removal. With a newer Headscale, both
+  streams get a map whose own node has an expired key.
 
 ## 0.77.1
 
