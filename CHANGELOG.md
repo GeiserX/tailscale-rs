@@ -85,6 +85,25 @@ Record breaking or significant changes here. All dates are UTC.
 * **auditlog:** never send a record to the admins of another tailnet ([9799b91](https://github.com/GeiserX/tailscale-rs/commit/9799b91e852a4c039278b7e415ca6de110e78a5b))
 * **auditlog:** send a record only once when the logger stops ([6447e9f](https://github.com/GeiserX/tailscale-rs/commit/6447e9f7a9af915c58881b7e775c7a1c787d2f5e))
 
+<!-- changelog.d -->
+### Change details
+
+* **audit log:** `Device::send_audit_log_as` sends a record only while the node has the node key that you name.
+  Without it, a login to another tailnet could send a waiting record to the admins of that tailnet.
+  * An `AuditLogger` that was stopped during a slow save no longer overwrites a record that the next logger of
+    the same store has just saved.
+  * `delete_audit_records` deletes the records of a profile. An `AuditLogger` that was stopped during a slow save
+    does not bring them back.
+  * `AuditLogger::enqueue` and `AuditLogger::start` now wait while another logger of the same store loads or
+    saves.
+  * `AuditLogger::flush_and_stop` waits for a send that is under way, up to its timeout. Before, it always
+    cancelled the send and repeated it, so an admin could see the record twice. A send that is not done at the
+    timeout still ends there, and the record is sent again after the next start.
+  * The error for a corrupt queue file names only the line and the column. Before, it could quote what a user
+    wrote. The `source` of `AuditStorageError::Corrupt` is now always of the category `Data`, so its `is_eof()`
+    and `is_syntax()` are false.
+<!-- /changelog.d -->
+
 ## [0.76.1](https://github.com/GeiserX/tailscale-rs/compare/v0.76.0...v0.76.1) (2027-01-01)
 
 
