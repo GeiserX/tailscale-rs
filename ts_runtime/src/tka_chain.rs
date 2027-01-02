@@ -33,6 +33,7 @@ use std::{
     time::Duration,
 };
 
+use futures::FutureExt as _;
 use tokio::sync::watch;
 use ts_control::TkaStatus;
 
@@ -801,6 +802,9 @@ impl AuthorityTask {
     /// drops the report; the task still ends with what it stored, for [`finish`](Self::finish). An
     /// admitted write holds the profile's lease, not the owner, so it finishes before a later owner
     /// starts even when this one is dropped without joining the task.
+    ///
+    /// A `sync` that panics is reported as a failed one: without a report the owner would go on
+    /// waiting for this task, and the maps that are held for it would never go out.
     fn spawn<S, R>(
         sync: S,
         store: ChainWriter,
@@ -811,11 +815,12 @@ impl AuthorityTask {
         R: Future<Output = ()> + Send + 'static,
     {
         let (cancel, mut cancelled) = watch::channel(false);
+        let sync = std::panic::AssertUnwindSafe(sync).catch_unwind();
         let handle = tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancelled.wait_for(|stop| *stop) => return None,
-                result = sync => result,
+                result = sync => result.unwrap_or(Err(TkaSyncDriverError::Panicked)),
             };
             let result = store_verified(result, &store, &cancelled).await;
             let stored = match &result {
@@ -1357,6 +1362,40 @@ mod tests {
             move |result, generation| send(tx, (result, generation)),
         );
         rx
+    }
+
+    /// A sync that panics ends as a failed one: the chain stays, the owner waits for nothing any more
+    /// (the runner holds the maps back while it does), and the next map asks again.
+    #[tokio::test]
+    async fn a_sync_that_panics_is_a_failed_sync() {
+        async fn panics() -> SyncResult {
+            panic!("a panic in the sync, on purpose")
+        }
+        let dir = scratch_dir("panicked-sync");
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let store = store_at(&dir).await;
+        store.commit(&h).await.expect("the first chain commits");
+        let mut owner = TkaAuthority::open(store).await;
+
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        owner.start(
+            SyncKind::Sync,
+            |_current| panics(),
+            move |result, generation| {
+                tx.send((result, generation)).ok();
+                std::future::ready(())
+            },
+        );
+        assert!(owner.syncs_lock());
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await;
+        let (result, generation) = report.expect("no time-out").expect("the task reports");
+        assert!(matches!(result, Err(TkaSyncDriverError::Panicked)));
+        assert!(owner.accept(result, generation).is_none());
+        assert!(!owner.syncs_lock(), "nothing waits for the task");
+        assert_eq!(held_head(&owner), Some(head(&h)), "H stays in force");
+        assert!(owner.needs_sync(&lock_on(&h2)), "the next map retries");
+        drop(owner);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Review 88 H1: with H stored, a sync to H' whose write fails reports a failure, so the owner

@@ -7919,6 +7919,16 @@ mod first_sync_hold_tests {
     /// for the first sync go out as one update, the newer map's.
     #[tokio::test]
     async fn a_failed_first_sync_admits_the_held_maps_and_the_next_map_waits_for_the_retry() {
+        first_sync_ends_with(unreachable()).await;
+    }
+
+    /// A panic before a chain was verified is no different from control not answering.
+    #[tokio::test]
+    async fn a_first_sync_that_panics_ends_like_one_that_control_does_not_answer() {
+        first_sync_ends_with(Err(TkaSyncDriverError::Panicked)).await;
+    }
+
+    async fn first_sync_ends_with(failure: SyncResult) {
         let mut rt = Harness::start().await;
         let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
         let (chain, signer) = lock(1);
@@ -7940,7 +7950,7 @@ mod first_sync_hold_tests {
                 map(&on, peers()),
                 None,
                 None,
-                starter(&tx, gate, unreachable()),
+                starter(&tx, gate, failure),
             )
             .await;
         rt.hold
