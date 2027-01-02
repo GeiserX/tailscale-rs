@@ -3,6 +3,21 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## Next version
+
+Your code does not have to change for this version, unless one of these is true for your program:
+
+- **It builds `Config` or `RelayServerStatus` with every field by hand.** Both have new public fields. End the
+  value of `Config` with `..Default::default()`. For `RelayServerStatus`, add `last_error` and
+  `disabled_by_control`.
+- **It runs an app connector for apps with link-local or reserved addresses.** The node no longer advertises
+  these, also if the policy of the tailnet names them. It also refuses a wider route from the policy that
+  contains such a range, for example `168.0.0.0/6`. Write the parts that you need as smaller routes. From DNS
+  answers, the node no longer learns addresses of the tailnet.
+
+An app connector now also advertises IPv6 addresses. If peers should reach the apps over IPv6, the rules of the
+tailnet must allow it.
+
 ## 0.77.2
 
 Your code does not have to change for this version. A node now does some things differently:

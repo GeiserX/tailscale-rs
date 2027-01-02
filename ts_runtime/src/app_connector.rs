@@ -1353,6 +1353,22 @@ pub(crate) mod tests {
         assert!(ac.routes(&[]).is_empty());
     }
 
+    /// A policy route that contains a refused range is refused as a whole.
+    #[test]
+    fn a_policy_route_around_a_refused_range_is_refused() {
+        for (route, want) in [
+            ("168.0.0.0/6", Some("link_local_v4")),
+            ("fe00::/8", Some("link_local_v6")),
+            ("10.0.0.0/8", None),
+            ("168.0.0.0/8", None),
+            ("10.1.2.3/8", Some("host_bits_set")),
+        ] {
+            assert_eq!(control_route_refusal_reason(net(route)), want, "{route}");
+        }
+        let ac = connector(&[], &["168.0.0.0/6", "10.0.0.0/8"]);
+        assert_eq!(ac.routes(&[]), vec![net("10.0.0.0/8")]);
+    }
+
     /// Go v1.106.0 `ipn/ipnlocal/local.go:9164-9190`.
     #[test]
     fn disallowed_routes_are_neither_learned_nor_advertised() {
