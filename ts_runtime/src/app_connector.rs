@@ -99,8 +99,12 @@ pub(crate) enum ObserveError {
 ///   cloud metadata), `224.0.0.0/4` (multicast), and `240.0.0.0/4` (reserved / broadcast).
 /// - Rejects `::/128`, `::1/128`, `fe80::/10` (link-local), and `ff00::/8` (multicast).
 ///
-/// Permits RFC 1918 private ranges and tailnet/4via6 prefixes (`fd7a:115c:a1e0:b1a::/64`) when
-/// explicitly written in admin policy, matching Go v1.106.8.
+/// - Rejects IPv6 prefixes that the forwarder always refuses ([`ts_control::is_never_forwarded`]),
+///   as for the user's own routes. A 4via6 prefix must be at least a `/96` with a site ID of at most
+///   16 bits, and lead to an IPv4 address that the node may dial.
+///
+/// Permits RFC 1918 private ranges and valid 4via6 prefixes when explicitly written in admin
+/// policy, matching Go v1.106.8.
 pub(crate) fn control_route_refusal_reason(ipp: IpNet) -> Option<&'static str> {
     if ipp != ipp.trunc() {
         return Some("host_bits_set");
@@ -158,8 +162,16 @@ pub(crate) fn control_route_refusal_reason(ipp: IpNet) -> Option<&'static str> {
         IpNet::V6(v6) => disallowed_v6
             .iter()
             .find(|(d, _)| prefixes_overlap_v6(*d, v6))
-            .map(|(_, reason)| *reason),
+            .map(|(_, reason)| *reason)
+            .or_else(|| ts_control::is_never_forwarded(ipp).then_some("never_forwarded_v6")),
     }
+}
+
+/// Whether the advertised `route` makes `other` needless. The forwarder takes a 4via6 address only
+/// with a 4via6 route, so a wider route such as `fd00::/8` does not cover one. `route` is valid.
+fn covers(route: &IpNet, other: &IpNet) -> bool {
+    let is_via = |net: &IpNet| net.prefix_len() >= 64 && ts_control::is_4via6(net.addr());
+    route.contains(other) && (is_via(route) || !is_via(other))
 }
 
 /// Whether `ipp` is permitted as an admin-configured App Connector route.
@@ -599,8 +611,12 @@ impl AppConnector {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn publish_snapshot(&self, snap: AppConnectorRouteSnapshot) {
+    /// Publish the state as it is now. It is read inside the channel's lock, so a late caller cannot put
+    /// an older state over a newer one. Do not call this with the state locked: a subscriber may hold
+    /// the channel's value and ask for the state.
+    fn publish_snapshot(&self) {
         self.snapshot_tx.send_if_modified(|current| {
+            let snap = self.state().snapshot();
             if *current == snap {
                 false
             } else {
@@ -627,10 +643,11 @@ impl AppConnector {
     pub(crate) fn routes(&self, user_routes: &[IpNet]) -> Vec<IpNet> {
         let s = self.state();
         let mut ranges = user_routes.to_vec();
-        ranges.retain(|r| r.prefix_len() != 0);
+        // The node does not advertise these, so they cover nothing.
+        ranges.retain(|r| r.prefix_len() != 0 && !ts_control::is_never_forwarded(*r));
         let mut routes = Vec::new();
         for route in &s.config.routes {
-            if allowed_auto_route(*route) && !ranges.iter().any(|r| r.contains(route)) {
+            if allowed_auto_route(*route) && !ranges.iter().any(|r| covers(r, route)) {
                 ranges.push(*route);
                 routes.push(*route);
             }
@@ -677,7 +694,7 @@ impl AppConnector {
     pub(crate) fn reconfig_from_self_node(&self, self_node: &ts_control::Node) {
         let should_store =
             ts_control::ControlKnobs::from_cap_map(&self_node.cap_map).appc_store_routes;
-        let snap = {
+        {
             let mut s = self.state();
             s.should_store = should_store;
             match extract_config_from_self_node(self_node) {
@@ -686,9 +703,8 @@ impl AppConnector {
                 }
                 Err(e) => tracing::warn!(error = %e, "invalid app connector capability"),
             }
-            s.snapshot()
-        };
-        self.publish_snapshot(snap);
+        }
+        self.publish_snapshot();
         self.changed.notify_one();
     }
 
@@ -715,7 +731,7 @@ impl AppConnector {
     fn observe_at(&self, asked: Generation, res: &[u8], now: Instant) -> Result<(), ObserveError> {
         let (cname_chain, address_records) = parse_dns_answers(res)?;
         let mut changed = false;
-        let snap = {
+        {
             let mut s = self.state();
             if s.generation != asked {
                 return Ok(());
@@ -739,10 +755,9 @@ impl AppConnector {
                     }
                 }
             }
-            changed.then(|| s.snapshot())
-        };
-        if let Some(snap) = snap {
-            self.publish_snapshot(snap);
+        }
+        if changed {
+            self.publish_snapshot();
             self.changed.notify_one();
         }
         Ok(())
@@ -752,7 +767,7 @@ impl AppConnector {
     /// edits `AdvertiseRoutes` (`ipn/ipnlocal/local.go:5521-5534`): it clears the connector, and
     /// the netmap then configures it again. The caller applies the new routes.
     pub(crate) fn forget_learned(&self) {
-        let snap = {
+        {
             let mut s = self.state();
             let State {
                 config, domains, ..
@@ -763,23 +778,21 @@ impl AppConnector {
             }
             s.total_addrs = 0;
             s.next_generation();
-            s.snapshot()
-        };
-        self.publish_snapshot(snap);
+        }
+        self.publish_snapshot();
     }
 
     /// Forget everything, for a logout. Nothing is learned until the next configuration, which has
     /// its own [`Generation`].
     pub(crate) fn reset(&self) {
-        let snap = {
+        {
             let mut s = self.state();
             *s = State {
                 generation: s.generation,
                 ..State::default()
             };
-            s.snapshot()
-        };
-        self.publish_snapshot(snap);
+        }
+        self.publish_snapshot();
         self.changed.notify_one();
     }
 }
@@ -799,30 +812,14 @@ impl AppConnector {
 /// Quad100 traffic while still permitting admin policy 4via6 routes in
 /// [`control_route_refusal_reason`].
 fn learned_refusal_reason(addr: IpAddr) -> Option<&'static str> {
-    if let Some(reason) = control_route_refusal_reason(IpNet::from(addr)) {
-        return Some(reason);
-    }
+    let tailnet_cgnat = ipnet::Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 0), 10).expect("valid");
+    let tailnet_ula = ipnet::Ipv6Net::new(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48)
+        .expect("valid");
     match addr {
-        IpAddr::V4(v4) => {
-            let tailnet_cgnat =
-                ipnet::Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 0), 10).expect("valid");
-            if tailnet_cgnat.contains(&v4) {
-                return Some("tailnet_cgnat_v4");
-            }
-            None
-        }
-        IpAddr::V6(v6) => {
-            if v6.to_ipv4_mapped().is_some() {
-                return Some("ipv4_mapped_v6");
-            }
-            let tailnet_ula =
-                ipnet::Ipv6Net::new(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48)
-                    .expect("valid");
-            if tailnet_ula.contains(&v6) {
-                return Some("tailnet_ula_v6");
-            }
-            None
-        }
+        IpAddr::V4(v4) if tailnet_cgnat.contains(&v4) => Some("tailnet_cgnat_v4"),
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some("ipv4_mapped_v6"),
+        IpAddr::V6(v6) if tailnet_ula.contains(&v6) => Some("tailnet_ula_v6"),
+        _ => control_route_refusal_reason(IpNet::from(addr)),
     }
 }
 
@@ -1209,7 +1206,7 @@ pub(crate) mod tests {
     fn ipv6_aaaa_learning_and_4via6_policy_routes_and_disallowed_ipv6_refusals() {
         let ac = connector(
             &["app.example", "*.v6.example"],
-            &["fd7a:115c:a1e0:b1a::/64"],
+            &["fd7a:115c:a1e0:b1a:0:7::/96"],
         );
         let before = ac.state().refused_disallowed;
         let resp = build_dns_response(
@@ -1232,7 +1229,7 @@ pub(crate) mod tests {
         assert_eq!(
             ac.routes(&[]),
             vec![
-                net("fd7a:115c:a1e0:b1a::/64"),
+                net("fd7a:115c:a1e0:b1a:0:7::/96"),
                 net("2001:db8::42/128"),
                 net("fd00:1234::5/128"),
             ]
@@ -1420,6 +1417,52 @@ pub(crate) mod tests {
             ac.routes(&user),
             vec![net("10.1.0.0/16"), net("192.0.2.200/32")]
         );
+    }
+
+    /// The forwarder takes a 4via6 address only with a 4via6 route, so a wide route must not hide one.
+    #[test]
+    fn only_a_4via6_route_covers_a_4via6_route() {
+        let (wide, site) = ("fd00::/8", "fd7a:115c:a1e0:b1a:0:7::/96");
+        let host = "fd7a:115c:a1e0:b1a:0:7:10.1.2.3/128";
+        let ac = connector(&[], &[wide, site, host]);
+        let routes = ac.routes(&[]);
+        assert_eq!(routes, vec![net(wide), net(site)]);
+        let forwarded = ts_forwarder::RouteTable::new(routes);
+        let via = "fd7a:115c:a1e0:b1a:0:7:10.1.2.3".parse().unwrap();
+        assert!(forwarded.classify(via).is_some());
+
+        // The same for the routes of the user. The node does not advertise the last one.
+        let ac = connector(&[], &[site]);
+        assert!(ac.routes(&[net(site)]).is_empty());
+        for user in [wide, "fd7a:115c:a1e0:b1a::/64"] {
+            assert_eq!(ac.routes(&[net(user)]), vec![net(site)], "{user}");
+        }
+        // Other routes are still covered.
+        let ac = connector(&[], &["fd00:1::/32"]);
+        assert!(ac.routes(&[net(wide)]).is_empty());
+    }
+
+    /// A late publisher must not put its older state over what another answer taught since.
+    #[test]
+    fn a_late_publisher_sends_the_newest_state() {
+        let ac = connector(&["app.example"], &[]);
+        let rx = ac.watch();
+        std::thread::scope(|scope| {
+            // While the value is borrowed, the first answer is learned but not published.
+            let held = rx.borrow();
+            scope.spawn(|| ac.learn(&answer("app.example", &[1])));
+            while ac.state().total_addrs == 0 {
+                std::thread::yield_now();
+            }
+            let second = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+            assert!(
+                ac.state()
+                    .learn("app.example", second, Instant::now(), ac.limits)
+            );
+            drop(held);
+        });
+        assert_eq!(rx.borrow().route_info.domains["app.example"].len(), 2);
+        assert_eq!(rx.borrow().route_info, ac.route_info());
     }
 
     /// The connector never owns a route of the user, so a logout cannot take it away.
@@ -1660,6 +1703,13 @@ pub(crate) mod tests {
             "::1/128",
             "fe80::1/128",
             "ff02::1/128",
+            // The forwarder refuses these: no site, a site ID over 16 bits, a target on the host itself.
+            "fd7a:115c:a1e0:b1a::/64",
+            "fd7a:115c:a1e0:b1a::/95",
+            "fd7a:115c:a1e0:b1a:1:7::/96",
+            "fd7a:115c:a1e0:b1a:0:7:127.0.0.0/104",
+            "fd7a:115c:a1e0::/48",
+            "::ffff:10.0.0.0/104",
         ] {
             assert!(!allowed_auto_route(net(bad)), "{bad} must be disallowed");
         }
@@ -1669,7 +1719,9 @@ pub(crate) mod tests {
             "172.16.0.0/12",
             "192.168.10.0/24",
             "100.64.0.0/10",
-            "fd7a:115c:a1e0:b1a::/64",
+            "fd00::/8",
+            "fd7a:115c:a1e0:b1a:0:7::/96",
+            "fd7a:115c:a1e0:b1a:0:7:10.1.0.0/112",
         ] {
             assert!(allowed_auto_route(net(good)), "{good} must be allowed");
         }
@@ -1732,7 +1784,11 @@ pub(crate) mod tests {
     #[test]
     fn initial_routes_seed_sanitize_reconcile_and_watch_store_knob() {
         let initial = ts_control::AppConnectorRouteInfo {
-            control: vec![net("198.51.100.0/24"), net("169.254.0.0/16")],
+            control: vec![
+                net("198.51.100.0/24"),
+                net("169.254.0.0/16"),
+                net("fd7a:115c:a1e0:b1a::/64"),
+            ],
             domains: BTreeMap::from([
                 (
                     "app.example".to_owned(),
@@ -1765,7 +1821,7 @@ pub(crate) mod tests {
                 IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             ])
         );
-        assert_eq!(ac.state().refused_disallowed, 2);
+        assert_eq!(ac.state().refused_disallowed, 3);
         assert!(!rx.borrow().should_store);
 
         // First netmap reconciles: keeps `app.example` & `sub.wc.example`, drops `stale.old.example`,

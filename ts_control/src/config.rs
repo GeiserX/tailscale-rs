@@ -694,9 +694,12 @@ pub struct Config {
     ///
     /// When `true`, registration and map requests send `HostInfo.AppConnector = true` and the
     /// runtime runs the subnet-mode App Connector subsystem (`ts_runtime::app_connector`): it
-    /// learns IPv4 addresses from PeerAPI DNS answers for configured domains, advertises
-    /// control's routes and the learned ones, and serves c2n `GET /appconnector/routes`. What it
-    /// learned is not saved: `store-appc-routes` (Go `ipn/ipnlocal/local.go:9118-9160`) does nothing.
+    /// learns IPv4 and IPv6 addresses from PeerAPI DNS answers for configured domains, advertises
+    /// control's routes and the learned ones, and serves c2n `GET /appconnector/routes`. It does not
+    /// save what it learned. The program can do that: `Runtime::watch_app_connector_routes` in
+    /// `ts_runtime` gives each change, with the `store-appc-routes` wish of control (Go
+    /// `ipn/ipnlocal/local.go:9118-9160`), and
+    /// [`app_connector_initial_routes`](Self::app_connector_initial_routes) takes it at the next start.
     /// Peers reach an advertised address only on the ports that the forwarder serves
     /// ([`forward_tcp_ports`](Self::forward_tcp_ports), [`forward_udp_ports`](Self::forward_udp_ports)
     /// or [`forward_all_ports`](Self::forward_all_ports)), and none is on by default.
@@ -1358,7 +1361,7 @@ pub fn filter_advertise_routes(
     for net in routes {
         if net.prefix_len() == 0 {
             tracing::warn!(prefix = %net, "not advertised: an exit node is offered with its own setting");
-        } else if matches!(net, ipnet::IpNet::V6(net) if is_never_forwarded(net)) {
+        } else if is_never_forwarded(net) {
             tracing::warn!(prefix = %net, "not advertised: this node forwards nothing to this range");
         } else if !out.contains(&net) {
             out.push(net);
@@ -1367,8 +1370,11 @@ pub fn filter_advertise_routes(
     out
 }
 
-/// Whether the forwarder refuses every address of `net`.
-fn is_never_forwarded(net: ipnet::Ipv6Net) -> bool {
+/// Whether the forwarder refuses every address of `net`, so that [`filter_advertise_routes`] drops it.
+pub fn is_never_forwarded(net: ipnet::IpNet) -> bool {
+    let ipnet::IpNet::V6(net) = net else {
+        return false;
+    };
     let segments = net.addr().segments();
     if net.prefix_len() >= 64 && crate::is_4via6(net.addr().into()) {
         // After the /64 come 32 bits of site ID, of which the high half is zero, and the IPv4 address.

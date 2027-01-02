@@ -97,7 +97,7 @@ pub use config::{
     AppConnectorRouteInfo, C2nState, Config, ConfigError, DEFAULT_CONTROL_SERVER,
     DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme, LinuxNetfilter, LocalApi,
     NetfilterMode, PortMapperOptions, ProgramInfo, TransportMode, TunConfig, exit_node_routes,
-    filter_advertise_routes, services_hash,
+    filter_advertise_routes, is_never_forwarded, services_hash,
 };
 #[cfg(feature = "async_tokio")]
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
