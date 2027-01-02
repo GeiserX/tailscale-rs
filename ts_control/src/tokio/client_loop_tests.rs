@@ -657,6 +657,74 @@ async fn watchdog_reconnects_a_silent_poll_and_recovers_health() {
     }
 }
 
+/// Headscale answers each poll of a node with an expired key with one netmap, and then ends the
+/// stream. The polls slow down instead of following each other at once. A login starts them afresh.
+#[tokio::test(start_paused = true)]
+async fn polls_that_end_soon_after_their_netmap_slow_down() {
+    let mut client = start(|_| FakeControl {
+        stream_prefix: frames(&[SELF_AND_PEER]),
+        stream_ends_after: Some(Duration::from_millis(1)),
+        ..Default::default()
+    });
+    let mut at = Vec::new();
+    for _ in 0..30 {
+        let (_, t) = client
+            .next_request("/machine/map", |json| json["Stream"] == true)
+            .await;
+        client.next_frame().await;
+        at.push(t);
+    }
+    let waits: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    // `n²·10ms` with a jitter of half.
+    assert!(waits[1] < Duration::from_millis(100), "{waits:?}");
+    assert!(waits[20] >= Duration::from_secs(2), "{waits:?}");
+    assert!(waits[28] >= Duration::from_millis(3900), "{waits:?}");
+
+    let login = Instant::now();
+    client.login(UNFLAGGED);
+    let (_, t) = client
+        .next_request("/machine/map", |json| json["Stream"] == true)
+        .await;
+    assert!(t - login < Duration::from_millis(100), "{:?}", t - login);
+    client.next_frame().await;
+    let (_, next) = client
+        .next_request("/machine/map", |json| json["Stream"] == true)
+        .await;
+    assert!(next - t < Duration::from_millis(100), "{:?}", next - t);
+}
+
+/// A poll that went on after its netmap is followed by the next one at once, also if short ones
+/// came before it.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_went_on_is_followed_at_once() {
+    const LONG: Duration = Duration::from_secs(20);
+    let mut client = start(|attempt| FakeControl {
+        stream_prefix: frames(&[SELF_AND_PEER]),
+        stream_ends_after: Some(if attempt < 15 {
+            Duration::from_millis(1)
+        } else {
+            LONG
+        }),
+        ..Default::default()
+    });
+    let mut at = Vec::new();
+    for _ in 0..18 {
+        let (_, t) = client
+            .next_request("/machine/map", |json| json["Stream"] == true)
+            .await;
+        client.next_frame().await;
+        at.push(t);
+    }
+    let waits: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(waits[14] >= Duration::from_millis(900), "{waits:?}");
+    for wait in &waits[15..] {
+        assert!(
+            *wait >= LONG && *wait < LONG + Duration::from_millis(100),
+            "{waits:?}"
+        );
+    }
+}
+
 /// The netmap cache follows the client's map polls: a poll control answers with a fresh session
 /// starts the cached netmap afresh, and one it resumes continues it. Each poll asks to resume the
 /// session the one before it named. Every map status carries the cache acknowledgement, which
