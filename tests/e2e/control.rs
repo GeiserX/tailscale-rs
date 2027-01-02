@@ -87,6 +87,18 @@ impl Node {
         self.offered.iter().any(|route| route == prefix)
     }
 
+    /// Whether the node told control that it listens on `port`.
+    pub fn listens_on(&self, port: u16) -> bool {
+        let suffix = format!(":{port}");
+        let mut all = self.endpoints.as_array().into_iter().flatten();
+        all.any(|e| e.as_str().unwrap().ends_with(&suffix))
+    }
+
+    /// The disco key it told control last.
+    pub fn disco(&self) -> &Value {
+        &self.disco
+    }
+
     pub fn ip(&self) -> Ipv4Addr {
         Ipv4Addr::new(100, 64, 0, self.id as u8)
     }

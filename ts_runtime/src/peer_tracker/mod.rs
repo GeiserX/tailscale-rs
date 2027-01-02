@@ -216,6 +216,10 @@ struct EndpointDisco {
     tsmp: Option<DiscoPublicKey>,
     /// Whether [`tsmp`](Self::tsmp) is the active key (Go `endpointDisco.tsmpActive`).
     tsmp_active: bool,
+    /// Whether [`tsmp`](Self::tsmp) is the key of a peer process that is gone. It is then no longer
+    /// accepted ([`inactive_key`](Self::inactive_key)), but it stays here, so that a late
+    /// advertisement of it is an unchanged key. In Go the key is gone from `peerMap.nodesOfDisco`.
+    tsmp_retired: bool,
 }
 
 impl EndpointDisco {
@@ -241,22 +245,35 @@ impl EndpointDisco {
     /// Replace the control-learned key, leaving any TSMP-learned key in place — Go
     /// [`endpoint.updateDiscoKey`].
     ///
-    /// Control's key is always recorded in control's own slot, but it takes the *active* slot only
-    /// if no TSMP-learned key already holds it: Go `epDisco.tsmpActive = old.tsmpActive ||
-    /// key.IsZero()`. A key the peer told us itself is better evidence than a control server that
-    /// is, by construction, the slower of the two sources — so control changing its mind no longer
-    /// preempts an active TSMP key. Upstream returns to control's key when disco is actually
-    /// *received* under it (`endpoint.checkAndUpdateDiscoKey`), not when control asserts it.
+    /// Control's key is always recorded in control's own slot. An active TSMP-learned key stays
+    /// active: a key the peer told us itself is better evidence than control, which is the slower of
+    /// the two sources. Upstream then returns to control's key when disco is *received* under it
+    /// (`endpoint.checkAndUpdateDiscoKey`).
     ///
-    /// An absent (Go: zero) control key still hands the slot to the TSMP key, if there is one. When
-    /// there is neither key, the caller drops the whole entry ([`is_empty`](Self::is_empty)) — which
-    /// is what stops an active TSMP slot with no TSMP key in it outliving this call, exactly as Go
-    /// nils the endpoint's `disco` pointer in the same case.
+    /// The exception is a peer that restarted: the TSMP key is the one control had sent, and control
+    /// now sends another. That one is newer, so it becomes active. Else a peer that restarts
+    /// where no relay works is lost, because we ping it under a key that it no longer has. We no
+    /// longer accept the old key either: Go takes it out of `peerMap.nodesOfDisco`
+    /// (`peerMap.upsertEndpoint`).
     ///
-    /// [`endpoint.updateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
+    /// An absent (Go: zero) control key still hands the slot to the TSMP key, if there is one and it
+    /// is not from before a restart: the peer then has no active key until control sends the next one.
+    /// Go deletes the endpoint of a peer without a key (`Conn.upsertPeerLocked`), and with it the old
+    /// key.
+    ///
+    /// When there is neither key, the caller drops the whole entry ([`is_empty`](Self::is_empty)) —
+    /// which is what stops an active TSMP slot with no TSMP key in it outliving this call, exactly as
+    /// Go nils the endpoint's `disco` pointer in the same case.
+    ///
+    /// [`endpoint.updateDiscoKey`]: https://github.com/tailscale/tailscale/blob/v1.106.8/wgengine/magicsock/endpoint.go#L1563
     fn update_from_control(&mut self, key: Option<DiscoPublicKey>) {
+        if key.is_none() {
+            self.tsmp_active = !self.tsmp_retired;
+        } else if self.tsmp.is_some() && self.control == self.tsmp && key != self.control {
+            self.tsmp_active = false;
+            self.tsmp_retired = true;
+        }
         self.control = key;
-        self.tsmp_active = self.tsmp_active || key.is_none();
     }
 
     /// Replace the TSMP-learned key, leaving the control-learned key in place — Go
@@ -264,19 +281,21 @@ impl EndpointDisco {
     fn update_from_tsmp(&mut self, key: Option<DiscoPublicKey>) {
         self.tsmp = key;
         self.tsmp_active = key.is_some();
+        self.tsmp_retired = false;
     }
 
     /// The peer's other known key: the slot that is not active, when it holds a key that differs
     /// from the active one.
     ///
     /// This is what makes ingress under the peer's *other* key resolvable
-    /// ([`PeerDb::set_inactive_disco_key`]). `None` when the inactive slot is empty or holds the
-    /// same key as the active one — there is no second key to accept in either case.
+    /// ([`PeerDb::set_inactive_disco_key`]). `None` when the inactive slot is empty, holds the same
+    /// key as the active one, or holds the key from before a restart of the peer — there is no second
+    /// key to accept in any of these cases.
     fn inactive_key(&self) -> Option<DiscoPublicKey> {
         let inactive = if self.tsmp_active {
             self.control
         } else {
-            self.tsmp
+            self.tsmp.filter(|_| !self.tsmp_retired)
         };
 
         inactive.filter(|k| Some(*k) != self.key())
@@ -300,15 +319,10 @@ impl EndpointDisco {
             return Some(false);
         }
 
-        // Not the active key. Go's compare-and-swap on `tsmpActive`: whichever slot holds it
-        // becomes the active one. Control's slot is tried first only for determinism — the two
-        // holding the same key is already handled by the equality check above.
-        if self.control == Some(key) {
-            self.tsmp_active = false;
-            return Some(true);
-        }
-        if self.tsmp == Some(key) {
-            self.tsmp_active = true;
+        // Not the active key. Go's compare-and-swap on `tsmpActive`: the other slot becomes the
+        // active one, if it holds this key and we still accept it.
+        if self.inactive_key() == Some(key) {
+            self.tsmp_active = !self.tsmp_active;
             return Some(true);
         }
 
@@ -331,10 +345,11 @@ impl EndpointDisco {
 /// effective key). So a map that merely restates the key control already sent leaves an active
 /// TSMP key alone — which is the entire point of the advertisement, whose motivating case is a peer
 /// whose key control has not caught up with. Control genuinely changing its mind is *recorded* in
-/// control's slot, but it does not take the active slot back from a TSMP-learned key: upstream
-/// switches back only when disco is received under control's key
-/// (`endpoint.checkAndUpdateDiscoKey`). See [`EndpointDisco::update_from_control`]. Control's key is
-/// always `wire`'s, never the installed view's, which carries the effective key.
+/// control's slot. It takes the active slot back from a TSMP-learned key only if that key is the one
+/// control had sent before, which means that the peer restarted. Otherwise upstream switches back
+/// when disco is received under control's key (`endpoint.checkAndUpdateDiscoKey`). See
+/// [`EndpointDisco::update_from_control`]. Control's key is always `wire`'s, never the installed
+/// view's, which carries the effective key.
 ///
 /// The row lands in the db carrying the *effective* key ([`EndpointDisco::key`]), so the disco
 /// index and every send path resolve against the key we would actually send to; the other known
@@ -7152,7 +7167,8 @@ mod tsmp_disco_key_tests {
 
     /// The rule this whole pair of slots exists to express: once the peer has told us its key over
     /// TSMP, control changing its mind is *recorded* but does not take the active slot back — Go
-    /// `endpoint.updateDiscoKey`'s `epDisco.tsmpActive = old.tsmpActive || key.IsZero()`.
+    /// `endpoint.updateDiscoKey`'s default case. Here the two keys differ; for a peer that restarted, see
+    /// [`a_peer_that_starts_again_is_reached_under_controls_new_key`].
     ///
     /// Control is the slower source; a key the peer sent us itself is the better evidence. Upstream
     /// hands the slot back only when disco is actually *received* under control's key
@@ -7207,6 +7223,140 @@ mod tsmp_disco_key_tests {
         );
     }
 
+    /// A tracker with a peer whose program started again: control and the peer had both told us
+    /// `old`, and now control sends `new`.
+    fn tracker_with_restarted_peer(old: [u8; 32], new: [u8; 32]) -> (PeerTracker, PeerId) {
+        let (mut tracker, peer) = tracker_with_control_peer(Some(old));
+        assert!(tracker.learn_disco_key(peer, old.into()));
+        tracker.apply_peer_update(&control_full(Some(new)), local_now());
+        (tracker, peer)
+    }
+
+    /// Asserts that `active` is the key we send to, and that `refused` is not accepted from the peer.
+    fn assert_only_key(
+        tracker: &mut PeerTracker,
+        peer: PeerId,
+        active: [u8; 32],
+        refused: [u8; 32],
+    ) {
+        let (active, refused) = (active.into(), refused.into());
+        assert_eq!(effective_key(tracker, peer), Some(active));
+        assert_eq!(
+            ingress_match(tracker, active),
+            Some((peer, peer_db::DiscoKeyMatch::Active))
+        );
+        assert_eq!(ingress_match(tracker, refused), None);
+        assert!(!tracker.observe_disco_key(peer, refused));
+        assert_eq!(effective_key(tracker, peer), Some(active));
+    }
+
+    /// A peer that starts again has a new disco key, and control is often the first to tell. The key
+    /// that the peer itself told us is then the one from before. Go has this case since 1.106
+    /// ("Peer restarted" in `endpoint.updateDiscoKey`), also for a peer that restarts many times.
+    #[tokio::test]
+    async fn a_peer_that_starts_again_is_reached_under_controls_new_key() {
+        let keys = [FROM_CONTROL, CONTROL_CAUGHT_UP, ADVERTISED, READVERTISED];
+        let (mut tracker, peer) = tracker_with_control_peer(Some(keys[0]));
+        for pair in keys.windows(2) {
+            assert!(tracker.learn_disco_key(peer, pair[0].into()));
+            tracker.apply_peer_update(&control_full(Some(pair[1])), local_now());
+            assert_only_key(&mut tracker, peer, pair[1], pair[0]);
+        }
+
+        // It also restarts before it has told us its key.
+        let (mut tracker, peer) = tracker_with_restarted_peer(keys[0], keys[1]);
+        tracker.apply_peer_update(&control_full(Some(keys[2])), local_now());
+        assert_only_key(&mut tracker, peer, keys[2], keys[1]);
+        assert_only_key(&mut tracker, peer, keys[2], keys[0]);
+    }
+
+    /// The same, when the new key comes from the peer first and from control later.
+    #[tokio::test]
+    async fn a_peer_that_starts_again_can_tell_its_new_key_before_control() {
+        let keys = [FROM_CONTROL, CONTROL_CAUGHT_UP, ADVERTISED];
+        let (mut tracker, peer) = tracker_with_control_peer(Some(keys[0]));
+        assert!(tracker.learn_disco_key(peer, keys[0].into()));
+        for pair in keys.windows(2) {
+            let new = DiscoPublicKey::from(pair[1]);
+            assert!(tracker.learn_disco_key(peer, new));
+            assert_eq!(effective_key(&tracker, peer), Some(new));
+            tracker.apply_peer_update(&control_full(Some(pair[1])), local_now());
+            assert_only_key(&mut tracker, peer, pair[1], pair[0]);
+        }
+    }
+
+    /// The old key of a peer that started again can still arrive late over TSMP. It is no news then,
+    /// and a frame under it changes nothing.
+    #[tokio::test]
+    async fn the_old_key_of_a_peer_that_started_again_does_not_come_back() {
+        let (mut tracker, peer) = tracker_with_restarted_peer(FROM_CONTROL, CONTROL_CAUGHT_UP);
+        assert!(!tracker.learn_disco_key(peer, FROM_CONTROL.into()));
+        assert_only_key(&mut tracker, peer, CONTROL_CAUGHT_UP, FROM_CONTROL);
+
+        // The same map again keeps it out too.
+        tracker.apply_peer_update(&control_full(Some(CONTROL_CAUGHT_UP)), local_now());
+        assert_only_key(&mut tracker, peer, CONTROL_CAUGHT_UP, FROM_CONTROL);
+
+        // Control can give the peer that key again.
+        tracker.apply_peer_update(&control_full(Some(FROM_CONTROL)), local_now());
+        assert_only_key(&mut tracker, peer, FROM_CONTROL, CONTROL_CAUGHT_UP);
+    }
+
+    /// The same when control then sends no key: the peer has none until control sends the next one.
+    #[tokio::test]
+    async fn no_key_from_control_does_not_bring_the_old_key_back() {
+        let (mut tracker, peer) = tracker_with_restarted_peer(FROM_CONTROL, CONTROL_CAUGHT_UP);
+        tracker.apply_peer_update(&control_full(None), local_now());
+        for _ in 0..2 {
+            assert_eq!(effective_key(&tracker, peer), None);
+            for key in [FROM_CONTROL, CONTROL_CAUGHT_UP] {
+                assert_eq!(ingress_match(&tracker, key.into()), None);
+                assert!(!tracker.observe_disco_key(peer, key.into()));
+            }
+            // It arrives late over TSMP.
+            assert!(!tracker.learn_disco_key(peer, FROM_CONTROL.into()));
+        }
+        tracker.apply_peer_update(&control_full(Some(ADVERTISED)), local_now());
+        assert_only_key(&mut tracker, peer, ADVERTISED, FROM_CONTROL);
+    }
+
+    /// Control's key is active after a frame under it. Control then catches up with the key that the
+    /// peer told us, and later sends another: the peer started again.
+    #[tokio::test]
+    async fn a_restart_also_retires_a_key_that_control_made_active() {
+        let (mut tracker, peer) = tracker_with_control_peer(Some(FROM_CONTROL));
+        assert!(tracker.learn_disco_key(peer, ADVERTISED.into()));
+        assert!(tracker.observe_disco_key(peer, FROM_CONTROL.into()));
+        tracker.apply_peer_update(&control_full(Some(ADVERTISED)), local_now());
+        assert_only_key(&mut tracker, peer, ADVERTISED, FROM_CONTROL);
+        tracker.apply_peer_update(&control_full(Some(CONTROL_CAUGHT_UP)), local_now());
+        assert_only_key(&mut tracker, peer, CONTROL_CAUGHT_UP, ADVERTISED);
+    }
+
+    /// Only a restart retires a key. The same two keys, with control's made active by a frame under
+    /// it, are both accepted. So is the next key that a peer tells after a restart.
+    #[tokio::test]
+    async fn a_key_that_was_not_replaced_by_a_restart_is_still_accepted() {
+        let control = DiscoPublicKey::from(CONTROL_CAUGHT_UP);
+        let inactive = Some(peer_db::DiscoKeyMatch::Inactive);
+        let (mut switched, peer) = tracker_with_control_peer(Some(CONTROL_CAUGHT_UP));
+        assert!(switched.learn_disco_key(peer, FROM_CONTROL.into()));
+        let (mut restarted, other) = tracker_with_restarted_peer(FROM_CONTROL, CONTROL_CAUGHT_UP);
+        assert!(restarted.learn_disco_key(other, ADVERTISED.into()));
+
+        for (tracker, peer, told) in [
+            (&mut switched, peer, DiscoPublicKey::from(FROM_CONTROL)),
+            (&mut restarted, other, DiscoPublicKey::from(ADVERTISED)),
+        ] {
+            assert_eq!(effective_key(tracker, peer), Some(told));
+            assert!(tracker.observe_disco_key(peer, control));
+            assert_eq!(effective_key(tracker, peer), Some(control));
+            assert_eq!(ingress_match(tracker, told).map(|(_, m)| m), inactive);
+            assert!(tracker.observe_disco_key(peer, told));
+            assert_eq!(effective_key(tracker, peer), Some(told));
+        }
+    }
+
     /// The sticky flag must not strand a peer that never had a TSMP key: control sending nothing
     /// leaves no key material at all, and the key control sends next must become the active one.
     ///
@@ -7234,7 +7384,7 @@ mod tsmp_disco_key_tests {
         );
     }
 
-    /// The other half of `tsmpActive = old.tsmpActive || key.IsZero()`, in the one state where the
+    /// The other half of that rule (`old.tsmpActive`, or a zero key), in the one state where the
     /// left operand is false *and* a TSMP key exists: after disco was received under control's key,
     /// which is upstream's only route back to control holding the active slot
     /// (`endpoint.checkAndUpdateDiscoKey`).
