@@ -85,7 +85,9 @@ Record breaking or significant changes here. All dates are UTC.
 <!-- changelog.d -->
 ### Change details
 
-* **packetfilter:** Follow Go for `block_incoming`.
+* **shields up:** With `block_incoming`, a node now also refuses new connections of peers through the routes that it
+  advertises, as a Go node does: to its subnets, and to the internet if it is an exit node. It then does not
+  answer the DNS questions of peers either. Replies to what the node opened still arrive.
 <!-- /changelog.d -->
 
 ## [0.77.0](https://github.com/GeiserX/tailscale-rs/compare/v0.76.2...v0.77.0) (2027-01-02)

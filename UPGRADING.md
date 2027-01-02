@@ -3,7 +3,18 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
-## Next version
+## 0.77.1
+
+Your code does not have to change for this version, unless your node has `block_incoming` on and peers use it as
+a subnet router, an exit node or an app connector, or for its DNS. It now refuses their new connections there too,
+as a Go node does. To go on serving them, do this in this order:
+
+1. Change the rules of your tailnet first. Allow peers the subnets, the apps or the internet behind the node, and
+   nothing on the address of the node itself. There is one exception: an exit node or app connector that answers
+   DNS for peers needs TCP to its `peerapi_port`.
+2. Then turn `block_incoming` off. From then on, only these rules keep peers away from the node itself.
+
+## 0.77.0
 
 Your code does not have to change for this version, unless one of these is true for your node:
 
