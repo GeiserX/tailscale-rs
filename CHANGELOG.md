@@ -75,6 +75,24 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.77.0](https://github.com/GeiserX/tailscale-rs/compare/v0.76.2...v0.77.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **exit:** a default route in `advertise_routes` no longer makes a node an exit node: set `advertise_exit_node`. A node with `peerapi_port` that is neither an exit node nor an App Connector answers the DNS questions of peers with the HTTP status 403.
+
+### Bug Fixes
+
+* **exit:** answer the DNS questions of peers also without accept_dns ([28311bf](https://github.com/GeiserX/tailscale-rs/commit/28311bf9dd013350d583f22338e00e34a77fcb18))
+* **exit:** answer the DNS questions of peers with the host's DNS server ([54fe0a4](https://github.com/GeiserX/tailscale-rs/commit/54fe0a42121fbcdefc930e45a897d84ceffaf268))
+* **exit:** carry internet traffic only while the node is an exit node ([68df594](https://github.com/GeiserX/tailscale-rs/commit/68df59418293b8a20c70d98d3340625f6abdbbf2))
+* **exit:** keep the addresses that peers visit out of the log ([1211346](https://github.com/GeiserX/tailscale-rs/commit/12113461993eda4de0f78d943b67bd4dc81ab728))
+* **forwarder:** end open flows when their route is removed ([e6557ed](https://github.com/GeiserX/tailscale-rs/commit/e6557edb78eaeff3376ba0e0d91252392dfc424d))
+* **forwarder:** end the real connection before the half-open reset ([91699da](https://github.com/GeiserX/tailscale-rs/commit/91699da1e2daddce2f658f2b8557f65052804481))
+* **netstack:** drop unread data in the abort of one stream ([186467f](https://github.com/GeiserX/tailscale-rs/commit/186467f49b2f72a926c28133be4ff7e2fc6c8498))
+* **netstack:** keep an aborted connection until its reset is out ([689aeae](https://github.com/GeiserX/tailscale-rs/commit/689aeae5d039e40b47b27b3031fa26dae34dbe44))
+
 ## [0.76.2](https://github.com/GeiserX/tailscale-rs/compare/v0.76.1...v0.76.2) (2027-01-02)
 
 
