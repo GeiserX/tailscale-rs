@@ -127,7 +127,8 @@ async fn exit_traffic_ends_with_the_flag(router: &Device, client: &Device, exits
         router.set_advertise_exit_node(false).await.unwrap();
 
         for ((near, far), _) in &mut open {
-            near.read_u8().await.expect_err("a reset");
+            // The end of the data would be `Ok(0)`.
+            near.recv(&mut [0]).await.expect_err("a reset");
             let end = far.read_u8().await.expect_err("a reset of the real side");
             assert_eq!(end.kind(), std::io::ErrorKind::ConnectionReset);
         }
