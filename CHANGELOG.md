@@ -82,6 +82,12 @@ Record breaking or significant changes here. All dates are UTC.
 
 * **packetfilter:** follow Go for block_incoming ([472079a](https://github.com/GeiserX/tailscale-rs/commit/472079af7bb986c50b462f08a12b558d4b534ea3))
 
+<!-- changelog.d -->
+### Change details
+
+* **packetfilter:** Follow Go for `block_incoming`.
+<!-- /changelog.d -->
+
 ## [0.77.0](https://github.com/GeiserX/tailscale-rs/compare/v0.76.2...v0.77.0) (2027-01-02)
 
 
