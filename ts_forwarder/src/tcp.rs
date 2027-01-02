@@ -9,7 +9,12 @@ use std::{
 use tokio::task::JoinSet;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::TcpStream as OverlayTcpStream};
 
-use crate::{class::RouteTable, dialer::RealDialer, flows::Flows};
+use crate::{
+    class::{RouteTable, route_gone},
+    dialer::RealDialer,
+    flow_log,
+    flows::Flows,
+};
 
 /// Forwarder-owned set of in-flight channel-only TCP splice tasks.
 ///
@@ -89,7 +94,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
     {
         gated.registered(port);
         loop {
-            gated.accept(listener.accept().await?);
+            gated.accept(listener.accept().await?).await;
         }
     }
 
@@ -99,55 +104,93 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
         let Some(permit) = flows.tcp(overlay.remote_addr().ip()) else {
             continue;
         };
-        let routes = routes.borrow().clone();
+        let routes = routes.clone();
         let dialer = dialer.clone();
+        let flows = flows.clone();
         splices.spawn(async move {
             // Hold it for the whole splice lifetime; released on drop.
             let _permit = permit;
-            splice_one(overlay, routes, dialer).await;
+            splice_one(overlay, routes, dialer, &flows).await;
         });
     }
 }
 
 /// Classify, dial, and bidirectionally splice a single accepted overlay flow.
-async fn splice_one<D: RealDialer>(overlay: OverlayTcpStream, routes: RouteTable, dialer: Arc<D>) {
+async fn splice_one<D: RealDialer>(
+    overlay: OverlayTcpStream,
+    routes: tokio::sync::watch::Receiver<RouteTable>,
+    dialer: Arc<D>,
+    flows: &Flows,
+) {
     // The original packet destination, captured under any-IP acceptance. This is what the peer
     // intended to reach, and what we must dial.
     let dst = overlay.local_addr();
     let peer = overlay.remote_addr();
 
-    let Some(class) = routes.classify(dst.ip()) else {
-        tracing::warn!(%dst, %peer, "drop: destination not advertised");
+    let class = routes.borrow().classify(dst.ip());
+    let Some(class) = class else {
+        flow_log::not_advertised(peer, dst);
         return;
     };
 
+    // From before the dial, so that no connection is made for a route that is gone.
+    let gone = route_gone(routes, dst, class, dialer.clone());
+    tokio::pin!(gone);
     // Bound the dial: a backend that accepts-then-stalls must not pin this task forever. On
     // timeout we drop the flow (fail-closed) — never fall back to a direct dial.
-    let dialed = match tokio::time::timeout(DIAL_TIMEOUT, dialer.dial_tcp(class, dst)).await {
-        Ok(result) => result,
-        Err(_elapsed) => {
-            tracing::warn!(%dst, %peer, ?class, "drop: tcp dial timed out");
+    let dialed = tokio::select! {
+        biased;
+        () = gone.as_mut() => {
+            tracing::debug!(%dst, %peer, "tcp dial given up: no route covers it any more");
+            reset(overlay, None).await;
             return;
         }
+        dialed = tokio::time::timeout(DIAL_TIMEOUT, dialer.dial_tcp(class, dst)) => dialed,
     };
-
     let real = match dialed {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(%dst, %peer, ?class, error = %e, "tcp dial refused or failed");
+        Ok(Ok(real)) => real,
+        Ok(Err(e)) => {
+            flow_log::not_dialed(flows, class, peer, dst, Some(&e));
+            return;
+        }
+        Err(_elapsed) => {
+            flow_log::not_dialed(flows, class, peer, dst, None);
             return;
         }
     };
 
-    splice(overlay, real).await;
+    splice(overlay, real, gone).await;
 }
 
-pub(crate) async fn splice(mut overlay: OverlayTcpStream, mut real: tokio::net::TcpStream) {
+/// End both sides with a reset. Neither may take the data that it has for all of it.
+pub(crate) async fn reset(overlay: OverlayTcpStream, real: Option<tokio::net::TcpStream>) {
+    if let Some(real) = real {
+        real.set_zero_linger().ok();
+    }
+    if let Err(e) = overlay.abort().await {
+        tracing::debug!(err = %e, "could not reset a stream");
+    }
+}
+
+/// Copy both ways until both directions have ended, or reset both sides once the route is `gone`.
+pub(crate) async fn splice(
+    mut overlay: OverlayTcpStream,
+    mut real: tokio::net::TcpStream,
+    gone: impl Future<Output = ()>,
+) {
     let dst = overlay.local_addr();
     let peer = overlay.remote_addr();
     let coalesce = crate::splice::enabled();
     overlay.set_coalesced_reads(coalesce);
-    match crate::splice::copy(&mut overlay, &mut real, coalesce).await {
+    let copied = tokio::select! {
+        biased;
+        () = gone => {
+            tracing::debug!(%dst, %peer, "tcp splice reset: no route covers it any more");
+            return reset(overlay, Some(real)).await;
+        }
+        copied = crate::splice::copy(&mut overlay, &mut real, coalesce) => copied,
+    };
+    match copied {
         Ok((to_real, to_peer)) => {
             tracing::debug!(%dst, %peer, to_real, to_peer, "tcp splice finished");
         }

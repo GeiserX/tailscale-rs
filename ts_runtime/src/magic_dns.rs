@@ -237,6 +237,9 @@ pub(crate) struct DnsView {
     /// the host asks MagicDNS for all names because it cannot split DNS (Go v1.106.8
     /// `net/dns/manager.go`, `compileConfig`, where they become the route `.`).
     pub(crate) base_resolvers: Vec<DnsResolver>,
+    /// The first DNS server of the host from before this node put its own address in the place of it.
+    /// Only for the questions of peers, see [`PeerDnsResolver`](crate::peerapi_doh::PeerDnsResolver).
+    pub(crate) hidden_host_resolver: Option<SocketAddr>,
     /// Whether this node accepts peer-advertised subnet routes (`--accept-routes`, from
     /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
     /// the installed overlay routes.
@@ -1051,6 +1054,16 @@ pub(crate) fn encode_formerr_header(query_flags: u16, id: u16) -> Vec<u8> {
 }
 
 pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
+    decide_if(view.accept_dns, view, buf)
+}
+
+/// [`decide`] for the question of a peer. `accept_dns` is about the DNS of this host only: Go's
+/// `HandlePeerDNSQuery` does not look at it (v1.106.8 `net/dns/resolver/tsdns.go:505-560`).
+pub(crate) fn decide_for_peer(view: &DnsView, buf: &[u8]) -> Option<Decision> {
+    decide_if(true, view, buf)
+}
+
+fn decide_if(accept_dns: bool, view: &DnsView, buf: &[u8]) -> Option<Decision> {
     // Shorter than a 12-byte DNS header: no header ID or flags to echo, so drop silently.
     if buf.len() < DNS_HEADER_LEN {
         return None;
@@ -1094,9 +1107,9 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
     // false) => serve nothing. MagicDNS off is no reason to: the host still sends the names of the
     // extra records and split-DNS routes here. The `accept_dns` gate mirrors Go
     // applying an empty `dns.Config` when `CorpDNS` is off: the node ignores the control-pushed DNS
-    // config and refuses every query. This one read site covers the netstack responder, the peerAPI
-    // DoH server that shares the view, and (via `tun_actor::plan_intercept`) the TUN query path.
-    if !view.accept_dns {
+    // config and refuses every query. This one read site covers the netstack responder and (via
+    // `tun_actor::plan_intercept`) the TUN query path. The questions of peers do not stop here.
+    if !accept_dns {
         return Some(reply(Rcode::Refused, &[]));
     }
 

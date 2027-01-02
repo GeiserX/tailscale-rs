@@ -202,7 +202,7 @@ impl crate::Netstack {
                         handle: Some(handle),
                     },
                     Err(udp::SendError::Unaddressable) => {
-                        tracing::error!(?endpoint, "invalid endpoint");
+                        tracing::debug!(?endpoint, "invalid endpoint");
                         Response::Error(Error::unaddressable())
                     }
                 }

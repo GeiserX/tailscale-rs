@@ -227,7 +227,7 @@ pub use ts_runtime::audit_log::{
     AuditLoggerOpts, AuditStorageError, AuditTransaction, DEFAULT_AUDIT_LOG_FILENAME,
     DEFAULT_BACKOFF_MAX, DEFAULT_BACKOFF_MIN, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_RETRY_LIMIT,
     DisconnectPolicy, DisconnectPolicyError, FileAuditLogStore, MemoryAuditLogStore,
-    check_disconnect_policy,
+    check_disconnect_policy, delete_audit_records,
 };
 #[doc(inline)]
 pub use ts_runtime::fallback_tcp::{
@@ -1807,7 +1807,10 @@ impl Device {
     /// Submit a client audit log record over Noise (`POST /machine/audit-log`, Go
     /// `controlclient.Direct.sendAuditLog`, `control/controlclient/direct.go:1930-1962`).
     ///
-    /// Daemons that want durable per-profile queuing and exponential-backoff retries can wrap this
+    /// The record goes to the tailnet that the node is logged in to when the request starts. To name the
+    /// node, use [`send_audit_log_as`](Self::send_audit_log_as).
+    ///
+    /// Daemons that want durable per-profile queuing and exponential-backoff retries can wrap either
     /// in an [`AuditLogger`] backed by [`FileAuditLogStore`], and gate disconnects with
     /// [`check_disconnect_policy`].
     pub async fn send_audit_log(
@@ -1818,6 +1821,25 @@ impl Device {
     ) -> Result<(), AuditLogError> {
         self.runtime
             .send_audit_log(action, details.into(), timestamp)
+            .await
+    }
+
+    /// As [`send_audit_log`](Self::send_audit_log), but only while `node_key` is the key of this node.
+    ///
+    /// A login can move the node to another tailnet while a record waits. With the node key from the time
+    /// of the event, the record never goes to the admins of that other tailnet. If the key differs when the
+    /// request starts, nothing is sent, and the result is the retryable [`AuditLogError::NoNodeKey`].
+    ///
+    /// The key also changes when it is renewed in the same tailnet. Then call this with the new key.
+    pub async fn send_audit_log_as(
+        &self,
+        node_key: ts_keys::NodePublicKey,
+        action: ClientAuditAction,
+        details: impl Into<String>,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> Result<(), AuditLogError> {
+        self.runtime
+            .send_audit_log_as(node_key, action, details.into(), timestamp)
             .await
     }
 
@@ -2118,8 +2140,9 @@ impl Device {
     /// Update [`Config::exit_node_dns`] for new redirected DNS flows and peerAPI DoH requests.
     /// Use a trusted, operator-selected resolver. Host lookups remain disabled with an exit
     /// proxy or without exit egress. `None` restores the default refusal of private DNS
-    /// destinations and the usual peerAPI fallback to tailnet resolvers. Existing sockets,
-    /// host DNS settings and the control connection are unaffected.
+    /// destinations. PeerAPI DoH requests then go to the DNS server of this host, or to the tailnet
+    /// resolvers if the host has none. Existing sockets, host DNS settings and the control
+    /// connection are unaffected.
     pub fn set_exit_node_dns(&self, resolver: Option<SocketAddr>) {
         self.runtime.set_exit_node_dns(resolver);
     }
@@ -2132,10 +2155,10 @@ impl Device {
     /// never reported to control. When `false`, the MagicDNS responder ignores the control-pushed DNS
     /// configuration and answers every query `REFUSED` (mirroring Go applying an empty `dns.Config`
     /// when `CorpDNS` is off), so the node can join the tailnet for connectivity without taking over
-    /// its DNS. The change is applied immediately to the netstack responder and the peerAPI DoH server
-    /// that shares its view; flipping it back to `true` restores serving from the still-current config
-    /// (the config is only gated at the read site, never destroyed), so the OFF→ON restore is
-    /// automatic.
+    /// its DNS. The change is applied immediately to the netstack responder. Flipping it back to `true`
+    /// restores serving from the still-current config (the config is only gated at the read site, never
+    /// destroyed), so the OFF→ON restore is automatic. The peerAPI DoH server answers the peers of an
+    /// exit node either way, as in Go.
     ///
     /// In TUN mode the in-datapath responder honors this setting immediately, and the DNS settings
     /// of the host are removed or installed again to match.
@@ -2172,10 +2195,11 @@ impl Device {
     /// prefixes to control (so it is granted the subnet-router role for them) AND starts forwarding
     /// them on the data path, applied together so the two never disagree.
     ///
-    /// Duplicates and prefixes that are never forwarded are dropped, as for the configuration. This
-    /// sets the explicit subnet prefixes only; it does not
-    /// affect the exit-node advertisement. Only NEW forwarded flows use the changed set;
-    /// in-flight flows keep their existing routing until they close.
+    /// Duplicates and prefixes that are never forwarded are dropped, as for the configuration. So are
+    /// the default routes `0.0.0.0/0` and `::/0`, which Go accepts here: the call succeeds without them,
+    /// and only a warning in the log says so. To offer an exit node, call
+    /// [`set_advertise_exit_node`](Self::set_advertise_exit_node), which this call does not change. Open forwarded flows that no advertised route covers any more
+    /// end at once, also while control cannot be reached. A TCP connection is reset.
     pub async fn set_advertise_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
         self.runtime
             .set_advertise_routes(routes)
@@ -2192,8 +2216,8 @@ impl Device {
     /// Composes with [`set_advertise_routes`](Device::set_advertise_routes): the explicit subnet
     /// routes and the exit-node advertisement are independent — toggling one preserves the other.
     /// Advertising an exit node only makes this node *eligible*; control + the peer still decide
-    /// whether to route through it. Only NEW forwarded flows see the change; in-flight flows keep
-    /// their routing.
+    /// whether to route through it. With `false`, the open flows of peers to the internet end at once,
+    /// also while control cannot be reached. A TCP connection is reset.
     pub async fn set_advertise_exit_node(&self, enable: bool) -> Result<(), Error> {
         self.runtime
             .set_advertise_exit_node(enable)

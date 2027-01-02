@@ -5,7 +5,10 @@ use core::time::Duration;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use tailscale::{Config, Device};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::{
+    io::AsyncReadExt as _,
+    net::{TcpListener, UdpSocket},
+};
 use ts_test_util::{in_new_netns, sh};
 
 use crate::{
@@ -91,6 +94,66 @@ async fn only_the_advertised_site_works(client: &Device) {
     .await;
 }
 
+/// Without the exit flag, open traffic to the internet at the addresses `exits` ends: TCP with a reset,
+/// and UDP in both directions. That over a subnet route goes on.
+async fn exit_traffic_ends_with_the_flag(router: &Device, client: &Device, exits: &[&str]) {
+    let connect = async |dial: &str, listen: &str| {
+        let listener = TcpListener::bind((listen, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dst = SocketAddr::new(dial.parse().unwrap(), port);
+        let (near, far) = tokio::join!(client.tcp_connect(dst), listener.accept());
+        let (mut near, mut far) = (near.unwrap(), far.unwrap().0);
+        round_trip(&mut near, &mut far, b"open").await;
+
+        let service = UdpSocket::bind((listen, port)).await.unwrap();
+        let own = match dst.ip() {
+            IpAddr::V4(_) => IpAddr::from(client.ipv4_addr().await.unwrap()),
+            IpAddr::V6(_) => IpAddr::from(client.ipv6_addr().await.unwrap()),
+        };
+        let socket = client.udp_bind((own, 0).into()).await.unwrap();
+        let mut buf = [0; 16];
+        socket.send_to(dst, b"ping").await.unwrap();
+        let (_, relay) = service.recv_from(&mut buf).await.unwrap();
+        service.send_to(b"pong", relay).await.unwrap();
+        assert_eq!(socket.recv_from(&mut buf).await.unwrap().0, dst);
+        ((near, far), (socket, dst, service, relay))
+    };
+    within("the end of the exit traffic", async {
+        let mut open = Vec::new();
+        for exit in exits {
+            open.push(connect(exit, exit).await);
+        }
+        let (mut tcp, (socket, dst, service, relay)) = connect(VIA, "192.0.2.2").await;
+        router.set_advertise_exit_node(false).await.unwrap();
+
+        for ((near, far), _) in &mut open {
+            // The end of the data would be `Ok(0)`.
+            near.recv(&mut [0]).await.expect_err("a reset");
+            let end = far.read_u8().await.expect_err("a reset of the real side");
+            assert_eq!(end.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        let mut buf = [0; 16];
+        for (_, (socket, dst, service, relay)) in &open {
+            socket.send_to(*dst, b"late").await.unwrap();
+            // Its socket may be closed by now. Then the kernel answers, and the send still succeeds.
+            service.send_to(b"late", *relay).await.unwrap();
+            let arrives = async {
+                tokio::select! {
+                    got = service.recv_from(&mut buf) => format!("{got:?}"),
+                    got = socket.recv_from_bytes() => format!("{got:?}"),
+                }
+            };
+            let arrived = tokio::time::timeout(Duration::from_millis(500), arrives).await;
+            assert!(arrived.is_err(), "to or from {dst}: {arrived:?}");
+        }
+
+        round_trip(&mut tcp.0, &mut tcp.1, b"still open").await;
+        socket.send_to(dst, b"ping").await.unwrap();
+        assert_eq!(service.recv_from(&mut buf).await.unwrap().1, relay);
+    })
+    .await;
+}
+
 async fn is_refused_fast(client: &Device, dst: &str) {
     let connect = client.tcp_connect(dst.parse().unwrap());
     let result = tokio::time::timeout(FAST, connect).await;
@@ -161,6 +224,10 @@ async fn forwards_ipv6(tun: bool) {
     let accepted = tokio::time::timeout(Duration::from_millis(100), local.accept()).await;
     assert!(accepted.is_err(), "a connection reached the node itself");
 
+    exit_traffic_ends_with_the_flag(&router, &client, &[WAN, "198.51.100.2"]).await;
+    router.set_advertise_exit_node(true).await.unwrap();
+    tcp_works(&client, WAN, WAN).await;
+
     // The host loses its IPv6. Clients learn it at once and go on with IPv4.
     sh("sysctl -qw net.ipv6.conf.lan0.disable_ipv6=1 net.ipv6.conf.wan0.disable_ipv6=1");
     prints("ip -br addr show dev wan0", "198.51.100.2").await;
@@ -169,6 +236,9 @@ async fn forwards_ipv6(tun: bool) {
     }
     tcp_works(&client, "198.51.100.2", "198.51.100.2").await;
     tcp_works(&client, VIA, "192.0.2.2").await;
+    // Control does not have to be there for it.
+    net.control.go_away();
+    exit_traffic_ends_with_the_flag(&router, &client, &["198.51.100.2"]).await;
     sh("sysctl -qw net.ipv6.conf.lan0.disable_ipv6=0 net.ipv6.conf.wan0.disable_ipv6=0");
     assert!(router.shutdown(None).await);
 }

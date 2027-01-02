@@ -86,6 +86,10 @@ pub enum Command {
     /// finishes closing gracefully (this occurs in the background).
     Close,
 
+    /// End this connection with a reset, and drop what is still in its buffers. The peer can then not
+    /// take a part of the data for all of it, as after [`Close`](Self::Close).
+    Abort,
+
     /// Half-close the **write** side of this connection (send a FIN), leaving the read side open
     /// so the peer's remaining data can still be received -- the `shutdown(SHUT_WR)` / `CloseWrite`
     /// semantics RFC 9293 §3.5 requires. Unlike [`Close`](Self::Close), the socket is NOT queued for
@@ -119,6 +123,7 @@ impl Debug for Command {
                 .finish(),
             Self::Send { buf } => f.debug_struct("Send").field("buf_len", &buf.len()).finish(),
             Self::Close => f.write_str("Close"),
+            Self::Abort => f.write_str("Abort"),
             Self::ShutdownWrite => f.write_str("ShutdownWrite"),
         }
     }

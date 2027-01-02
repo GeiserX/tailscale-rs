@@ -1020,6 +1020,39 @@ mod tests {
         }
     }
 
+    /// The same for the abort of one stream, and with data that goes over the end of the ring.
+    #[test]
+    fn a_stream_abort_drops_what_is_not_read_yet() {
+        for abort in [false, true] {
+            let (mut stack, mut dev, client, server) = pair();
+            let receive = |stack: &mut Netstack| {
+                let recv = stream::Command::Recv { max_len: None };
+                request(stack, Some(server), recv)
+            };
+            for (len, at) in [(48, 0), (32, 20)] {
+                let buf = Bytes::from(alloc::vec![len; len.into()]);
+                let _sent = request(&mut stack, Some(client), stream::Command::Send { buf });
+                pump(&mut stack, &mut dev, Instant::from_millis(at));
+                pump(&mut stack, &mut dev, Instant::from_millis(at + 10));
+                if len == 48 {
+                    assert_recv(&receive(&mut stack), &[48; 48]);
+                }
+            }
+            let unread = stack.socket_set.get::<tcp::Socket>(server).recv_queue();
+            assert_eq!(unread, 32);
+            if abort {
+                let done = request(&mut stack, Some(server), stream::Command::Abort);
+                assert!(matches!(done.try_recv(), Ok(Response::Ok)));
+                let got = receive(&mut stack).try_recv();
+                assert!(matches!(got, Ok(Response::Error(_))), "{got:?}");
+            } else {
+                // Two reads, as the data goes over the end of the ring.
+                assert_recv(&receive(&mut stack), &[32; 16]);
+                assert_recv(&receive(&mut stack), &[32; 16]);
+            }
+        }
+    }
+
     /// An abort ends the wait of a stream that is still open.
     #[test]
     fn abort_tcp_unblocks_a_stream() {

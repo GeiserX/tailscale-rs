@@ -1,10 +1,14 @@
 //! Flow classification against the set of advertised routes.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use ipnet::IpNet;
+use tokio::sync::watch;
 
-use crate::dialer::unmap_via;
+use crate::dialer::{RealDialer, unmap_via};
 
 /// How an inbound overlay flow's destination relates to our advertised routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +29,27 @@ pub struct RouteTable {
     /// Advertised prefixes, sorted longest-prefix-first so [`classify`](Self::classify) can
     /// return the most specific match.
     prefixes: Vec<IpNet>,
+    /// See [`Self::offer_exit_node`].
+    no_exit_node: bool,
+}
+
+/// Wait until `routes` no longer allow a flow to `dst`, which is or was dialed as `class`. See
+/// [`RouteTable::still_covers`]. Only the newest routes count: a route that is back before this looks was
+/// never gone.
+pub(crate) async fn route_gone<D: RealDialer>(
+    mut routes: watch::Receiver<RouteTable>,
+    dst: SocketAddr,
+    class: FlowClass,
+    dialer: Arc<D>,
+) {
+    while routes
+        .borrow_and_update()
+        .still_covers(dst, class, &*dialer)
+    {
+        if routes.changed().await.is_err() {
+            return core::future::pending().await;
+        }
+    }
 }
 
 impl RouteTable {
@@ -33,7 +58,23 @@ impl RouteTable {
         let mut prefixes: Vec<IpNet> = prefixes.into_iter().collect();
         // Longest-prefix-first: a narrower subnet route wins over a 0.0.0.0/0 exit route.
         prefixes.sort_by_key(|net| core::cmp::Reverse(net.prefix_len()));
-        Self { prefixes }
+        Self {
+            prefixes,
+            no_exit_node: false,
+        }
+    }
+
+    /// Say whether this node offers to be an exit node. Without it, a default route in the table counts
+    /// for nothing. A new table offers it.
+    #[must_use]
+    pub fn offer_exit_node(mut self, offer: bool) -> Self {
+        self.no_exit_node = !offer;
+        self
+    }
+
+    /// Whether this node offers to be an exit node now: it has a default route and did not say no.
+    pub fn offers_exit_node(&self) -> bool {
+        !self.no_exit_node && self.prefixes.iter().any(|net| net.prefix_len() == 0)
     }
 
     /// Classify a destination IP.
@@ -54,14 +95,32 @@ impl RouteTable {
                 _ => true,
             };
             if is_meant && net.contains(&dst) {
-                return Some(if net.prefix_len() == 0 {
-                    FlowClass::ExitNode
+                // The default routes come last.
+                return if net.prefix_len() != 0 {
+                    Some(FlowClass::Subnet)
                 } else {
-                    FlowClass::Subnet
-                });
+                    self.offers_exit_node().then_some(FlowClass::ExitNode)
+                };
             }
         }
         None
+    }
+
+    /// Whether a flow to `dst` that is or was dialed as `class` may go on. A route of the same class
+    /// covers it, and so does a subnet route. An exit route that is left over covers the flow of a subnet
+    /// route only if `dialer` takes exit traffic there, since other rules hold for that traffic. A flow
+    /// that `dialer` sent to an address of the operator's choice ends with the exit node.
+    pub(crate) fn still_covers(
+        &self,
+        dst: SocketAddr,
+        class: FlowClass,
+        dialer: &impl RealDialer,
+    ) -> bool {
+        match self.classify(dst.ip()) {
+            Some(FlowClass::Subnet) => self.offers_exit_node() || !dialer.redirects(class, dst),
+            Some(FlowClass::ExitNode) => class == FlowClass::ExitNode || dialer.exits_to(dst),
+            None => false,
+        }
     }
 
     /// The advertised prefixes, longest first.
@@ -96,6 +155,26 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// A DNS flow that went to the operator's server instead of the address of the peer ends with the exit
+    /// node, also if a subnet route covers that address now. Other flows of that class go on.
+    #[test]
+    fn a_redirected_flow_ends_with_the_exit_node() {
+        let upstream = "192.0.2.53:53".parse().unwrap();
+        let dialer = crate::ExitDnsDialer::new(crate::HostExitDialer, upstream);
+        let (dns, web) = ("192.168.1.1:53", "192.168.1.1:443");
+        for (routes, covers) in [
+            (&["0.0.0.0/0"][..], [true, true]),
+            (&["0.0.0.0/0", "192.168.1.0/24"], [true, true]),
+            (&["192.168.1.0/24"], [false, true]),
+            (&[], [false, false]),
+        ] {
+            let table = RouteTable::new(routes.iter().map(|r| r.parse().unwrap()));
+            let still = [dns, web]
+                .map(|dst| table.still_covers(dst.parse().unwrap(), FlowClass::ExitNode, &dialer));
+            assert_eq!(still, covers, "{routes:?}");
+        }
+    }
+
     #[test]
     fn empty_table_classifies_nothing() {
         let t = RouteTable::default();
@@ -114,6 +193,18 @@ mod tests {
     fn default_route_classifies_as_exit_node() {
         let t = RouteTable::new([net("0.0.0.0/0")]);
         assert_eq!(t.classify(ip("1.2.3.4")), Some(FlowClass::ExitNode));
+    }
+
+    #[test]
+    fn a_default_route_needs_the_offer() {
+        let t = RouteTable::new([net("0.0.0.0/0"), net("::/0"), net("192.168.0.0/16")]);
+        assert!(t.offers_exit_node());
+        let t = t.offer_exit_node(false);
+        assert!(!t.offers_exit_node());
+        assert_eq!(t.classify(ip("1.2.3.4")), None);
+        assert_eq!(t.classify(ip("2001:db8::1")), None);
+        assert_eq!(t.classify(ip("192.168.1.1")), Some(FlowClass::Subnet));
+        assert!(!RouteTable::new([net("192.168.0.0/16")]).offers_exit_node());
     }
 
     #[test]

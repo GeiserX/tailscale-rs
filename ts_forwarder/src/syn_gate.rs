@@ -26,6 +26,8 @@ use ts_netstack_smoltcp::{
 
 use crate::{
     Admit, DialError, DialedUdp, FlowClass, PortGate, PortSpec, RealDialer, RouteTable,
+    class::route_gone,
+    flow_log,
     flows::{Flows, Permit},
     ipv6_reject::{ip_builder, reject_ipv6, reset_syn},
     tcp,
@@ -86,6 +88,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct Flow {
     key: Key,
     state: Shared,
+    flows: Flows,
     /// Until the handshake is done. Go v1.106.8 wgengine/netstack/netstack.go:1721-1727.
     attempt: Option<Permit>,
     /// Until the splice has ended.
@@ -93,12 +96,13 @@ struct Flow {
 }
 
 impl Flow {
-    /// Connect the backend, then release the SYN to the stack.
+    /// Connect the backend, then release the SYN to the stack. Ends when the route is `gone`.
     /// Any failure here happens before release and must reset the original SYN.
     async fn open<D: RealDialer>(
         &self,
         dialer: Arc<D>,
         class: FlowClass,
+        mut gone: Pin<&mut impl Future<Output = ()>>,
         ready: Option<watch::Receiver<bool>>,
         timeouts: Timeouts,
         gate: Option<PortGate>,
@@ -107,22 +111,39 @@ impl Flow {
         ack: u32,
     ) -> Option<Opened> {
         let (peer, dst) = self.key;
-        let real = match timeout(timeouts.dial, dialer.dial_tcp(class, dst)).await {
+        let dialed = tokio::select! {
+            biased;
+            () = gone.as_mut() => {
+                tracing::debug!(%peer, %dst, "TCP backend dial given up: no route covers it any more");
+                return None;
+            }
+            dialed = timeout(timeouts.dial, dialer.dial_tcp(class, dst)) => dialed,
+        };
+        let real = match dialed {
             Ok(Ok(real)) => real,
             Ok(Err(e)) => {
-                tracing::debug!(%peer, %dst, %e, "TCP backend dial failed");
+                flow_log::not_dialed(&self.flows, class, peer, dst, Some(&e));
                 return None;
             }
             Err(_) => {
-                tracing::debug!(%peer, %dst, "TCP backend dial timed out");
+                flow_log::not_dialed(&self.flows, class, peer, dst, None);
                 return None;
             }
         };
         if let Some(mut ready) = ready {
-            let _registered = timeout(timeouts.handshake, ready.wait_for(|r| *r))
-                .await
-                .ok()?
-                .ok()?;
+            tokio::select! {
+                biased;
+                () = gone.as_mut() => {
+                    real.set_zero_linger().ok();
+                    return None;
+                }
+                registered = timeout(timeouts.handshake, ready.wait_for(|r| *r)) => {
+                    if !matches!(registered, Ok(Ok(_))) {
+                        real.set_zero_linger().ok();
+                        return None;
+                    }
+                }
+            }
         }
         let (send, rx) = oneshot::channel();
         lock(&self.state).flows.insert(
@@ -133,18 +154,22 @@ impl Flow {
             }),
         );
         // Preserve all TCP options.
-        let held = match &gate {
+        let (admit, released) = match &gate {
             Some(gate) => {
                 let (released_tx, released) = oneshot::channel();
-                match gate.ingress_tracked(&syn, released_tx) {
-                    Admit::Passed => None,
-                    Admit::Held => Some(released),
-                    Admit::Dropped => return None,
-                }
+                (gate.ingress_tracked(&syn, released_tx), Some(released))
             }
             // Outside the ingress pump's batch, so the send must wake the stack itself.
-            None if ingress.try_send(&syn) => None,
-            None => return None,
+            None if ingress.try_send(&syn) => (Admit::Passed, None),
+            None => (Admit::Dropped, None),
+        };
+        let held = match admit {
+            Admit::Passed => None,
+            Admit::Held => released,
+            Admit::Dropped => {
+                real.set_zero_linger().ok();
+                return None;
+            }
         };
         Some(Opened { real, rx, held })
     }
@@ -409,18 +434,24 @@ impl Owner {
             let mut flow = Flow {
                 key,
                 state: state.clone(),
+                flows: flows.clone(),
                 attempt: Some(attempt),
                 _permit: permit,
             };
             let dialer = dialer.clone();
+            let routes = routes.clone();
             let gate = port_gate.clone();
             let ingress = ingress.clone();
             let syn = bytes.to_vec();
             tasks.spawn(async move {
-                let Some(Opened { real, rx, held }) = flow
+                // From before the dial to the end of the splice.
+                let gone = route_gone(routes, dst, class, dialer.clone());
+                tokio::pin!(gone);
+                let Some(Opened { real, mut rx, held }) = flow
                     .open(
                         dialer,
                         class,
+                        gone.as_mut(),
                         ready,
                         timeouts,
                         gate.clone(),
@@ -434,7 +465,6 @@ impl Owner {
                     refuse();
                     return;
                 };
-                drop(refuse);
                 let lost = async {
                     let delivered = match held {
                         Some(released) => released.await.is_ok(),
@@ -451,14 +481,26 @@ impl Owner {
                     // so that the peer's retransmission starts over instead of being swallowed.
                     () = lost => {
                         tracing::debug!(%peer, %dst, "held SYN lost before release");
+                        real.set_zero_linger().ok();
                         return;
                     }
-                    handshake = timeout(timeouts.handshake, rx) => handshake,
+                    () = gone.as_mut() => {
+                        tracing::debug!(%peer, %dst, "handshake given up: no route covers it any more");
+                        rx.close();
+                        // The stack can have finished it just now.
+                        if let Ok(overlay) = rx.try_recv() {
+                            return tcp::reset(overlay, Some(real)).await;
+                        }
+                        real.set_zero_linger().ok();
+                        None
+                    }
+                    handshake = timeout(timeouts.handshake, &mut rx) => Some(handshake),
                 };
                 match handshake {
-                    Ok(Ok(overlay)) => {
+                    Some(Ok(Ok(overlay))) => {
+                        drop(refuse);
                         drop(flow.attempt.take());
-                        tcp::splice(overlay, real).await;
+                        tcp::splice(overlay, real, gone).await;
                     }
                     // The handshake expired, or the peer reset it. The released SYN left a
                     // half-open socket in the stack: the peer's own reset can have passed a
@@ -471,7 +513,9 @@ impl Owner {
                     // the socket once the listener is up. A full ingress queue
                     // refuses the reset: keep the entry and retry, as nothing
                     // else removes the socket.
-                    Ok(Err(_)) | Err(_) => {
+                    None | Some(Ok(Err(_)) | Err(_)) => {
+                        // The real side must not wait for room in the queue.
+                        drop(real);
                         let reset = reset_half_open(peer, dst, next);
                         loop {
                             let sent = match &gate {
@@ -485,6 +529,14 @@ impl Owner {
                             }
                             tracing::debug!(%peer, %dst, "failed handshake: ingress full, retrying the reset");
                             tokio::time::sleep(RESET_RETRY).await;
+                        }
+                        // For a peer that waits for the SYN-ACK. One that has it ignores this reset, as
+                        // the sequence number is wrong. But no socket is left for its ACK, so the stack
+                        // answers that, and each later packet, with a reset that counts. If the stack
+                        // has taken the ACK just before the half-open reset, no reset goes out then, and
+                        // the peer learns it with its next packet.
+                        if handshake.is_none() {
+                            refuse();
                         }
                     }
                 }
@@ -508,12 +560,17 @@ type UdpFuture = Pin<Box<dyn Future<Output = Result<DialedUdp, DialError>> + Sen
 pub(crate) struct Listeners {
     state: Shared,
     udp: Box<dyn Fn(FlowClass, SocketAddr, u16) -> UdpFuture + Send + Sync>,
+    exits_to: Box<dyn Fn(SocketAddr) -> bool + Send + Sync>,
+    redirects: Box<dyn Fn(FlowClass, SocketAddr) -> bool + Send + Sync>,
 }
 
 impl Owner {
     pub(crate) fn listeners<D: RealDialer>(&self, dialer: Arc<D>) -> Arc<Listeners> {
+        let (exits, redirects) = (dialer.clone(), dialer.clone());
         Arc::new(Listeners {
             state: self.state.clone(),
+            exits_to: Box::new(move |dst| exits.exits_to(dst)),
+            redirects: Box::new(move |class, dst| redirects.redirects(class, dst)),
             udp: Box::new(move |class, dst, src_port| {
                 let dialer = dialer.clone();
                 Box::pin(async move { dialer.dial_udp(class, dst, src_port).await })
@@ -529,11 +586,17 @@ impl Listeners {
         }
     }
 
-    pub(crate) fn accept(&self, overlay: Overlay) {
+    /// Hand the stream to the task that waits for it. If that has given up, for example because the route
+    /// is gone, the peer gets a reset. The end of the data would look like an empty answer.
+    pub(crate) async fn accept(&self, overlay: Overlay) {
         let key = (overlay.remote_addr(), overlay.local_addr());
         let handoff = lock(&self.state).flows.get_mut(&key).and_then(Option::take);
-        if let Some(handoff) = handoff {
-            drop(handoff.send.send(overlay));
+        let left = match handoff {
+            Some(handoff) => handoff.send.send(overlay).err(),
+            None => Some(overlay),
+        };
+        if let Some(overlay) = left {
+            tcp::reset(overlay, None).await;
         }
     }
 }
@@ -554,6 +617,14 @@ impl RealDialer for Listeners {
         src_port: u16,
     ) -> Result<DialedUdp, DialError> {
         (self.udp)(class, dst, src_port).await
+    }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        (self.exits_to)(dst)
+    }
+
+    fn redirects(&self, class: FlowClass, dst: SocketAddr) -> bool {
+        (self.redirects)(class, dst)
     }
 }
 
@@ -631,6 +702,7 @@ mod tests {
         calls: mpsc::UnboundedReceiver<Reply>,
         wire: WakingPipe,
         flows: Flows,
+        routes: tokio::sync::watch::Sender<RouteTable>,
     }
 
     /// Room for this many TCP connections of all peers.
@@ -664,11 +736,11 @@ mod tests {
                 RouteTable::default()
             };
             let (tx, calls) = mpsc::unbounded_channel();
-            let (_, routes) = tokio::sync::watch::channel(routes);
+            let routes = tokio::sync::watch::channel(routes).0;
             let owner = Owner::default();
             let gate = owner.gate(
                 Arc::new(Script(tx)),
-                routes,
+                routes.subscribe(),
                 &PortSpec::Ports(vec![443, 80]),
                 None,
                 pipe.tx.clone(),
@@ -685,6 +757,7 @@ mod tests {
                 calls,
                 wire,
                 flows,
+                routes,
             }
         }
 
@@ -709,6 +782,7 @@ mod tests {
             owner,
             gate,
             flows,
+            ..
         } = Harness::first_syn(true, 1);
         assert!(gate.consume(&syn(1234)));
         assert!(gate.consume(&syn(1234)));
@@ -740,6 +814,57 @@ mod tests {
             .unwrap();
         check_reset(&h.wire.rx.recv_async().await.unwrap());
         h.empty();
+    }
+
+    /// Each step between the SYN and the splice ends with the route: the dial, the wait for the listener
+    /// and the handshake. Both sides get a reset.
+    #[tokio::test]
+    async fn a_route_that_goes_away_ends_the_work_for_a_syn() {
+        use tokio::io::AsyncReadExt;
+
+        for step in ["dial", "listener", "handshake"] {
+            let mut h = Harness::new(true);
+            for ready in lock(&h.owner.state).ready.as_ref().unwrap().values() {
+                ready.send_replace(step != "listener");
+            }
+            assert!(h.gate.consume(&syn(1234)));
+            let reply = h.calls.recv().await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = TcpStream::connect(listener.local_addr().unwrap()).await;
+            let (mut server, _) = listener.accept().await.unwrap();
+            let waiting = if step == "dial" {
+                Some(reply)
+            } else {
+                reply.send(Ok(backend.unwrap())).unwrap();
+                None
+            };
+            if step == "handshake" {
+                let released = h.wire.rx.recv_async().await.unwrap();
+                assert_eq!(released[..], syn(1234));
+            }
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(h.wire.rx.try_recv().is_none(), "{step}");
+
+            h.routes.send_replace(RouteTable::default());
+            let end = async {
+                if step == "handshake" {
+                    check_half_open_reset(&h.wire.rx.recv_async().await.unwrap());
+                }
+                check_reset(&h.wire.rx.recv_async().await.unwrap());
+                if let Some(mut dial) = waiting {
+                    dial.closed().await;
+                } else {
+                    let end = server.read(&mut [0]).await;
+                    let end = end.expect_err("a reset of the real side").kind();
+                    assert_eq!(end, std::io::ErrorKind::ConnectionReset);
+                }
+            };
+            let end = timeout(Duration::from_secs(5), end).await;
+            end.unwrap_or_else(|_| panic!("the {step} goes on"));
+            h.empty();
+        }
     }
 
     fn refused_without_dial(advertised: bool, capacity: usize) {
@@ -1292,6 +1417,18 @@ mod tests {
     // same four-tuple.
     #[tokio::test]
     async fn syn_gate_expired_handshake_leaves_nothing_to_accept() {
+        late_ack(false).await;
+    }
+
+    /// A peer that got the SYN-ACK just before the route went away learns it from its own ACK.
+    #[tokio::test]
+    async fn a_late_ack_after_the_route_gets_a_reset_that_counts() {
+        late_ack(true).await;
+    }
+
+    /// The ACK of the peer comes after its handshake was given up: after the time for it, or because the
+    /// `route` went away.
+    async fn late_ack(route: bool) {
         use tokio::io::AsyncReadExt;
         use ts_netstack_smoltcp::{
             CreateSocket, Netstack, WakingPipeDev,
@@ -1317,16 +1454,18 @@ mod tests {
 
         let (tx, mut calls) = mpsc::unbounded_channel();
         let owner = Owner::default();
+        let advertised = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let routes = tokio::sync::watch::channel(advertised).0;
         let gate = owner.gate(
             Arc::new(Script(tx)),
-            tokio::sync::watch::channel(RouteTable::new(["192.0.2.0/24".parse().unwrap()])).1,
+            routes.subscribe(),
             &PortSpec::Ports(vec![443]),
             None,
             wire.tx.clone(),
             Arc::new(|_| {}),
             Flows::default(),
             Timeouts {
-                handshake: Duration::from_millis(300),
+                handshake: Duration::from_millis(if route { 60_000 } else { 300 }),
                 ..Default::default()
             },
         );
@@ -1352,14 +1491,19 @@ mod tests {
         assert!(tcp.syn() && tcp.ack(), "expected SYN-ACK, got {tcp}");
         let server_isn = tcp.seq_number().0 as u32;
 
-        // The handshake times out and the backend is closed.
-        assert_eq!(
-            timeout(Duration::from_secs(5), server.read(&mut [0]))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
+        // The handshake is given up and the backend is closed.
+        if route {
+            routes.send_replace(RouteTable::default());
+        }
+        let end = timeout(Duration::from_secs(5), server.read(&mut [0]))
+            .await
+            .unwrap();
+        if route {
+            let end = end.unwrap_err().kind();
+            assert_eq!(end, std::io::ErrorKind::ConnectionReset);
+        } else {
+            assert_eq!(end.unwrap(), 0);
+        }
 
         // Only now does the peer's final ACK arrive.
         let mut ack = Vec::new();
@@ -1370,12 +1514,127 @@ mod tests {
             .unwrap();
         assert!(!gate.consume(&ack));
         assert!(wire.tx.try_send(&ack));
+        // It is the answer to that ACK: only then its sequence number is right.
+        let reset = timeout(Duration::from_secs(5), wire.rx.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = Ipv4Packet::new_checked(&reset[..]).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.rst(), "expected a reset, got {tcp}");
+        assert_eq!(tcp.seq_number().0 as u32, server_isn.wrapping_add(1));
         assert!(
             timeout(Duration::from_secs(1), listener.accept())
                 .await
                 .is_err(),
-            "the expired handshake's socket was established"
+            "the socket of a handshake that was given up is established"
         );
+    }
+
+    /// A handshake that is given up ends its real connection at once, also while a full ingress queue
+    /// refuses the half-open reset. Its entry stays until then, so a repeated SYN opens no other one.
+    #[tokio::test]
+    async fn a_full_ingress_keeps_no_real_connection_open() {
+        use tokio::io::AsyncReadExt;
+
+        for route in [true, false] {
+            let (pipe, mut wire) = WakingPipe::bounded(1);
+            let (refused_tx, mut refused) = mpsc::unbounded_channel();
+            let (tx, mut calls) = mpsc::unbounded_channel();
+            let owner = Owner::default();
+            let advertised = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+            let routes = tokio::sync::watch::channel(advertised.clone()).0;
+            let gate = owner.gate(
+                Arc::new(Script(tx)),
+                routes.subscribe(),
+                &PortSpec::Ports(vec![443]),
+                None,
+                pipe.tx.clone(),
+                Arc::new(move |packet| refused_tx.send(packet).unwrap()),
+                Flows::default(),
+                Timeouts {
+                    handshake: Duration::from_millis(if route { 60_000 } else { 300 }),
+                    ..Default::default()
+                },
+            );
+            owner
+                .listeners(Arc::new(Script(mpsc::unbounded_channel().0)))
+                .registered(443);
+
+            assert!(gate.consume(&syn(1234)));
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let real = TcpStream::connect(backend.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = backend.accept().await.unwrap();
+            calls.recv().await.unwrap().send(Ok(real)).unwrap();
+            let released = timeout(Duration::from_secs(5), wire.rx.recv_async()).await;
+            assert_eq!(&released.unwrap().unwrap()[..], &syn(1234));
+            assert!(pipe.tx.try_send(b"filler"));
+
+            if route {
+                routes.send_replace(RouteTable::default());
+            }
+            let end = timeout(Duration::from_secs(5), server.read(&mut [0]))
+                .await
+                .expect("the real connection waits for the ingress queue");
+            if route {
+                let end = end.unwrap_err().kind();
+                assert_eq!(end, std::io::ErrorKind::ConnectionReset);
+            } else {
+                assert_eq!(end.unwrap(), 0);
+            }
+
+            // With the route back, only the entry keeps this SYN from a dial.
+            routes.send_replace(advertised);
+            assert!(gate.consume(&syn(1234)));
+            let dial = timeout(Duration::from_millis(100), calls.recv()).await;
+            assert!(dial.is_err(), "a second connection to the real side");
+            assert!(refused.try_recv().is_err());
+
+            assert_eq!(&wire.rx.try_recv().unwrap()[..], b"filler");
+            let reset = timeout(Duration::from_secs(5), wire.rx.recv_async()).await;
+            check_half_open_reset(&reset.expect("no half-open reset").unwrap());
+            if route {
+                let reset = timeout(Duration::from_secs(5), refused.recv()).await;
+                check_reset(&reset.expect("no reset for the peer").unwrap());
+            }
+        }
+    }
+
+    /// The stack finished a handshake that nobody waits for any more. The end of the data would tell the
+    /// peer that the real side closed.
+    #[tokio::test]
+    async fn a_stream_that_nobody_waits_for_is_reset() {
+        use ts_netstack_smoltcp::CreateSocket;
+
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        let dst: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let listener = fwd_ch
+            .tcp_listen("0.0.0.0:443".parse().unwrap())
+            .await
+            .unwrap();
+        let owner = Owner::default();
+        let listeners = owner.listeners(Arc::new(Script(mpsc::unbounded_channel().0)));
+        for (port, gave_up) in [(1234, true), (1235, false)] {
+            let local = SocketAddr::new(peer_ip.into(), port);
+            let end = async {
+                let stream = peer_ch.tcp_connect(local, dst).await.unwrap();
+                let overlay = listener.accept().await.unwrap();
+                if gave_up {
+                    let handoff = super::Handoff {
+                        expected_seq: 0,
+                        send: oneshot::channel().0,
+                    };
+                    let mut state = lock(&owner.state);
+                    state.flows.insert((local, dst), Some(handoff));
+                }
+                listeners.accept(overlay).await;
+                stream.recv(&mut [0]).await
+            };
+            let end = timeout(Duration::from_secs(5), end).await.unwrap();
+            assert!(end.is_err(), "{end:?}, {gave_up}");
+        }
     }
 
     /// The attempts of one client leave some for others, and a failed dial gives its share back.

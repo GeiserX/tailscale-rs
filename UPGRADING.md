@@ -3,6 +3,25 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## Next version
+
+Your code does not have to change for this version, unless one of these is true for your node:
+
+- **It has `0.0.0.0/0` or `::/0` in `advertise_routes`.** Set `advertise_exit_node` instead. Go accepts
+  the two routes there, and this engine no longer does: it drops them with a warning in the log. The same holds
+  for `Device::set_advertise_routes`, which still succeeds then.
+- **It has `peerapi_port`, but not both `forward_exit_egress` and `advertise_exit_node`.** It no longer answers
+  the DNS questions of peers at all, also not for names of the tailnet: they get the HTTP status 403. This is so
+  too for a node with neither of the two. Set both for an exit node. An App Connector answers as before.
+- **It has `accept_dns` off.** It now answers the DNS questions of peers, as a Go node does. Before, it refused
+  them. To answer none, leave `peerapi_port` unset.
+- **It answers the DNS questions of peers, and neither `exit_node_dns` nor `exit_proxy` is set.** They now go to
+  the DNS server of the host, not to those of the tailnet. Names with split DNS in the tailnet resolve only if that server knows them.
+  To keep another server, set `exit_node_dns`.
+- **You read its log for the addresses that peers visit.** They are now only at the level `debug`.
+
+Open connections now end when the route that carries them is no longer advertised.
+
 ## 0.75.1
 
 Your code does not have to change for this version, unless it uses `ts_host_net` directly.

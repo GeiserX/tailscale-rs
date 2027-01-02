@@ -127,6 +127,10 @@ pub struct Config {
     /// 4via6 prefix (`fd7a:115c:a1e0:b1a:0:<site>::/96` or longer) stands for the IPv4 network inside
     /// it. IPv6 prefixes inside link-local, multicast, the rest of the tailnet's own range and the
     /// forms that hold an IPv4 address are dropped with a warning, because they are never forwarded.
+    ///
+    /// The default routes `0.0.0.0/0` and `::/0` are dropped with a warning too. Go takes them here to
+    /// offer an exit node. This node does that only with
+    /// [`advertise_exit_node`](Config::advertise_exit_node).
     pub advertise_routes: Vec<ipnet::IpNet>,
 
     /// Whether to advertise this node as an exit node.
@@ -141,8 +145,9 @@ pub struct Config {
     ///
     /// With [`forward_exit_egress`](Config::forward_exit_egress) and
     /// [`peerapi_port`](Config::peerapi_port), this node also answers the DNS questions of those peers.
-    /// They go to [`exit_node_dns`](Config::exit_node_dns) if that is set and there is no
-    /// [`exit_proxy`](Config::exit_proxy), also for names that have a split-DNS server in the tailnet.
+    /// They go to [`exit_node_dns`](Config::exit_node_dns), or else to the DNS server of this host, also
+    /// for names that have a split-DNS server in the tailnet. With an
+    /// [`exit_proxy`](Config::exit_proxy) they go to neither.
     /// `docs/caveats.md` names the other cases.
     pub advertise_exit_node: bool,
 
@@ -205,7 +210,8 @@ pub struct Config {
     /// Resolver that answers exit-node DNS a client aims at a resolver this node can't reach (its
     /// LAN or hotspot resolver), typically this host's own resolver. Go exit nodes resolve their
     /// users' DNS themselves (peerAPI DoH); this gives plain DNS the same result. `None` (default)
-    /// leaves such queries refused. Only used with [`forward_exit_egress`](Config::forward_exit_egress)
+    /// leaves such queries refused. The peerAPI DoH questions then go to the DNS server of this host. Only
+    /// used with [`forward_exit_egress`](Config::forward_exit_egress)
     /// and no [`exit_proxy`](Config::exit_proxy).
     pub exit_node_dns: Option<core::net::SocketAddr>,
 
@@ -222,9 +228,9 @@ pub struct Config {
     /// `peerapi-dns-proxy` services. Go clients using this node as their exit node then send all
     /// their DNS to its peerAPI DoH endpoint (`/dns-query`); they assume any node of this
     /// capability version can do that, so an exit node needs it for its users' DNS to work.
-    /// Recursive answers require [`forward_exit_egress`](Config::forward_exit_egress) and go to
-    /// [`exit_node_dns`](Config::exit_node_dns) if that is set and there is no
-    /// [`exit_proxy`](Config::exit_proxy).
+    /// The node answers these questions only with both [`advertise_exit_node`](Config::advertise_exit_node)
+    /// and [`forward_exit_egress`](Config::forward_exit_egress), or as an App Connector. See
+    /// `advertise_exit_node` for the DNS server that the answers come from.
     pub peerapi_port: Option<u16>,
 
     /// Optional receive-only TCP buffer size in bytes for the application and forwarding

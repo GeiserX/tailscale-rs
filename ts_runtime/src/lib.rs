@@ -1780,6 +1780,32 @@ impl Runtime {
             })
     }
 
+    /// As [`send_audit_log`](Self::send_audit_log), but nothing is sent if `node_key` is not the key of
+    /// this node when the request starts. The result is then the retryable
+    /// [`NoNodeKey`](ts_control::AuditLogError::NoNodeKey).
+    pub async fn send_audit_log_as(
+        &self,
+        node_key: ts_keys::NodePublicKey,
+        action: ts_control::ClientAuditAction,
+        details: String,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> Result<(), ts_control::AuditLogError> {
+        let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
+        self.control
+            .ask(control_runner::SendAuditLogAs {
+                node_key,
+                action,
+                details,
+                timestamp: timestamp.map(chrono::DateTime::<chrono::Utc>::from),
+                cancel,
+            })
+            .await
+            .map_err(|err| match err {
+                kameo::error::SendError::HandlerError(e) => e,
+                _ => ts_control::AuditLogError::NoNoiseClient,
+            })
+    }
+
     /// Wait on control for an existing web-client browser-session auth request `id` to complete
     /// (`POST /machine/webclient/wait/{src}/to/{dst}/{id}`, Go
     /// `ipn/ipnlocal/web_client.go:169-207`).
@@ -2743,7 +2769,7 @@ impl Runtime {
     /// 1. **Wire** — re-advertise `Hostinfo.RoutableIPs` to control on the live map-poll connection
     ///    (so control grants the node the subnet-router role for exactly these prefixes).
     /// 2. **Local** — swap the forwarder's accept/dial route table (so the node actually forwards the
-    ///    prefixes it advertises). New flows see the new set; in-flight flows keep their routing.
+    ///    prefixes it advertises). Open flows that no route covers any more end.
     ///
     /// `routes` goes through [`ts_control::filter_advertise_routes`], which removes duplicates and the
     /// prefixes that the forwarder always refuses, so the wire
@@ -3487,6 +3513,7 @@ async fn apply_advertised_routes(
     forwarder
         .ask(forwarder_actor::UpdateRoutes {
             routes: routes.clone(),
+            exit_node: next.exit_node,
         })
         .await?;
     control
@@ -6150,11 +6177,10 @@ mod tests {
             vec![default_v4, default_v6],
             "exit-node alone advertises only the default-route pair"
         );
-        // Idempotent: an explicit 0.0.0.0/0 already in the routes isn't duplicated by the fold.
+        // Only the flag advertises the default routes.
         assert_eq!(
-            compose_advertised_routes(vec![default_v4], true),
-            vec![default_v4, default_v6],
-            "the exit-node fold dedups against an explicit default route"
+            compose_advertised_routes(vec![default_v4, subnet], false),
+            vec![subnet]
         );
     }
 

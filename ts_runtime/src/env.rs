@@ -71,6 +71,10 @@ pub struct ForwarderConfig {
     /// disabled" — the forwarder netstack still exists but its route table is empty.
     pub forward_routes: Vec<ipnet::IpNet>,
 
+    /// Whether this node offers to be an exit node. Without it, a default route in `forward_routes`
+    /// counts for nothing. See [`Config::advertise_exit_node`](ts_control::Config::advertise_exit_node).
+    pub advertise_exit_node: bool,
+
     /// TCP ports the inbound forwarder splices per advertised route. See
     /// [`Config::forward_tcp_ports`](ts_control::Config::forward_tcp_ports).
     pub forward_tcp_ports: Vec<u16>,
@@ -199,6 +203,7 @@ impl ForwarderConfig {
             exit_node: config.exit_node.clone(),
             exit_node_allow_lan_access: config.exit_node_allow_lan_access,
             forward_routes: config.advertised_routes(),
+            advertise_exit_node: config.advertise_exit_node,
             forward_tcp_ports: config.forward_tcp_ports.clone(),
             forward_udp_ports: config.forward_udp_ports.clone(),
             forward_all_ports: config.forward_all_ports,
@@ -360,10 +365,9 @@ pub struct Env {
     /// Current Linux TUN firewall preferences.
     pub linux_netfilter_rx: watch::Receiver<ts_control::LinuxNetfilter>,
 
-    /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
-    ///
-    /// See [`ForwarderConfig::forward_routes`].
-    pub forward_routes: Arc<Vec<ipnet::IpNet>>,
+    /// The routes that the forwarder accepts and dials to real OS sockets now, and whether this node
+    /// offers to be an exit node. They start with [`ForwarderConfig::forward_routes`].
+    pub(crate) forward_routes: ts_forwarder::RouteUpdater,
 
     /// TCP ports the inbound forwarder splices per advertised route. See
     /// [`ForwarderConfig::forward_tcp_ports`].
@@ -729,14 +733,22 @@ impl Env {
         }
     }
 
-    /// Where peerAPI DoH sends the names of other peers. An App Connector resolves them with the
-    /// resolver of this host when no [`exit_node_dns`](ts_control::Config::exit_node_dns) is set,
-    /// also when it is an exit node (Go v1.106.0 `net/dns/resolver/tsdns.go:522-553`). Behind an
+    /// Whether this node lets the traffic of peers out to the internet now. The forwarder asks the same
+    /// routes, and `forward_exit_egress` chose its dialer.
+    pub(crate) fn exit_node_offer(&self) -> impl Fn() -> bool + Clone + Send + Sync + use<> {
+        let (egress, routes) = (self.forward_exit_egress, self.forward_routes.clone());
+        move || egress && routes.offers_exit_node()
+    }
+
+    /// Where peerAPI DoH sends the names of other peers. An exit node and an App Connector resolve them
+    /// with the resolver of this host when no [`exit_node_dns`](ts_control::Config::exit_node_dns) is set
+    /// (Go v1.106.0 `net/dns/resolver/tsdns.go:522-553`). Behind an
     /// [`exit_proxy`](Env::exit_proxy) there is no host resolver, for the reason that
     /// [`exit_host_resolver`](Env::exit_host_resolver) gives. The resolvers of the tailnet are then asked
     /// through the proxy or the tailnet.
     pub(crate) fn peer_dns_resolver(&self, app_connector: bool) -> PeerDnsResolver {
-        let resolver = if app_connector && self.exit_proxy.is_none() {
+        let from_host = app_connector || self.forward_exit_egress;
+        let resolver = if from_host && self.exit_proxy.is_none() {
             PeerDnsResolver::with_system(self.exit_node_dns_rx.clone(), RESOLV_CONF.into())
         } else {
             self.exit_host_resolver().into()
@@ -780,6 +792,7 @@ impl Env {
             // runtime can hold it privately, narrowing mutation away from the cloned `Env`.
             exit_node_allow_lan_access: _,
             forward_routes,
+            advertise_exit_node,
             forward_tcp_ports,
             forward_udp_ports,
             forward_all_ports,
@@ -825,7 +838,9 @@ impl Env {
             exit_node_rx,
             exit_node_allow_lan_access_rx,
             linux_netfilter_rx,
-            forward_routes: Arc::new(forward_routes),
+            forward_routes: ts_forwarder::RouteUpdater::new(
+                ts_forwarder::RouteTable::new(forward_routes).offer_exit_node(advertise_exit_node),
+            ),
             forward_tcp_ports: Arc::new(forward_tcp_ports),
             forward_udp_ports: Arc::new(forward_udp_ports),
             forward_all_ports,
@@ -976,6 +991,7 @@ mod tests {
             exit_node: None,
             exit_node_allow_lan_access: false,
             forward_routes: vec![],
+            advertise_exit_node: false,
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],
             forward_all_ports: false,
@@ -1044,15 +1060,15 @@ mod tests {
         }
     }
 
-    /// Peers' DNS queries go to the system resolver only at an App Connector, also when it is an exit
-    /// node, and never behind an exit proxy.
+    /// Peers' DNS queries go to the system resolver only at an App Connector or an exit node, and never
+    /// behind an exit proxy.
     #[tokio::test]
-    async fn peer_dns_resolver_uses_the_system_resolver_for_an_app_connector() {
+    async fn peer_dns_resolver_uses_the_system_resolver_unless_a_proxy_hides_the_host() {
         let dns: core::net::SocketAddr = "192.0.2.53:53".parse().unwrap();
         for (egress, connector, proxied, system, explicit) in [
             (false, true, false, true, true),
             (true, true, false, true, true),
-            (true, false, false, false, true),
+            (true, false, false, true, true),
             (false, false, false, false, false),
             (false, true, true, false, false),
             (true, true, true, false, false),
@@ -1080,7 +1096,7 @@ mod tests {
                 "{case}"
             );
             prefs.exit_node_dns.send_replace(Some(dns));
-            assert_eq!(resolver.current(), explicit.then_some(dns), "{case}");
+            assert_eq!(resolver.current(None), explicit.then_some(dns), "{case}");
         }
     }
 

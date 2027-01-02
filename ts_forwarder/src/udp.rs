@@ -14,8 +14,9 @@ use tokio::time::Instant;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::UdpSocket as OverlayUdpSocket};
 
 use crate::{
-    class::RouteTable,
+    class::{FlowClass, RouteTable, route_gone},
     dialer::RealDialer,
+    flow_log,
     flows::{Flows, Permit},
     ipv6_reject::{ip_builder, reject_ipv6},
     syn_gate::Reply,
@@ -41,6 +42,7 @@ const UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DATAGRAM: usize = 65_535;
 /// State for one active UDP flow, keyed by `(peer, dst)`.
 struct FlowState {
+    class: FlowClass,
     real: Arc<tokio::net::UdpSocket>,
     pump: tokio::task::AbortHandle,
     /// Last datagram in either direction, in milliseconds since the port's epoch. The reply pump
@@ -69,6 +71,8 @@ impl Drop for FlowState {
 /// a real OS UDP socket; replies are sent back with the source spoofed as the original
 /// destination so the peer sees answers from the address it targeted.
 ///
+/// A flow that no route covers any more ends ([`RouteTable::still_covers`]).
+///
 /// A flow that [`Flows`] has no room for is not opened (fail-closed, no dial and no socket), and its
 /// datagram is dropped. Open flows go on.
 ///
@@ -83,7 +87,7 @@ impl Drop for FlowState {
 pub(crate) async fn run_udp_port<D: RealDialer>(
     channel: Channel,
     port: u16,
-    routes: tokio::sync::watch::Receiver<RouteTable>,
+    mut routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     capacity: Flows,
     reject: Option<Reply>,
@@ -112,10 +116,39 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
 
     loop {
         tokio::select! {
+            // No datagram leaves for a route that was gone when it arrived here. The timer comes before the
+            // datagrams, or a busy port would never reap.
+            biased;
+            Ok(()) = routes.changed() => {
+                let routes = routes.borrow_and_update();
+                // A pump that has ended saw its route go, also if that is back by now.
+                flows.retain(|(_, dst), flow| {
+                    !flow.pump.is_finished() && routes.still_covers(*dst, flow.class, &*dialer)
+                });
+            }
+            _ = reap.tick() => {
+                let before = flows.len();
+                // Age, not a `now - idle` cutoff: near the epoch that cutoff saturates to 0, and a
+                // flow created in the port's first millisecond (`last == 0`, e.g. the gate's held
+                // first datagram) would be reaped by `interval`'s immediate first tick.
+                let (now, idle_ms) = (now_ms(), u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
+                flows.retain(|_, f| {
+                    !f.pump.is_finished()
+                        && now.saturating_sub(f.last.load(Ordering::Relaxed)) < idle_ms
+                });
+                let reaped = before - flows.len();
+                if reaped > 0 {
+                    tracing::trace!(reaped, "reaped idle udp flows");
+                }
+            }
             received = &mut recv => {
                 recv.set(overlay.recv_from_with_dst_bytes());
                 let (peer, dst, payload) = received?;
 
+                // The pump can have been about to end at the last change of the routes.
+                if flows.get(&(peer, dst)).is_some_and(|flow| flow.pump.is_finished()) {
+                    flows.remove(&(peer, dst));
+                }
                 let real = match flows.get_mut(&(peer, dst)) {
                     Some(flow) => {
                         flow.last.store(now_ms(), Ordering::Relaxed);
@@ -127,28 +160,44 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             continue;
                         };
                         let Some(class) = routes.borrow().classify(dst.ip()) else {
-                            tracing::warn!(%dst, %peer, "drop: destination not advertised");
+                            flow_log::not_advertised(peer, dst);
                             refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                             continue;
                         };
-                        let dialed = match tokio::time::timeout(
-                            UDP_DIAL_TIMEOUT,
-                            dialer.dial_udp(class, dst, peer.port()),
-                        )
-                        .await
-                        {
+                        // No other datagram of this port gets on in the meantime. So a dial whose route is
+                        // gone ends at once.
+                        let gone = || route_gone(routes.clone(), dst, class, dialer.clone());
+                        let dialed = tokio::select! {
+                            biased;
+                            () = gone() => {
+                                flow_log::not_advertised(peer, dst);
+                                refuse_ipv6(reject.as_ref(), peer, dst, &payload);
+                                continue;
+                            }
+                            dialed = tokio::time::timeout(
+                                UDP_DIAL_TIMEOUT,
+                                dialer.dial_udp(class, dst, peer.port()),
+                            ) => dialed,
+                        };
+                        let dialed = match dialed {
                             Ok(Ok(d)) => d,
                             Ok(Err(e)) => {
-                                tracing::warn!(%dst, %peer, ?class, error = %e, "udp dial refused or failed");
+                                flow_log::not_dialed(&capacity, class, peer, dst, Some(&e));
                                 refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
                             Err(_elapsed) => {
-                                tracing::warn!(%dst, %peer, ?class, "drop: udp dial timed out");
+                                flow_log::not_dialed(&capacity, class, peer, dst, None);
                                 refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
                         };
+                        // The route can go away at the end of the dial.
+                        if !routes.borrow().still_covers(dst, class, &*dialer) {
+                            flow_log::not_advertised(peer, dst);
+                            refuse_ipv6(reject.as_ref(), peer, dst, &payload);
+                            continue;
+                        }
                         let real = Arc::new(dialed.sock);
                         let last = Arc::new(AtomicU64::new(now_ms()));
                         let pump = spawn_reply_pump(
@@ -158,10 +207,12 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             dialed.spoof_src,
                             last.clone(),
                             now_ms,
+                            gone(),
                         );
                         flows.insert(
                             (peer, dst),
                             FlowState {
+                                class,
                                 real: real.clone(),
                                 pump,
                                 last,
@@ -178,18 +229,6 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 if let Err(e) = real.send(&payload).await {
                     tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
                     flows.remove(&(peer, dst));
-                }
-            }
-            _ = reap.tick() => {
-                let before = flows.len();
-                // Age, not a `now - idle` cutoff: near the epoch that cutoff saturates to 0, and a
-                // flow created in the port's first millisecond (`last == 0`, e.g. the gate's held
-                // first datagram) would be reaped by `interval`'s immediate first tick.
-                let (now, idle_ms) = (now_ms(), u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
-                flows.retain(|_, f| now.saturating_sub(f.last.load(Ordering::Relaxed)) < idle_ms);
-                let reaped = before - flows.len();
-                if reaped > 0 {
-                    tracing::trace!(reaped, "reaped idle udp flows");
                 }
             }
         }
@@ -219,7 +258,10 @@ fn refuse_ipv6(reject: Option<&Reply>, peer: SocketAddr, dst: SocketAddr, payloa
 /// A reply the overlay socket can't send (e.g. larger than its buffer) is dropped; the pump keeps
 /// running, so one oversized datagram doesn't silence the rest of the flow. It also outlives an error
 /// of `recv`: that is an ICMP error for a datagram sent before, for example because nothing listened
-/// on the port yet. The pump ends with its flow.
+/// on the port yet.
+///
+/// The pump ends with its flow. It also ends by itself once the route is `gone`, since the flow can only
+/// end when its port is not waiting for the dial of another one.
 fn spawn_reply_pump(
     real: Arc<tokio::net::UdpSocket>,
     overlay: Arc<OverlayUdpSocket>,
@@ -227,11 +269,18 @@ fn spawn_reply_pump(
     spoof_src: IpAddr,
     last: Arc<AtomicU64>,
     now_ms: impl Fn() -> u64 + Send + 'static,
+    gone: impl Future<Output = ()> + Send + 'static,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
+        tokio::pin!(gone);
         let mut buf = vec![0u8; MAX_DATAGRAM];
         loop {
-            match real.recv(&mut buf).await {
+            let received = tokio::select! {
+                biased;
+                () = gone.as_mut() => return,
+                received = real.recv(&mut buf) => received,
+            };
+            match received {
                 Ok(n) => {
                     last.store(now_ms(), Ordering::Relaxed);
                     if let Err(e) = overlay.send_to_from(peer, spoof_src, &buf[..n]).await {
@@ -308,6 +357,105 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), round_trip)
             .await
             .expect("the datagram was never relayed");
+    }
+
+    /// While a port waits for a dial, its open flows end with their route all the same. So does the dial,
+    /// and a flow whose route is back works again.
+    #[tokio::test]
+    async fn a_slow_dial_keeps_no_flow_open_without_its_route() {
+        /// Dials what listens on the loopback address. Port 2 never gets an answer.
+        struct OneHangs(SocketAddr, tokio::sync::mpsc::UnboundedSender<()>);
+        impl RealDialer for OneHangs {
+            async fn dial_tcp(
+                &self,
+                _: crate::FlowClass,
+                _: SocketAddr,
+            ) -> Result<tokio::net::TcpStream, crate::DialError> {
+                unreachable!()
+            }
+            async fn dial_udp(
+                &self,
+                class: crate::FlowClass,
+                dst: SocketAddr,
+                src_port: u16,
+            ) -> Result<crate::DialedUdp, crate::DialError> {
+                if src_port == 2 {
+                    self.1.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
+                let mut dialed = crate::DirectDialer.dial_udp(class, self.0, 0).await?;
+                dialed.spoof_src = dst.ip();
+                Ok(dialed)
+            }
+        }
+
+        let real = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        let table = |routes: &[&str]| RouteTable::new(routes.iter().map(|r| r.parse().unwrap()));
+        let (open, slow) = ("192.0.2.0/24", "198.51.100.0/24");
+        let (routes, routes_rx) = tokio::sync::watch::channel(table(&[open, slow]));
+        let (dialing, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let live = Arc::new(AtomicUsize::new(0));
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        tokio::spawn(run_udp_port(
+            fwd_ch,
+            443,
+            routes_rx,
+            Arc::new(OneHangs(real.local_addr().unwrap(), dialing)),
+            Flows::default(),
+            None,
+            Some(ready),
+            Some(live.clone()),
+        ));
+        bound.await.unwrap();
+        let peer = async |port| {
+            let addr = SocketAddr::new(peer_ip.into(), port);
+            peer_ch.udp_bind(addr).await.unwrap()
+        };
+        let (first, second) = (peer(1).await, peer(2).await);
+        let dst: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut buf = [0; 16];
+        // Less than a dial may take: the slow one must not hold up the others that long.
+        let bounded = async |round_trip: &mut (dyn Future<Output = SocketAddr> + Unpin)| {
+            let done = tokio::time::timeout(UDP_DIAL_TIMEOUT / 2, round_trip).await;
+            done.expect("no datagram and no answer")
+        };
+        let before = {
+            let mut round_trip = Box::pin(async {
+                first.send_to(dst, b"ping").await.unwrap();
+                let (_, flow) = real.recv_from(&mut buf).await.unwrap();
+                real.send_to(b"pong", flow).await.unwrap();
+                assert_eq!(first.recv_from_bytes().await.unwrap().1[..], *b"pong");
+                flow
+            });
+            bounded(&mut round_trip).await
+        };
+        let slow_dst = "198.51.100.1:443".parse().unwrap();
+        second.send_to(slow_dst, b"ping").await.unwrap();
+        dials.recv().await.unwrap();
+
+        routes.send_replace(table(&[slow]));
+        real.send_to(b"late", before).await.unwrap();
+        let late = tokio::time::timeout(Duration::from_millis(300), first.recv_from_bytes()).await;
+        assert!(late.is_err(), "a reply after the route of its flow");
+
+        // Back before the port sees that it was gone. The flow has ended all the same, and gives its share
+        // back.
+        routes.send_replace(table(&[open, slow]));
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        routes.send_replace(table(&[open]));
+        let mut round_trip = Box::pin(async {
+            while live.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            first.send_to(dst, b"again").await.unwrap();
+            let (n, flow) = real.recv_from(&mut buf).await.unwrap();
+            assert_eq!(buf[..n], *b"again");
+            real.send_to(b"pong", flow).await.unwrap();
+            assert_eq!(first.recv_from_bytes().await.unwrap().1[..], *b"pong");
+            flow
+        });
+        bounded(&mut round_trip).await;
     }
 
     /// A peer that opens all the flows it can leaves room for another one. A flow gives its share
@@ -422,7 +570,16 @@ mod tests {
         let peer_addr = SocketAddr::new(peer_ip.into(), 20000);
         let peer = peer_ch.udp_bind(peer_addr).await.unwrap();
         let last = Arc::new(AtomicU64::new(0));
-        let pump = spawn_reply_pump(real.clone(), overlay, peer_addr, addr.ip(), last, || 0);
+        let stays = std::future::pending();
+        let pump = spawn_reply_pump(
+            real.clone(),
+            overlay,
+            peer_addr,
+            addr.ip(),
+            last,
+            || 0,
+            stays,
+        );
 
         real.send(b"too early").await.unwrap();
         // Long enough for the pump to get the error.

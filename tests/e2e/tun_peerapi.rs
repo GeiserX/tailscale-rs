@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Not one of the ports that the kernel gives to a socket that asks for any.
-const PEERAPI: u16 = 4242;
+pub const PEERAPI: u16 = 4242;
 /// A port that a program of the host listens on.
 const HOST: u16 = 8082;
 /// This machine on its other network, and another machine there.
@@ -37,6 +37,10 @@ const NEIGHBOR: &str = "192.0.2.3";
 /// What the name servers answer for every name: one on a peer, and one on this machine.
 const FROM_PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const FROM_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
+/// What the name server of this machine itself answers.
+const FROM_RESOLVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
+/// Where programs of this machine find that server. It has none at the start.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// An address on the other network, where the app is.
 const APP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 
@@ -147,7 +151,7 @@ fn doh(name: &str) -> Vec<u8> {
 }
 
 /// Ask for `name` until the answer is `expected`.
-async fn until_address(peer: &Device, ip: IpAddr, name: &str, expected: Ipv4Addr) {
+pub async fn until_address(peer: &Device, ip: IpAddr, name: &str, expected: Ipv4Addr) {
     let mut last = Vec::new();
     let done = timeout(Duration::from_secs(30), async {
         while !last.ends_with(&expected.octets()) {
@@ -191,6 +195,8 @@ async fn isolate() -> Neighbor {
     let resolvectl = sh("which resolvectl");
     sh(&format!("mount --bind /bin/true {resolvectl}"));
     sh("ip link set lo up");
+    std::fs::remove_file(RESOLV_CONF).ok();
+    std::fs::write(RESOLV_CONF, "").unwrap();
     Neighbor::start().await
 }
 
@@ -221,7 +227,7 @@ async fn root_a_tun_device_serves_its_peerapi_to_peers_only() {
     prints(&format!("ip route get {peer_ip}"), NAME).await;
 
     taildrop(&net, &tun, &peer, ip).await;
-    dns(&net, &peer, ip).await;
+    dns(&net, &tun, &peer, ip).await;
     funnel(&net, &tun, &peer, ip, peer_ip).await;
 
     // Only the tunnel leads there. The neighbor reaches a program of the host at the same address.
@@ -305,7 +311,7 @@ async fn taildrop(net: &Net, tun: &Device, peer: &Device, ip: IpAddr) {
 
 /// A peer that uses the device as its exit node gets its DNS from there. The device asks a name
 /// server that only the tunnel reaches.
-async fn dns(net: &Net, peer: &Device, ip: IpAddr) {
+async fn dns(net: &Net, tun: &Device, peer: &Device, ip: IpAddr) {
     until_address(peer, ip, "a.example.org", FROM_PEER).await;
     net.control.set_routes("tun", &["0.0.0.0/0", "::/0"]);
     let exit = ip.to_string().parse().unwrap();
@@ -326,6 +332,28 @@ async fn dns(net: &Net, peer: &Device, ip: IpAddr) {
     net.control
         .set_dns(json!({ "Resolvers": [{ "Addr": ip.to_string() }] }));
     until_address(peer, ip, "own.example.org", FROM_HOST).await;
+
+    // The name server of the machine itself comes before, as soon as it has one.
+    let resolver = Ipv4Addr::new(127, 0, 0, 2);
+    serve_on_host((resolver, 53).into(), FROM_RESOLVER).await;
+    std::fs::write(RESOLV_CONF, format!("nameserver {resolver}\n")).unwrap();
+    until_address(peer, ip, "host.example.org", FROM_RESOLVER).await;
+    std::fs::write(RESOLV_CONF, "").unwrap();
+    until_address(peer, ip, "tailnet.example.org", FROM_HOST).await;
+
+    // The DNS of the device itself is another matter.
+    tun.set_accept_dns(false).await.unwrap();
+    until_address(peer, ip, "declined.example.org", FROM_HOST).await;
+    tun.set_accept_dns(true).await.unwrap();
+
+    // Without the exit flag it answers nothing, and at once: not even a name of the tailnet.
+    tun.set_advertise_exit_node(false).await.unwrap();
+    for name in ["d.example.org", "peer.example.ts.net"] {
+        let refused = ask(peer, ip, &doh(name)).await;
+        assert!(status(&refused).contains(" 403 "), "{}", status(&refused));
+    }
+    tun.set_advertise_exit_node(true).await.unwrap();
+    until_address(peer, ip, "again.example.org", FROM_HOST).await;
 
     // A peer that may not use the internet here may not ask either.
     let tailnet = json!([{

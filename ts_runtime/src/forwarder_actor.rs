@@ -30,8 +30,8 @@ use crate::{
 pub struct ForwarderActor {
     joinset: JoinSet<()>,
     channel: Channel,
-    /// Live handle to swap the forwarder's accept/dial route table at runtime (a
-    /// `set_advertise_routes`). New flows see the new set; in-flight flows keep their classification.
+    /// The routes of the forwarder, shared with [`Env`]. A `set_advertise_routes` changes them. Open
+    /// flows that the new set does not cover end.
     route_updater: RouteUpdater,
 }
 
@@ -47,7 +47,7 @@ pub struct ForwarderActor {
 fn spawn_forwarder<D: RealDialer>(
     joinset: &mut JoinSet<()>,
     channel: Channel,
-    routes: RouteTable,
+    routes: &RouteUpdater,
     dialer: D,
     all_ports: bool,
     tcp_ports: Vec<u16>,
@@ -57,17 +57,19 @@ fn spawn_forwarder<D: RealDialer>(
     budget: SharedRejectBudget,
     limits: FlowLimits,
     owners: SourceOwners,
-) -> (RouteUpdater, SynGate, Option<PortGate>) {
+) -> (SynGate, Option<PortGate>) {
     let (mut forwarder, gate) = match forwarder_mode(all_ports) {
         ForwarderMode::AllPorts => {
-            let (f, g) = Forwarder::all_ports_gated(channel, routes, dialer, ingress.clone());
+            let (f, g) =
+                Forwarder::all_ports_gated(channel, RouteTable::default(), dialer, ingress.clone());
             (f, Some(g))
         }
         ForwarderMode::Ports => (
-            Forwarder::new(channel, routes, dialer, tcp_ports, udp_ports),
+            Forwarder::new(channel, RouteTable::default(), dialer, tcp_ports, udp_ports),
             None,
         ),
     };
+    forwarder.set_route_updater(routes);
     forwarder.set_flow_limits(limits);
     forwarder.set_peer_lookup(move |source| owners.node_at(source));
     let syn_gate = forwarder.syn_gate_with_ping_replies(
@@ -75,16 +77,12 @@ fn spawn_forwarder<D: RealDialer>(
         rejection_sender(replies.clone(), budget),
         ping_reply_sender(replies),
     );
-    // Grab the live route-update handle BEFORE `run()` consumes the forwarder, so the actor can
-    // push a new `RouteTable` (a runtime `set_advertise_routes`) onto the running forwarder. New
-    // flows pick up the change; in-flight flows keep their classification.
-    let route_updater = forwarder.route_updater();
     joinset.spawn(async move {
         if let Err(e) = forwarder.run().await {
             tracing::error!(error = %e, "forwarder run loop exited");
         }
     });
-    (route_updater, syn_gate, gate)
+    (syn_gate, gate)
 }
 
 /// The callback that sends the TCP reset for a refused SYN and the ICMPv6 error for a refused IPv6
@@ -288,17 +286,17 @@ impl kameo::Actor for ForwarderActor {
         // The dialers are distinct concrete types (`Forwarder<D>` is generic), so we branch on the
         // gate to pick the dialer but funnel all arms through one `spawn_forwarder` helper — the
         // run-loop body lives in exactly one place so the fail-closed and opt-in arms can't drift.
-        let routes = RouteTable::new(env.forward_routes.iter().copied());
+        let route_updater = env.forward_routes.clone();
         let all_ports = env.forward_all_ports;
         let tcp_ports = env.forward_tcp_ports.as_ref().clone();
         let udp_ports = env.forward_udp_ports.as_ref().clone();
-        let n_routes = env.forward_routes.len();
+        let n_routes = route_updater.current().prefixes().len();
         let n_tcp_ports = tcp_ports.len();
         let n_udp_ports = udp_ports.len();
 
         let choice = dialer_choice(env.forward_exit_egress, env.exit_proxy.is_some());
         let reject_budget = SharedRejectBudget::new();
-        let (route_updater, syn_gate, gate) = match choice {
+        let (syn_gate, gate) = match choice {
             DialerChoice::Proxy => {
                 // `dialer_choice` returns `Proxy` only when `exit_proxy.is_some()`, so this clone
                 // is always present; expressed as an expect so a future gate change can't silently
@@ -310,7 +308,7 @@ impl kameo::Actor for ForwarderActor {
                 spawn_forwarder(
                     &mut joinset,
                     channel.clone(),
-                    routes,
+                    &route_updater,
                     ProxyExitDialer::new(proxy_config),
                     all_ports,
                     tcp_ports,
@@ -325,7 +323,7 @@ impl kameo::Actor for ForwarderActor {
             DialerChoice::HostExit => spawn_forwarder(
                 &mut joinset,
                 channel.clone(),
-                routes,
+                &route_updater,
                 ExitDnsDialer::with_resolver(HostExitDialer, env.exit_host_resolver()),
                 all_ports,
                 tcp_ports,
@@ -339,7 +337,7 @@ impl kameo::Actor for ForwarderActor {
             DialerChoice::Direct => spawn_forwarder(
                 &mut joinset,
                 channel.clone(),
-                routes,
+                &route_updater,
                 DirectDialer,
                 all_ports,
                 tcp_ports,
@@ -435,13 +433,14 @@ impl ForwarderActor {
     }
 
     /// Replace the forwarder's accept/dial route table with `routes` (a runtime
-    /// `set_advertise_routes`). New flows are classified against the new set; in-flight flows keep
-    /// their existing classification. The local half of advertising routes — paired with the wire
-    /// half (re-advertising `Hostinfo.RoutableIPs` to control) so the node both forwards and is
-    /// granted exactly the prefixes it advertises.
+    /// `set_advertise_routes`), and say whether the node offers to be an exit node. Open flows that the
+    /// new set does not cover end. The local half of advertising routes — paired with the wire half
+    /// (re-advertising `Hostinfo.RoutableIPs` to control) so the node both forwards and is granted
+    /// exactly the prefixes it advertises.
     #[message]
-    pub fn update_routes(&self, routes: Vec<ipnet::IpNet>) {
-        self.route_updater.update(RouteTable::new(routes));
+    pub fn update_routes(&self, routes: Vec<ipnet::IpNet>, exit_node: bool) {
+        let routes = RouteTable::new(routes).offer_exit_node(exit_node);
+        self.route_updater.update(routes);
     }
 }
 
@@ -519,6 +518,7 @@ mod tests {
             exit_node: None,
             exit_node_allow_lan_access: false,
             forward_routes: vec![],
+            advertise_exit_node: false,
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],
             forward_all_ports,

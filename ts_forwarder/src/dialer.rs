@@ -106,6 +106,18 @@ pub trait RealDialer: Send + Sync + 'static {
     fn relays_subnet_ping(&self) -> bool {
         false
     }
+
+    /// Whether an open flow to `dst` may go on as exit traffic after its subnet route is gone: whether
+    /// this dialer would dial it so. Defaults to `false` (fail closed).
+    fn exits_to(&self, _dst: SocketAddr) -> bool {
+        false
+    }
+
+    /// Whether a flow of `class` to `dst` goes to another address, which the operator chose. Such a flow
+    /// belongs to the exit node, also if a subnet route covers `dst` later.
+    fn redirects(&self, _class: FlowClass, _dst: SocketAddr) -> bool {
+        false
+    }
 }
 
 /// Dials real OS sockets for subnet routes, of the family of the destination; refuses exit-node
@@ -208,6 +220,10 @@ impl RealDialer for HostExitDialer {
         // Subnet flows are dialed from this host, so a ping from here takes the same path.
         true
     }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        refuse_forbidden_exit_dst(FlowClass::ExitNode, dst).is_ok()
+    }
 }
 
 /// Answers exit-node DNS aimed at resolvers the exit node can't reach with this host's resolver.
@@ -296,6 +312,14 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
     fn relays_subnet_ping(&self) -> bool {
         self.inner.relays_subnet_ping()
     }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        self.inner.exits_to(dst)
+    }
+
+    fn redirects(&self, class: FlowClass, dst: SocketAddr) -> bool {
+        self.redirect(class, dst)
+    }
 }
 
 /// Whether `ip` can be a single host's address: not multicast, not `0.0.0.0/8` ("this network",
@@ -319,9 +343,10 @@ fn refuse_forbidden_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), Di
 
 /// [`refuse_forbidden_exit_dst`] with the attached-subnet source passed in, so [`ProxyExitDialer`]
 /// and tests can supply it. Both exit dialers refuse through here, so a peer gets the same answer
-/// whichever way its exit traffic leaves this host. `attached` is only called for an exit flow that passed the fixed ranges, so subnet flows and
-/// already-refused exit flows never enumerate interfaces. If the interfaces cannot be read the flow
-/// is refused: Go also drops its whole default route when `interfaceRoutes` fails.
+/// whichever way its exit traffic leaves this host. `attached` is only called for an exit flow that
+/// passed the fixed ranges, so subnet flows and already-refused exit flows never enumerate interfaces.
+/// If the interfaces cannot be read the flow is refused: Go also drops its whole default route when
+/// `interfaceRoutes` fails.
 fn refuse_exit_dst_with(
     class: FlowClass,
     dst: SocketAddr,
@@ -347,7 +372,7 @@ fn refuse_exit_dst_with(
         }
         Ok(_) => Ok(()),
         Err(e) => {
-            tracing::warn!(%dst, error = %e, "exit dial refused: cannot read this host's interfaces (fail closed)");
+            tracing::debug!(%dst, error = %e, "exit dial refused: cannot read this host's interfaces (fail closed)");
             Err(DialError::Io(e))
         }
     }
@@ -777,7 +802,7 @@ impl RealDialer for ProxyExitDialer {
                 Ok(stream)
             }
             Err(e) => {
-                tracing::warn!(%dst, scheme = ?self.config.scheme, error = %e, "proxy dial failed (fail-closed, no direct fallback)");
+                tracing::debug!(%dst, scheme = ?self.config.scheme, error = %e, "proxy dial failed (fail-closed, no direct fallback)");
                 Err(e)
             }
         }
@@ -796,6 +821,10 @@ impl RealDialer for ProxyExitDialer {
         // real origin IP. See [`DialError::ProxyUdpUnsupported`].
         tracing::debug!(%dst, "proxy UDP dial refused (anti-leak): no UDP tunnel, no direct fallback");
         Err(DialError::ProxyUdpUnsupported)
+    }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        self.target(FlowClass::ExitNode, dst).is_ok()
     }
 
     fn relays_subnet_ping(&self) -> bool {

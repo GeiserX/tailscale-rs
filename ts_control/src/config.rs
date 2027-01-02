@@ -310,7 +310,8 @@ pub struct Config {
     /// *is* read inside `ts_control`: it populates `HostInfo.RoutableIPs` on every map request so
     /// the control server can grant this node as a subnet router. Defaults to empty (advertise
     /// nothing — fail-closed). IPv4 and IPv6 prefixes are advertised, and 4via6 ones. A prefix that
-    /// the forwarder would always refuse is dropped, see [`filter_advertise_routes`].
+    /// the forwarder would always refuse is dropped, see [`filter_advertise_routes`]. So is a default
+    /// route: set [`advertise_exit_node`](Self::advertise_exit_node) for that.
     #[serde(default)]
     pub advertise_routes: Vec<ipnet::IpNet>,
 
@@ -1336,15 +1337,18 @@ pub enum ConfigError {
 /// of peers and lead nowhere. Each dropped prefix is logged.
 ///
 /// Dropped are IPv6 prefixes inside link-local, multicast, the range of the tailnet or the forms
-/// that hold an IPv4 address. In the range of the tailnet, a 4via6 prefix stays when it is valid (Go
-/// `netutil.ValidateViaPrefix`, `net/netutil/routes.go:20-39`): at least a /96, with a site ID up to
-/// 65535. It is dropped if the forwarder refuses every IPv4 address behind it, as loopback ones.
+/// that hold an IPv4 address. Dropped are also the default routes, which only
+/// [`Config::advertise_exit_node`] advertises. In the range of the tailnet, a 4via6 prefix stays when it
+/// is valid (Go `netutil.ValidateViaPrefix`, `net/netutil/routes.go:20-39`): at least a /96, with a site
+/// ID up to 65535. It is dropped if the forwarder refuses every IPv4 address behind it, as loopback ones.
 pub fn filter_advertise_routes(
     routes: impl IntoIterator<Item = ipnet::IpNet>,
 ) -> Vec<ipnet::IpNet> {
     let mut out: Vec<ipnet::IpNet> = Vec::new();
     for net in routes {
-        if matches!(net, ipnet::IpNet::V6(net) if is_never_forwarded(net)) {
+        if net.prefix_len() == 0 {
+            tracing::warn!(prefix = %net, "not advertised: an exit node is offered with its own setting");
+        } else if matches!(net, ipnet::IpNet::V6(net) if is_never_forwarded(net)) {
             tracing::warn!(prefix = %net, "not advertised: this node forwards nothing to this range");
         } else if !out.contains(&net) {
             out.push(net);
@@ -1613,7 +1617,7 @@ mod tests {
             advertise_exit_node: true,
             ..Default::default()
         };
-        assert_eq!(cfg.advertised_routes(), vec![v6("::/0"), v4("0.0.0.0/0")]);
+        assert_eq!(cfg.advertised_routes(), vec![v4("0.0.0.0/0"), v6("::/0")]);
     }
 
     #[test]
@@ -2106,11 +2110,16 @@ mod tests {
             advertise_exit_node: true,
             ..Default::default()
         };
-        // Explicit 0.0.0.0/0 plus the exit-node default route collapse to one entry.
+        // Only the exit-node setting advertises the default routes.
         assert_eq!(
             cfg.advertised_routes(),
-            vec![v4("0.0.0.0/0"), v4("10.0.0.0/24"), v6("::/0")]
+            vec![v4("10.0.0.0/24"), v4("0.0.0.0/0"), v6("::/0")]
         );
+        let cfg = Config {
+            advertise_exit_node: false,
+            ..cfg
+        };
+        assert_eq!(cfg.advertised_routes(), vec![v4("10.0.0.0/24")]);
     }
 
     #[test]

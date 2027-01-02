@@ -75,6 +75,79 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.77.0](https://github.com/GeiserX/tailscale-rs/compare/v0.76.2...v0.77.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **exit:** a default route in `advertise_routes` no longer makes a node an exit node: set `advertise_exit_node`. A node with `peerapi_port` that is neither an exit node nor an App Connector answers the DNS questions of peers with the HTTP status 403.
+
+### Bug Fixes
+
+* **exit:** answer the DNS questions of peers also without accept_dns ([28311bf](https://github.com/GeiserX/tailscale-rs/commit/28311bf9dd013350d583f22338e00e34a77fcb18))
+* **exit:** answer the DNS questions of peers with the host's DNS server ([54fe0a4](https://github.com/GeiserX/tailscale-rs/commit/54fe0a42121fbcdefc930e45a897d84ceffaf268))
+* **exit:** carry internet traffic only while the node is an exit node ([68df594](https://github.com/GeiserX/tailscale-rs/commit/68df59418293b8a20c70d98d3340625f6abdbbf2))
+* **exit:** keep the addresses that peers visit out of the log ([1211346](https://github.com/GeiserX/tailscale-rs/commit/12113461993eda4de0f78d943b67bd4dc81ab728))
+* **forwarder:** end open flows when their route is removed ([e6557ed](https://github.com/GeiserX/tailscale-rs/commit/e6557edb78eaeff3376ba0e0d91252392dfc424d))
+* **forwarder:** end the real connection before the half-open reset ([91699da](https://github.com/GeiserX/tailscale-rs/commit/91699da1e2daddce2f658f2b8557f65052804481))
+* **netstack:** drop unread data in the abort of one stream ([186467f](https://github.com/GeiserX/tailscale-rs/commit/186467f49b2f72a926c28133be4ff7e2fc6c8498))
+* **netstack:** keep an aborted connection until its reset is out ([689aeae](https://github.com/GeiserX/tailscale-rs/commit/689aeae5d039e40b47b27b3031fa26dae34dbe44))
+
+<!-- changelog.d -->
+### Change details
+
+* **forwarder:** A route that you stop to advertise now ends the open connections that it carried, and those
+  that are still being made, also while control cannot be reached. This is so for
+  `Device::set_advertise_routes` and `Device::set_advertise_exit_node`. Before, they went on. Connections that
+  another advertised route covers go on.
+* **exit node:** A node lets the traffic of peers out to the internet, and answers their DNS questions, only
+  while it advertises itself as an exit node (`advertise_exit_node`). `forward_exit_egress` alone is not
+  enough any more.
+  * A default route in `advertise_routes` is dropped with a warning. Use `advertise_exit_node`.
+  * Any other node answers the DNS questions of peers with the HTTP status 403, also for names of the tailnet. An
+    App Connector answers as before.
+* **exit node:** A node with `accept_dns` off now answers the DNS questions of its peers, as a Go node does.
+  Before, it refused them.
+* **exit node:** The DNS questions of peers now go to the DNS server of the host, as on a Go exit node. Before,
+  they went to the DNS servers of the tailnet unless `exit_node_dns` was set. So a name can now have another
+  answer, and names with split DNS in the tailnet resolve only if the server of the host knows them. If the
+  host has no server, those of the tailnet answer as before. `exit_node_dns` still comes first, and an
+  `exit_proxy` still keeps the questions away from the host.
+* **logging:** The log of an exit node no longer names the peers and the addresses that they visit, except at the
+  debug level. A warning without them, at most once a minute, tells that connections to the internet fail.
+  Failed connections of a subnet route are logged as a warning with both addresses. The line for a destination that is not advertised
+  is at the debug level too.
+<!-- /changelog.d -->
+
+## [0.76.2](https://github.com/GeiserX/tailscale-rs/compare/v0.76.1...v0.76.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **auditlog:** keep a record that a stopped logger would overwrite ([54d347b](https://github.com/GeiserX/tailscale-rs/commit/54d347bd81742d563bc4e7beab4f6066de56e23e))
+* **auditlog:** keep the text of users out of the error for a corrupt queue ([d9aa11e](https://github.com/GeiserX/tailscale-rs/commit/d9aa11e615145c6845b408e80842fa64be80282b))
+* **auditlog:** never send a record to the admins of another tailnet ([9799b91](https://github.com/GeiserX/tailscale-rs/commit/9799b91e852a4c039278b7e415ca6de110e78a5b))
+* **auditlog:** send a record only once when the logger stops ([6447e9f](https://github.com/GeiserX/tailscale-rs/commit/6447e9f7a9af915c58881b7e775c7a1c787d2f5e))
+
+<!-- changelog.d -->
+### Change details
+
+* **audit log:** `Device::send_audit_log_as` sends a record only while the node has the node key that you name.
+  Without it, a login to another tailnet could send a waiting record to the admins of that tailnet.
+  * An `AuditLogger` that was stopped during a slow save no longer overwrites a record that the next logger of
+    the same store has just saved.
+  * `delete_audit_records` deletes the records of a profile. An `AuditLogger` that was stopped during a slow save
+    does not bring them back.
+  * `AuditLogger::enqueue` and `AuditLogger::start` now wait while another logger of the same store loads or
+    saves.
+  * `AuditLogger::flush_and_stop` waits for a send that is under way, up to its timeout. Before, it always
+    cancelled the send and repeated it, so an admin could see the record twice. A send that is not done at the
+    timeout still ends there, and the record is sent again after the next start.
+  * The error for a corrupt queue file names only the line and the column. Before, it could quote what a user
+    wrote. The `source` of `AuditStorageError::Corrupt` is now always of the category `Data`, so its `is_eof()`
+    and `is_syntax()` are false.
+<!-- /changelog.d -->
+
 ## [0.76.1](https://github.com/GeiserX/tailscale-rs/compare/v0.76.0...v0.76.1) (2027-01-01)
 
 

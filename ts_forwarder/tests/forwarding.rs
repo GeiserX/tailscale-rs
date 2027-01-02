@@ -4,7 +4,7 @@
 //! overlay, the other is the forwarder's dedicated any-IP netstack. No external networking is
 //! used beyond a loopback echo server that stands in for a "real OS socket" destination.
 
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::{
     sync::{
         Arc,
@@ -15,7 +15,7 @@ use std::{
 
 use ts_forwarder::{
     DialError, DialedUdp, DirectDialer, FlowClass, Forwarder, HostExitDialer, PortSpec, RealDialer,
-    RouteTable,
+    RouteTable, RouteUpdater,
 };
 use ts_netstack_smoltcp::{
     CreateSocket, Netstack, WakingPipe, WakingPipeDev,
@@ -32,18 +32,28 @@ const HANG: Duration = Duration::from_secs(10);
 /// Spawn a loopback TCP echo server, returning its address. Stands in for a "real OS socket"
 /// destination that the forwarder dials.
 async fn spawn_echo() -> SocketAddr {
+    spawn_echo_with_ends().await.0
+}
+
+/// As [`spawn_echo`]. It also tells how the peer ends each connection.
+async fn spawn_echo_with_ends() -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<std::io::Result<usize>>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo.local_addr().unwrap();
+    let (ends, ended) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let (mut sock, _) = echo.accept().await.unwrap();
+            let ends = ends.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
                 loop {
                     match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => return,
+                        end @ (Ok(0) | Err(_)) => return drop(ends.send(end)),
                         Ok(n) => {
                             if sock.write_all(&buf[..n]).await.is_err() {
                                 return;
@@ -54,7 +64,7 @@ async fn spawn_echo() -> SocketAddr {
             });
         }
     });
-    echo_addr
+    (echo_addr, ended)
 }
 
 /// Spawn a loopback TCP server that, on each connection, reads the request, writes a fixed reply,
@@ -629,6 +639,418 @@ impl RealDialer for LoopbackInternetDialer {
     }
 }
 
+/// Takes every flow to the loopback address. Exit traffic may go to [`SUBNET_IP`] and [`SUBNET_IP6`] only
+/// if `exits`.
+struct ToLoopback {
+    exits: bool,
+}
+
+const SUBNET_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const SUBNET_IP6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1);
+
+impl ToLoopback {
+    fn target(&self, class: FlowClass, dst: SocketAddr) -> Result<SocketAddr, DialError> {
+        let subnet = dst.ip() == SUBNET_IP || dst.ip() == SUBNET_IP6;
+        let forbidden = subnet && !self.exits;
+        if class == FlowClass::ExitNode && forbidden {
+            return Err(DialError::ForbiddenDestination(dst));
+        }
+        Ok(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), dst.port()))
+    }
+}
+
+impl RealDialer for ToLoopback {
+    async fn dial_tcp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, DialError> {
+        let to = self.target(class, dst)?;
+        DirectDialer.dial_tcp(FlowClass::Subnet, to).await
+    }
+
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
+        let to = self.target(class, dst)?;
+        let mut dialed = DirectDialer
+            .dial_udp(FlowClass::Subnet, to, src_port)
+            .await?;
+        dialed.spoof_src = dst.ip();
+        Ok(dialed)
+    }
+
+    fn exits_to(&self, dst: SocketAddr) -> bool {
+        self.target(FlowClass::ExitNode, dst).is_ok()
+    }
+}
+
+/// Reaches nothing, and its error names the destination.
+struct NoWay;
+
+impl RealDialer for NoWay {
+    async fn dial_tcp(
+        &self,
+        _class: FlowClass,
+        dst: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, DialError> {
+        Err(std::io::Error::other(format!("no way to {dst}")).into())
+    }
+
+    async fn dial_udp(
+        &self,
+        _class: FlowClass,
+        dst: SocketAddr,
+        _src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
+        Err(std::io::Error::other(format!("no way to {dst}")).into())
+    }
+}
+
+/// The log of an exit node is no list of the addresses that its peers visit: only the debug level names
+/// them. A warning still tells that exit traffic fails. That of a subnet route names both.
+#[tokio::test]
+async fn only_the_debug_level_names_an_exit_flow() {
+    for syn_gate in [false, true] {
+        exit_flows_in_the_log(syn_gate).await;
+    }
+}
+
+async fn exit_flows_in_the_log(syn_gate: bool) {
+    let (_guard, lines) = ts_test_util::log_lines();
+    let (peer, _task, _routes) = spawn_with_updater(
+        RouteTable::new(["0.0.0.0/0", "192.0.2.0/24"].map(|r| r.parse().unwrap())),
+        NoWay,
+        Some(vec![443]),
+        syn_gate,
+    )
+    .await;
+    let local = |port| SocketAddr::new(PEER_IP.into(), port);
+    let named = |local: SocketAddr, dst: SocketAddr| {
+        let (dst, local) = (dst.ip().to_string(), local.to_string());
+        let lines = lines.lock().unwrap();
+        let named = lines
+            .iter()
+            .filter(|l| l.contains(&dst) || l.contains(&local));
+        named.cloned().collect::<Vec<_>>()
+    };
+    let mut warnings = 0;
+    for (port, dst) in [(2000, "203.0.113.7:443"), (2001, "192.0.2.7:443")] {
+        let (local, dst) = (local(port), dst.parse().unwrap());
+        for tcp in [true, false] {
+            lines.lock().unwrap().clear();
+            if !tcp {
+                let udp = peer.udp_bind(local).await.unwrap();
+                udp.send_to(dst, b"ping").await.unwrap();
+            } else if syn_gate {
+                let refused = peer.tcp_connect(local, dst).await;
+                assert!(refused.is_err(), "{refused:?}");
+            } else {
+                connect_with_retry(&peer, local, dst).await;
+            }
+            let failed = async {
+                while !named(local, dst).iter().any(|l| l.contains("dial failed")) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let failed = tokio::time::timeout(HANG, failed).await;
+            failed.expect("a line for the failed dial");
+            let named = named(local, dst);
+            let quiet = |line: &String| line.starts_with("DEBUG") || line.starts_with("TRACE");
+            assert_eq!(
+                named.iter().all(quiet),
+                port == 2000,
+                "tcp: {tcp}, {named:#?}"
+            );
+            let lines = lines.lock().unwrap();
+            let of_exit = |l: &&String| l.contains("to the internet failed");
+            warnings += lines.iter().filter(of_exit).count();
+        }
+    }
+    assert_eq!(warnings, 1, "one in a minute, for the exit flows only");
+}
+
+/// A removed route ends its open connections and UDP flows, with a reset on both sides. Flows that
+/// another route covers go on. An exit route covers a flow of a removed subnet route only if the
+/// dialer allows it. With IPv4 and with IPv6.
+#[tokio::test]
+async fn a_removed_route_ends_its_open_flows() {
+    tokio::join!(
+        open_flows_end_with_their_route(false),
+        open_flows_end_with_their_route(true)
+    );
+}
+
+/// `stream` ends with a reset. The end of the data would be `Ok(0)`.
+async fn is_reset(stream: &OverlayTcpStream) {
+    let end = tokio::time::timeout(Duration::from_secs(5), stream.recv(&mut [0])).await;
+    end.expect("the connection goes on")
+        .expect_err("a reset, and not an end of the data");
+}
+
+/// Dials loopback, once it may. It says when it is asked.
+struct SlowDialer {
+    asked: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
+    may: Arc<tokio::sync::Semaphore>,
+}
+
+impl RealDialer for SlowDialer {
+    async fn dial_tcp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, DialError> {
+        self.asked.send(dst).unwrap();
+        self.may.acquire().await.unwrap().forget();
+        ToLoopback { exits: true }.dial_tcp(class, dst).await
+    }
+
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        port: u16,
+    ) -> Result<DialedUdp, DialError> {
+        self.asked.send(dst).unwrap();
+        self.may.acquire().await.unwrap().forget();
+        ToLoopback { exits: true }.dial_udp(class, dst, port).await
+    }
+}
+
+/// A connection or a datagram that waits for its dial does not go out after the route is gone.
+#[tokio::test]
+async fn a_route_that_goes_away_during_a_dial_lets_nothing_out() {
+    for (listed, syn_gate) in [(false, true), (false, false), (true, true), (true, false)] {
+        let real = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = real.local_addr().unwrap().port();
+        let sink = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (asked, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let may = Arc::new(tokio::sync::Semaphore::new(0));
+        let dialer = SlowDialer {
+            asked,
+            may: may.clone(),
+        };
+        let (peer, _task, routes) = spawn_with_updater(
+            RouteTable::new(["0.0.0.0/0".parse().unwrap()]),
+            dialer,
+            listed.then(|| vec![port]),
+            syn_gate,
+        )
+        .await;
+        let dst = SocketAddr::new([203, 0, 113, 1].into(), port);
+        let connect = {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let local = SocketAddr::new(PEER_IP.into(), 2000);
+                if syn_gate {
+                    peer.tcp_connect(local, dst).await
+                } else {
+                    Ok(connect_with_retry(&peer, local, dst).await)
+                }
+            })
+        };
+        dials.recv().await.unwrap();
+        let udp = peer
+            .udp_bind(SocketAddr::new(PEER_IP.into(), 2001))
+            .await
+            .unwrap();
+        // The port can still be opening. Then the datagram is lost.
+        tokio::time::timeout(HANG, async {
+            loop {
+                udp.send_to(dst, b"ping").await.unwrap();
+                let asked = tokio::time::timeout(Duration::from_millis(50), dials.recv()).await;
+                if asked.is_ok() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        routes.update(RouteTable::default());
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            match connect.await.unwrap() {
+                Ok(stream) => is_reset(&stream).await,
+                Err(_) => assert!(syn_gate),
+            }
+        });
+        end.await.expect("the dial goes on");
+        may.add_permits(100);
+        let mut buf = [0; 16];
+        let out = async {
+            tokio::select! {
+                _ = real.accept() => "a connection",
+                _ = sink.recv_from(&mut buf) => "a datagram",
+            }
+        };
+        let out = tokio::time::timeout(Duration::from_millis(300), out).await;
+        assert!(out.is_err(), "{out:?} went out, {listed} {syn_gate}");
+    }
+}
+
+/// A datagram that is still on its way through the forwarder when its route goes away does not go out.
+#[tokio::test]
+async fn no_datagram_goes_out_after_its_route() {
+    // Tokio takes turns between tasks, and runs the test itself only when they all wait.
+    tokio::spawn(remove_routes_under_datagrams()).await.unwrap();
+}
+
+async fn remove_routes_under_datagrams() {
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let port = sink.local_addr().unwrap().port();
+    let received = || {
+        let mut buf = [0; 16];
+        let (n, _) = sink.recv_from(&mut buf).ok()?;
+        Some(String::from_utf8(buf[..n].to_vec()).unwrap())
+    };
+    // All that went out so far. The loopback device keeps the order, so what comes after the mark was sent
+    // after it, however long that takes. No task runs in that time.
+    let marker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sent = || {
+        marker.send_to(b"mark", sink.local_addr().unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let mut sent = Vec::new();
+        loop {
+            match received() {
+                Some(mark) if mark == "mark" => return sent,
+                Some(datagram) => sent.push(datagram),
+                None => std::thread::yield_now(),
+            }
+            assert!(start.elapsed() < HANG, "the mark is lost");
+        }
+    };
+    /// Let each task run `turns` times.
+    async fn let_run(turns: usize) {
+        for _ in 0..turns {
+            // `yield_now` lets all tasks run that are ready. This lets each run once.
+            let mut waited = false;
+            core::future::poll_fn(|cx| {
+                if core::mem::replace(&mut waited, true) {
+                    return core::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            })
+            .await;
+        }
+    }
+    let exit = || RouteTable::new(["0.0.0.0/0".parse().unwrap()]);
+    let dialer = ToLoopback { exits: true };
+    let (peer, _task, routes) = spawn_with_updater(exit(), dialer, Some(vec![port]), false).await;
+    let udp = peer
+        .udp_bind(SocketAddr::new(PEER_IP.into(), 2001))
+        .await
+        .unwrap();
+    let dst = SocketAddr::new([203, 0, 113, 1].into(), port);
+    // All tasks share this thread, so each count of turns stops the datagram at another place.
+    for turns in 0..40 {
+        for _ in 0..8 {
+            routes.update(exit());
+            tokio::time::timeout(HANG, async {
+                while received().as_deref() != Some("open") {
+                    udp.send_to(dst, b"open").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            while received().is_some() {}
+            udp.send_to(dst, b"late").await.unwrap();
+            let_run(turns).await;
+            sent();
+            routes.update(RouteTable::default());
+            // More than a datagram needs for the whole way.
+            let_run(100).await;
+            assert!(sent().is_empty(), "after {turns} turns");
+        }
+    }
+}
+
+async fn open_flows_end_with_their_route(ipv6: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn echoes(stream: &mut OverlayTcpStream) -> std::io::Result<()> {
+        let mut buf = [0; 4];
+        stream.write_all(b"ping").await?;
+        stream.read_exact(&mut buf).await.map(drop)
+    }
+    async fn datagram_echoes(sock: &OverlayUdpSocket, dst: SocketAddr) -> bool {
+        sock.send_to(dst, b"ping").await.unwrap();
+        let answer = sock.recv_from_bytes();
+        let answer = tokio::time::timeout(Duration::from_millis(500), answer).await;
+        answer.is_ok_and(|a| a.unwrap().0 == dst)
+    }
+    let table = |routes: &[&str]| RouteTable::new(routes.iter().map(|r| r.parse().unwrap()));
+    let (subnet_route, exit_route) = if ipv6 {
+        ("2001:db8:2::/64", "::/0")
+    } else {
+        ("192.0.2.0/24", "0.0.0.0/0")
+    };
+    let (peer_ip, exit_ip, subnet_ip): (IpAddr, IpAddr, IpAddr) = if ipv6 {
+        let exit_ip = Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 1);
+        (PEER_IP6.into(), exit_ip.into(), SUBNET_IP6.into())
+    } else {
+        let exit_ip = Ipv4Addr::new(203, 0, 113, 1);
+        (PEER_IP.into(), exit_ip.into(), SUBNET_IP.into())
+    };
+
+    for (ports, syn_gate, after, exits, subnet_stays) in [
+        (false, true, &[subnet_route][..], false, true),
+        (false, false, &[subnet_route], false, true),
+        (true, true, &[subnet_route], true, true),
+        (true, false, &[subnet_route], true, true),
+        (false, true, &[exit_route], true, true),
+        (false, true, &[exit_route], false, false),
+        (false, true, &[], true, false),
+    ] {
+        let (tcp, mut ends) = spawn_echo_with_ends().await;
+        let udp = spawn_udp_echo().await;
+        let (peer, _task, routes) = spawn_with_updater(
+            table(&[subnet_route, exit_route]),
+            ToLoopback { exits },
+            ports.then(|| vec![tcp.port(), udp.port()]),
+            syn_gate,
+        )
+        .await;
+        let exit_stays = after == [exit_route];
+        let dst = SocketAddr::new;
+        let local = |port| SocketAddr::new(peer_ip, port);
+        let mut exit = connect_with_retry(&peer, local(2000), dst(exit_ip, tcp.port())).await;
+        let mut subnet = connect_with_retry(&peer, local(2001), dst(subnet_ip, tcp.port())).await;
+        let exit_udp = peer.udp_bind(local(2002)).await.unwrap();
+        let subnet_udp = peer.udp_bind(local(2003)).await.unwrap();
+        echoes(&mut exit).await.unwrap();
+        echoes(&mut subnet).await.unwrap();
+        assert!(datagram_echoes(&exit_udp, dst(exit_ip, udp.port())).await);
+        assert!(datagram_echoes(&subnet_udp, dst(subnet_ip, udp.port())).await);
+
+        routes.update(table(after));
+        for (stream, stays) in [(&mut exit, exit_stays), (&mut subnet, subnet_stays)] {
+            if stays {
+                echoes(stream).await.unwrap();
+            } else {
+                is_reset(stream).await;
+                // The real side gets one too, not the end of the data.
+                let end = tokio::time::timeout(HANG, ends.recv()).await.unwrap();
+                let end = end.unwrap().expect_err("a reset").kind();
+                assert_eq!(end, std::io::ErrorKind::ConnectionReset);
+            }
+        }
+        for (sock, ip, stays) in [
+            (&exit_udp, exit_ip, exit_stays),
+            (&subnet_udp, subnet_ip, subnet_stays),
+        ] {
+            assert_eq!(datagram_echoes(sock, dst(ip, udp.port())).await, stays);
+        }
+    }
+}
+
 /// Requirement (3), opt-in half: an exit-node (`0.0.0.0/0`) flow is accepted, dialed and spliced
 /// to the intended destination; the destination echoes back.
 #[tokio::test]
@@ -929,6 +1351,17 @@ async fn spawn_with_ingress<D: RealDialer>(
     ports: Option<Vec<u16>>,
     syn_gate: bool,
 ) -> (Channel, tokio::task::JoinHandle<()>) {
+    let (peer, task, _) = spawn_with_updater(routes, dialer, ports, syn_gate).await;
+    (peer, task)
+}
+
+/// [`spawn_with_ingress`], also returning the handle that changes the routes.
+async fn spawn_with_updater<D: RealDialer>(
+    routes: RouteTable,
+    dialer: D,
+    ports: Option<Vec<u16>>,
+    syn_gate: bool,
+) -> (Channel, tokio::task::JoinHandle<()>, RouteUpdater) {
     let config = netcore::Config::default();
     let (peer_pipe, mut from_peer) = WakingPipe::new(None);
     let (mut to_fwd, fwd_pipe) = WakingPipe::new(None);
@@ -968,6 +1401,7 @@ async fn spawn_with_ingress<D: RealDialer>(
             assert!(reply.try_send(&packet))
         })
     });
+    let routes = forwarder.route_updater();
     let task = tokio::spawn(async move {
         let _ = forwarder.run().await;
     });
@@ -1015,7 +1449,7 @@ async fn spawn_with_ingress<D: RealDialer>(
             to_peer.send_async(&p).await;
         }
     });
-    (peer_ch, task)
+    (peer_ch, task, routes)
 }
 
 /// Gated all-port mode: the very first SYN to a cold port is held until the port's listener is

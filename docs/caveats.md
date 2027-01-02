@@ -179,16 +179,27 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 ### Answering DNS for nodes that use this one as an exit node
 
 An exit node with `forward_exit_egress` and `peerapi_port` also answers the DNS questions of the nodes that
-use it. With `accept_dns` off, it refuses them.
+use it, also with `accept_dns` off: that is about its own names.
 
 `exit_node_dns` sets the DNS server for these questions. The node then sends every name that it does not
 know itself to that server, as a Go exit node does with the DNS server of its host. This includes the names
 for which the tailnet sets another DNS server (split DNS). So the server sees these private names, and they
 resolve only if it knows them.
 
-Without `exit_node_dns`, an App Connector uses the DNS server of its host in the same way. Any other exit
-node uses the DNS servers of the tailnet. If it can reach no default one of them, it can use the DNS servers
-of its host for the other names. That is so only in TUN mode on a Linux host that cannot split DNS.
+Without `exit_node_dns`, an exit node and an App Connector use the DNS server of their host in the same way.
+It is the first one in `/etc/resolv.conf`. The node checks that file for a change at each question. In TUN
+mode on a Linux host that cannot split DNS, the node puts its own address into that file. It then uses the
+server that was there before, and never asks itself. If it finds no server of the host, it uses the DNS
+servers of the tailnet. Without these the question fails. Windows has no such file, so set `exit_node_dns`
+there.
+
+- **A DNS program that takes its own servers from `/etc/resolv.conf` can make a loop.** This needs a host
+  that cannot split DNS and a program on `127.0.0.1` that was the server of the host. When the node puts its
+  own address into the file, that program asks the node, and the node asks the program. Names outside the
+  tailnet then fail, for the host and for peers. A Go node does the same. Name the servers in the settings of
+  that program instead.
+- **In netstack mode, the tailnet address of the node itself is no DNS server.** The host cannot reach a
+  server at that address. In TUN mode it can.
 
 With `exit_proxy`, the node does not use `exit_node_dns` or the DNS servers of its host for these
 questions, because they would show the address that the proxy hides.
@@ -253,7 +264,8 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
 - **Names as in netstack mode.** `dial` and `query_dns` ask the node's own MagicDNS, with
   the tailnet's records, routes and DNS servers. With `accept_dns` off, `dial` finds only the names
   of nodes. A Linux host that cannot split DNS is an exception. If the node can reach no default DNS
-  server of the tailnet there, it asks the DNS servers of the host for names outside the tailnet. While
+  server of the tailnet there, it asks the DNS servers of the host for names outside the tailnet. That
+  depends on the routes: if a server that it can reach does not answer, the name fails. While
   an exit node is selected, it asks such a server only through the tunnel, or directly on the local
   network if LAN access is on.
 - **Not available:** `listen_service` and `register_fallback_tcp_handler`.

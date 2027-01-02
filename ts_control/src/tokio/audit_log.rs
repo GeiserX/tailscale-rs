@@ -44,7 +44,8 @@ pub enum AuditLogError {
     /// Noise connection could not be established (Go `errNoNoiseClient`, retryable).
     #[error("no noise client available for audit log")]
     NoNoiseClient,
-    /// No node key is available yet (Go `errNoNodeKey`, retryable).
+    /// No node key is available yet (Go `errNoNodeKey`, retryable), or the node has another one than the
+    /// caller expects.
     #[error("no node key available for audit log")]
     NoNodeKey,
     /// Transport/HTTP POST failure or timeout (Go `errHTTPPostFailure`, retryable).

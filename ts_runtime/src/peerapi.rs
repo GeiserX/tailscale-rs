@@ -248,7 +248,7 @@ impl Server {
             view_rx,
             self.filter_rx,
             self.cap_grants_rx,
-            env.forward_exit_egress,
+            env.exit_node_offer(),
             env.peer_dns_resolver(self.app_connector.is_some()),
             env.taildrop_store.clone(),
             env.funnel_ingress.clone(),
@@ -299,8 +299,9 @@ async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpListener> {
 /// peer set from it for the access gate. `filter_rx` is the live control-derived packet filter, which
 /// the DoH handler consults to decide whether the *querying peer* may use this node's DNS proxy at
 /// all (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`).
-/// `forward_exit_egress` gates DoH recursive resolution; `host_resolver`, when set, is where it goes
-/// (this host's resolver, as Go's exit-node DNS uses the OS resolver) instead of the overlay.
+/// `exit_node_offer` says whether this node is an exit node now. It gates DoH recursive resolution;
+/// `host_resolver`, when set, is where it goes (this host's resolver, as Go's exit-node DNS uses the OS
+/// resolver) instead of the overlay.
 /// `taildrop` is the configured file store, or `None` when Taildrop is disabled (a `PUT` then `403`s).
 /// `funnel_ingress` is the shared slot the client-side Funnel listener installs its ingress sink
 /// into (see [`crate::funnel`]); a `POST /v0/ingress` is capability-gated on [`INGRESS_PEER_CAP`],
@@ -318,7 +319,7 @@ async fn serve(
     view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     cap_grants_rx: watch::Receiver<CapGrants>,
-    forward_exit_egress: bool,
+    exit_node_offer: impl Fn() -> bool + Clone + Send + Sync + 'static,
     host_resolver: crate::peerapi_doh::PeerDnsResolver,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: FunnelIngressSlot,
@@ -333,7 +334,7 @@ async fn serve(
         view_rx,
         filter_rx,
         cap_grants_rx,
-        forward_exit_egress,
+        exit_node_offer,
         host_resolver,
         taildrop,
         funnel_ingress,
@@ -353,7 +354,7 @@ async fn serve_with_hooks(
     mut view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     cap_grants_rx: watch::Receiver<CapGrants>,
-    forward_exit_egress: bool,
+    exit_node_offer: impl Fn() -> bool + Clone + Send + Sync + 'static,
     host_resolver: crate::peerapi_doh::PeerDnsResolver,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: FunnelIngressSlot,
@@ -411,8 +412,8 @@ async fn serve_with_hooks(
             continue;
         };
         let Some(permit) = inflight.try_acquire(owner) else {
+            tracing::debug!(peer = %stream.remote_addr(), "peerapi drop: too many requests");
             tracing::warn!(
-                peer = %stream.remote_addr(),
                 "peerapi drop: at max in-flight requests ({MAX_INFLIGHT} total, {MAX_INFLIGHT_PER_NODE} per node)"
             );
             // Dropping `call` and `stream` releases the registration and closes the flow; fail-closed.
@@ -423,6 +424,7 @@ async fn serve_with_hooks(
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
         let cap_grants_rx = cap_grants_rx.clone();
+        let exit_node_offer = exit_node_offer.clone();
         let host_resolver = host_resolver.clone();
         let taildrop = taildrop.clone();
         let funnel_ingress = funnel_ingress.clone();
@@ -437,7 +439,7 @@ async fn serve_with_hooks(
                 &view_rx,
                 &filter_rx,
                 &cap_grants_rx,
-                forward_exit_egress,
+                exit_node_offer,
                 &host_resolver,
                 taildrop,
                 &funnel_ingress,
@@ -907,7 +909,7 @@ async fn route_conn(
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
     cap_grants_rx: &watch::Receiver<CapGrants>,
-    forward_exit_egress: bool,
+    exit_node_offer: impl Fn() -> bool,
     host_resolver: &crate::peerapi_doh::PeerDnsResolver,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: &FunnelIngressSlot,
@@ -1092,7 +1094,7 @@ async fn route_conn(
                     || call.view(view_rx),
                     view_rx,
                     filter_rx,
-                    forward_exit_egress,
+                    exit_node_offer,
                     host_resolver,
                     app_connector,
                 )
@@ -4193,7 +4195,7 @@ pub(crate) mod tests {
             watch::channel(Arc::new(view)).1,
             watch::channel(Some(filter)).1,
             watch::channel(Arc::new(grants)).1,
-            false,
+            || true,
             watch::channel(None).1.into(),
             Some(store),
             slot,
@@ -4355,7 +4357,7 @@ pub(crate) mod tests {
                 view_rx,
                 watch::channel(None).1,
                 watch::channel(Arc::new(Vec::new())).1,
-                false,
+                || false,
                 watch::channel(None).1.into(),
                 Some(store),
                 FunnelIngressSlot::default(),
@@ -4710,7 +4712,7 @@ pub(crate) mod tests {
             watch::channel(Arc::new(view_with(true, &[]))).1,
             watch::channel(Some(filter)).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             None,
             FunnelIngressSlot::default(),
@@ -5001,7 +5003,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             Some(store),
             FunnelIngressSlot::default(),
@@ -5149,7 +5151,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             Some(store),
             FunnelIngressSlot::default(),
@@ -5288,7 +5290,7 @@ pub(crate) mod tests {
             view_rx,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             None,
             FunnelIngressSlot::default(),
@@ -5421,7 +5423,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             Some(store),
             FunnelIngressSlot::default(),
@@ -5484,7 +5486,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             None,
             FunnelIngressSlot::default(),
@@ -5543,7 +5545,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             None,
             FunnelIngressSlot::default(),
@@ -5596,7 +5598,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             None,
             FunnelIngressSlot::default(),
@@ -5703,7 +5705,7 @@ pub(crate) mod tests {
             watch::channel(view).1,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             Some(store),
             FunnelIngressSlot::default(),
@@ -6016,7 +6018,7 @@ pub(crate) mod tests {
             view_rx,
             watch::channel(None).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || false,
             watch::channel(None).1.into(),
             Some(store),
             FunnelIngressSlot::default(),
@@ -6115,7 +6117,7 @@ pub(crate) mod tests {
             view_rx,
             watch::channel(Some(filter)).1,
             watch::channel(Arc::new(Vec::new())).1,
-            false,
+            || true,
             watch::channel(None).1.into(),
             None,
             FunnelIngressSlot::default(),

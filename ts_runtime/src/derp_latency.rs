@@ -471,6 +471,7 @@ mod tests {
             exit_node: None,
             exit_node_allow_lan_access: false,
             forward_routes: vec![],
+            advertise_exit_node: false,
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],
             forward_all_ports: false,
