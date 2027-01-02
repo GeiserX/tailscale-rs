@@ -377,7 +377,10 @@ impl Netstack {
                     .socket_set
                     .get_mut::<tcp::Socket>(listener.current_socket_handle);
 
-                sock.close();
+                // Reset rather than gracefully close: if a SYN already arrived on the listening
+                // slot before `pump_tcp_accept` moved it, `close()` would leave it in `FinWait1`
+                // while `abort()` emits an RST (and is a no-op on wire in `Listen`/`Closed`).
+                sock.abort();
 
                 self.pending_tcp_closes
                     .insert(listener.current_socket_handle);
@@ -388,8 +391,13 @@ impl Netstack {
                     .chain(listener.accept_queue.iter())
                     .copied();
                 for pending_accept in accept_handles {
+                    // Reset every queued or half-open connection that was never handed to the
+                    // application, matching gVisor's `closePendingAcceptableConnectionsLocked`
+                    // (`pkg/tcpip/transport/tcp/endpoint.go:1197-1220`, called from `cleanupLocked`
+                    // at `:1250`). Calling `close()` on a `SynReceived` socket puts it in
+                    // `FinWait1`, leaving connecting peers hanging with neither data nor EOF.
                     let sock = self.socket_set.get_mut::<tcp::Socket>(pending_accept);
-                    sock.close();
+                    sock.abort();
 
                     self.pending_tcp_closes.insert(pending_accept);
                 }
@@ -1474,6 +1482,233 @@ mod tests {
                 assert_eq!(remote, SocketAddr::from((CLIENT, 2000)));
             }
             other => panic!("client B's connection must be accepted, got {other:?}"),
+        }
+    }
+
+    /// Closing a listener must abort (`RST`) every half-open (`SYN-RECEIVED`) and unaccepted
+    /// (`ESTABLISHED` / `CLOSE-WAIT`) connection so no connecting client hangs, while leaving
+    /// connections already returned by `Accept` open and able to exchange data.
+    #[test]
+    fn closing_listener_aborts_queued_handshakes_without_affecting_accepted_connections() {
+        use core::net::{IpAddr, Ipv4Addr};
+
+        use smoltcp::phy::Medium;
+
+        use crate::{
+            Pipe, PipeDev,
+            command::tcp::stream::{Command as StreamCmd, Response as StreamResp},
+        };
+
+        const CLI_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+        const SRV_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+
+        let mut server = Netstack::new(Config::default(), Instant::ZERO);
+        let mut client = Netstack::new(Config::default(), Instant::ZERO);
+        assert!(server.direct_set_ips([IpAddr::V4(SRV_IP)]));
+        assert!(client.direct_set_ips([IpAddr::V4(CLI_IP)]));
+
+        let (srv_rx, cli_tx) = Pipe::unbounded();
+        let (cli_rx, srv_tx) = Pipe::unbounded();
+        let mut srv_dev = PipeDev {
+            pipe: Pipe {
+                rx: srv_rx.rx,
+                tx: srv_tx.tx,
+            },
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+        let mut cli_dev = PipeDev {
+            pipe: Pipe {
+                rx: cli_rx.rx,
+                tx: cli_tx.tx,
+            },
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+
+        let mut now = Instant::ZERO;
+        let pump_both = |server: &mut Netstack,
+                         srv_dev: &mut PipeDev,
+                         client: &mut Netstack,
+                         cli_dev: &mut PipeDev,
+                         now: &mut Instant,
+                         steps: usize| {
+            for _ in 0..steps {
+                server.poll_device_io(*now, srv_dev);
+                client.poll_device_io(*now, cli_dev);
+                *now += smoltcp::time::Duration::from_millis(5);
+            }
+        };
+
+        let lh = register_listener(&mut server, 80);
+
+        // Helper: initiate a client connect to SRV_IP:80 from an explicit client port.
+        let connect_client = |client: &mut Netstack, src_port: u16| -> SocketHandle {
+            let cmd = StreamCmd::Connect {
+                local_endpoint: SocketAddr::from((CLI_IP, src_port)),
+                remote_endpoint: SocketAddr::from((SRV_IP, 80)),
+            };
+            match client.process_tcp_stream(cmd, None) {
+                Response::WouldBlock {
+                    handle: Some(h), ..
+                } => h,
+                other => panic!("expected WouldBlock with socket handle, got {other:?}"),
+            }
+        };
+
+        // 1. Open and accept one connection BEFORE listener close; it must survive untouched.
+        let accepted_cli = connect_client(&mut client, 20000);
+        pump_both(
+            &mut server,
+            &mut srv_dev,
+            &mut client,
+            &mut cli_dev,
+            &mut now,
+            6,
+        );
+        let accepted_srv =
+            match server.process_tcp_listen(TcpListenCommand::Accept { handle: lh }, None) {
+                Response::TcpListen(TcpListenResponse::Accepted { handle, .. }) => handle.slot,
+                other => panic!("expected Accepted, got {other:?}"),
+            };
+
+        // 2. Queue 6 established connections in `accept_queue` (triggered by an extra accepted
+        //    connection that moves the whole batch from `half_open_queue` to `accept_queue`).
+        let mut queued_clients = Vec::new();
+        let drain_trigger = connect_client(&mut client, 20001);
+        for port in 20100..20106 {
+            queued_clients.push(connect_client(&mut client, port));
+        }
+        pump_both(
+            &mut server,
+            &mut srv_dev,
+            &mut client,
+            &mut cli_dev,
+            &mut now,
+            8,
+        );
+        // Pop the trigger connection so the other 6 sit in `accept_queue`.
+        let trigger_srv =
+            match server.process_tcp_listen(TcpListenCommand::Accept { handle: lh }, None) {
+                Response::TcpListen(TcpListenResponse::Accepted { handle, .. }) => handle.slot,
+                other => panic!("expected Accepted for trigger, got {other:?}"),
+            };
+        assert_eq!(server.tcp_listeners[&lh].accept_queue.len(), 6);
+
+        // 3. Queue 6 more connections that complete handshake into `half_open_queue` (not yet
+        //    moved to `accept_queue` because `Accept` is not called again).
+        for port in 20200..20206 {
+            queued_clients.push(connect_client(&mut client, port));
+        }
+        pump_both(
+            &mut server,
+            &mut srv_dev,
+            &mut client,
+            &mut cli_dev,
+            &mut now,
+            8,
+        );
+
+        // 4. Queue 10 half-open (`SYN-RECEIVED`) connections: client sends SYN, server receives
+        //    SYN and emits SYN-ACK (and moves each to `half_open_queue`), but we close the
+        //    listener BEFORE the client processes SYN-ACK / sends the final ACK.
+        for port in 20300..20310 {
+            queued_clients.push(connect_client(&mut client, port));
+        }
+        // Client emits SYNs -> server ingresses SYNs into SYN-RECEIVED -> close listener immediately!
+        client.poll_device_io(now, &mut cli_dev);
+        server.poll_device_io(now, &mut srv_dev);
+        assert!(
+            server.tcp_listeners[&lh].half_open_queue.len() >= 10,
+            "expected half-open connections in half_open_queue before Close"
+        );
+
+        // Close the listener while all 22 queued connections are in SYN-RECEIVED / ESTABLISHED.
+        assert!(matches!(
+            server.process_tcp_listen(TcpListenCommand::Close { handle: lh }, None),
+            Response::Ok
+        ));
+
+        // Pump both stacks briefly (no waiting for TCP timeouts): every queued client must receive
+        // RST and reach `State::Closed` immediately.
+        pump_both(
+            &mut server,
+            &mut srv_dev,
+            &mut client,
+            &mut cli_dev,
+            &mut now,
+            12,
+        );
+
+        let hung: Vec<_> = queued_clients
+            .iter()
+            .filter_map(|&h| {
+                // A reset connecting socket may already have been reclaimed from `socket_set`,
+                // which means the client saw RST and finished cleanly.
+                let state = client
+                    .socket_set
+                    .iter()
+                    .find_map(|(handle, sock)| {
+                        (handle == h).then(|| match sock {
+                            smoltcp::socket::Socket::Tcp(t) => t.state(),
+                            _ => panic!("expected TCP socket"),
+                        })
+                    })
+                    .unwrap_or(tcp::State::Closed);
+                (state != tcp::State::Closed).then_some((h, state))
+            })
+            .collect();
+        assert!(
+            hung.is_empty(),
+            "closing a listener must abort all queued/half-open connections; {} clients hung: {hung:?}",
+            hung.len()
+        );
+        assert!(
+            server.pending_tcp_closes.is_empty(),
+            "aborted listener sockets must drain immediately"
+        );
+
+        // 5. The connections already handed to the program before Close must stay ESTABLISHED and
+        //    still transfer data cleanly.
+        assert_eq!(
+            server.socket_set.get::<tcp::Socket>(accepted_srv).state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            client.socket_set.get::<tcp::Socket>(accepted_cli).state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            server.socket_set.get::<tcp::Socket>(trigger_srv).state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            client.socket_set.get::<tcp::Socket>(drain_trigger).state(),
+            tcp::State::Established
+        );
+
+        assert!(matches!(
+            client.process_tcp_stream(
+                StreamCmd::Send {
+                    buf: bytes::Bytes::from_static(b"still-alive"),
+                },
+                Some(accepted_cli),
+            ),
+            Response::TcpStream(StreamResp::Sent { n: 11 })
+        ));
+        pump_both(
+            &mut server,
+            &mut srv_dev,
+            &mut client,
+            &mut cli_dev,
+            &mut now,
+            4,
+        );
+        match server.process_tcp_stream(StreamCmd::Recv { max_len: Some(64) }, Some(accepted_srv)) {
+            Response::TcpStream(StreamResp::Recv { buf }) => {
+                assert_eq!(&buf[..], b"still-alive");
+            }
+            other => panic!("already-accepted connection must still receive data, got {other:?}"),
         }
     }
 }
