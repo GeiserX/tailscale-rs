@@ -514,6 +514,8 @@ impl Owner {
                     // refuses the reset: keep the entry and retry, as nothing
                     // else removes the socket.
                     None | Some(Ok(Err(_)) | Err(_)) => {
+                        // The real side must not wait for room in the queue.
+                        drop(real);
                         let reset = reset_half_open(peer, dst, next);
                         loop {
                             let sent = match &gate {
@@ -1527,6 +1529,77 @@ mod tests {
                 .is_err(),
             "the socket of a handshake that was given up is established"
         );
+    }
+
+    /// A handshake that is given up ends its real connection at once, also while a full ingress queue
+    /// refuses the half-open reset. Its entry stays until then, so a repeated SYN opens no other one.
+    #[tokio::test]
+    async fn a_full_ingress_keeps_no_real_connection_open() {
+        use tokio::io::AsyncReadExt;
+
+        for route in [true, false] {
+            let (pipe, mut wire) = WakingPipe::bounded(1);
+            let (refused_tx, mut refused) = mpsc::unbounded_channel();
+            let (tx, mut calls) = mpsc::unbounded_channel();
+            let owner = Owner::default();
+            let advertised = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+            let routes = tokio::sync::watch::channel(advertised.clone()).0;
+            let gate = owner.gate(
+                Arc::new(Script(tx)),
+                routes.subscribe(),
+                &PortSpec::Ports(vec![443]),
+                None,
+                pipe.tx.clone(),
+                Arc::new(move |packet| refused_tx.send(packet).unwrap()),
+                Flows::default(),
+                Timeouts {
+                    handshake: Duration::from_millis(if route { 60_000 } else { 300 }),
+                    ..Default::default()
+                },
+            );
+            owner
+                .listeners(Arc::new(Script(mpsc::unbounded_channel().0)))
+                .registered(443);
+
+            assert!(gate.consume(&syn(1234)));
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let real = TcpStream::connect(backend.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = backend.accept().await.unwrap();
+            calls.recv().await.unwrap().send(Ok(real)).unwrap();
+            let released = timeout(Duration::from_secs(5), wire.rx.recv_async()).await;
+            assert_eq!(&released.unwrap().unwrap()[..], &syn(1234));
+            assert!(pipe.tx.try_send(b"filler"));
+
+            if route {
+                routes.send_replace(RouteTable::default());
+            }
+            let end = timeout(Duration::from_secs(5), server.read(&mut [0]))
+                .await
+                .expect("the real connection waits for the ingress queue");
+            if route {
+                let end = end.unwrap_err().kind();
+                assert_eq!(end, std::io::ErrorKind::ConnectionReset);
+            } else {
+                assert_eq!(end.unwrap(), 0);
+            }
+
+            // With the route back, only the entry keeps this SYN from a dial.
+            routes.send_replace(advertised);
+            assert!(gate.consume(&syn(1234)));
+            let dial = timeout(Duration::from_millis(100), calls.recv()).await;
+            assert!(dial.is_err(), "a second connection to the real side");
+            assert!(refused.try_recv().is_err());
+
+            assert_eq!(&wire.rx.try_recv().unwrap()[..], b"filler");
+            let reset = timeout(Duration::from_secs(5), wire.rx.recv_async()).await;
+            check_half_open_reset(&reset.expect("no half-open reset").unwrap());
+            if route {
+                let reset = timeout(Duration::from_secs(5), refused.recv()).await;
+                check_reset(&reset.expect("no reset for the peer").unwrap());
+            }
+        }
     }
 
     /// The stack finished a handshake that nobody waits for any more. The end of the data would tell the
