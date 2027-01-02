@@ -2336,6 +2336,10 @@ impl ClientLoop {
                 self.m.map.wait = None;
                 if let Some(trial) = trial {
                     install_trial(&mut self.keys, trial);
+                }
+                if new_key || !authorized {
+                    // A resumed session can go on with keep-alives only. After an answer that says
+                    // "not approved", the next map has to say whether the approval is there.
                     self.m.map.session = MapSession::default();
                 }
                 if authorized {

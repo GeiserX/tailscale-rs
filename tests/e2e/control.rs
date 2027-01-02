@@ -168,6 +168,8 @@ struct State {
     lost_logins: usize,
     /// Whether logins wait for their answer.
     holds_logins: bool,
+    /// Whether an admin still has to approve every node that logs in.
+    holds_approvals: bool,
     /// Whether a login without an auth key needs a person at a URL.
     asks_for_visits: bool,
     /// How many login URLs control has handed out.
@@ -421,6 +423,11 @@ impl Control {
     /// Answer no login, or answer them all again.
     pub fn hold_logins(&self, hold: bool) {
         self.inner.change(|s| s.holds_logins = hold);
+    }
+
+    /// Let every login wait for an admin, or approve them all.
+    pub fn hold_approvals(&self, hold: bool) {
+        self.inner.change(|s| s.holds_approvals = hold);
     }
 
     /// How many logins control has refused.
@@ -683,7 +690,9 @@ impl Inner {
                 let mut refusal = self.lock().refusal.clone();
                 let mut expired = false;
                 let mut auth_url = String::new();
+                let mut approved = true;
                 self.change(|s| {
+                    approved = !s.holds_approvals;
                     let mut known = false;
                     if let Some(node) = s.nodes.get_mut(&machine) {
                         node.logins += 1;
@@ -711,7 +720,7 @@ impl Inner {
                         "User": { "ID": 1 },
                         "Login": { "ID": 2, "Provider": "", "LoginName": "" },
                         "NodeKeyExpired": expired,
-                        "MachineAuthorized": refusal.is_empty() && auth_url.is_empty(),
+                        "MachineAuthorized": approved && refusal.is_empty() && auth_url.is_empty(),
                         "AuthURL": auth_url,
                         "Error": refusal,
                     })

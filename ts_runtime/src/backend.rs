@@ -450,6 +450,11 @@ impl Backend {
         if terminal || matches!(kind, AuthKind::NeedsMachineApproval | AuthKind::UrlGone) {
             self.auth_url = None;
         }
+        if matches!(kind, AuthKind::NeedsMachineApproval) {
+            // The client gets no map until an admin approves the node, so no map can say this. The
+            // next one tells whether the approval is there.
+            self.authorized = false;
+        }
         if terminal && let Some(events) = self.login_events.take() {
             // The committed key may have expired during the explicit
             // login. Do not let a queued old map start another rotation.
@@ -1614,6 +1619,52 @@ mod tests {
 
         b.on_login_rejected();
         assert_eq!(*rx.borrow_and_update(), DeviceState::Expired);
+    }
+
+    /// A node that runs logs in, and control wants an admin to approve it again. The client polls no
+    /// map until then, so the answer to the login has to change the state.
+    #[test]
+    fn a_login_that_waits_for_approval_is_not_running() {
+        let (mut b, mut rx, _, _) = registered();
+        b.on_self_node(None, true);
+        assert_eq!(take(&mut rx).0, DeviceState::Running);
+        let _progress = b.watch_login();
+        b.login_event(&AuthKind::NeedsMachineApproval);
+        assert_eq!(take(&mut rx).0, DeviceState::NeedsMachineAuth);
+        b.login_event(&AuthKind::Succeeded);
+        b.on_self_node(None, true);
+        assert_eq!(take(&mut rx).0, DeviceState::Running);
+
+        // Control refuses the login after that. The next map judges the key that the node has now.
+        for approved in [true, false] {
+            let _progress = b.watch_login();
+            b.login_event(&AuthKind::NeedsMachineApproval);
+            b.login_event(&AuthKind::Rejected("no".into()));
+            b.on_self_node(None, approved);
+            let want = match approved {
+                true => DeviceState::Running,
+                false => DeviceState::NeedsMachineAuth,
+            };
+            assert_eq!(take(&mut rx).0, want);
+        }
+    }
+
+    /// A login that control refuses, or that gets no answer, says nothing about the approval. The old
+    /// key still works, and so does the node.
+    #[test]
+    fn a_login_that_fails_leaves_the_node_running() {
+        let network = AuthKind::Failed(ts_control::AuthFailure {
+            error: std::sync::Arc::new(ts_control::Error::NetworkError(
+                ts_control::Operation::Registration,
+            )),
+        });
+        for end in [network, AuthKind::Rejected("no".into()), AuthKind::UrlGone] {
+            let (mut b, mut rx, _, _) = registered();
+            b.on_self_node(None, true);
+            let _progress = b.watch_login();
+            b.login_event(&end);
+            assert_eq!(take(&mut rx).0, DeviceState::Running, "{end:?}");
+        }
     }
 
     /// The tunnel is blocked while the self key is expired, an automatic re-auth is under way or

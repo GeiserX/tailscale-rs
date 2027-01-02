@@ -2704,6 +2704,31 @@ async fn flagged_url_then_expired_makes_no_key() {
     );
 }
 
+/// A login with the same key waits for approval. The poll after it opens a new session, so that
+/// control tells whether the node is approved. A login that is approved at once resumes the old one.
+#[tokio::test(start_paused = true)]
+async fn the_poll_after_an_unapproved_login_opens_a_new_session() {
+    for waits in [true, false] {
+        let answers = if waits {
+            vec![unapproved(), ok()]
+        } else {
+            vec![ok()]
+        };
+        let (mut client, a) = up(&answers, 9, &[SELF_AND_PEER]).await;
+        client.login(UNFLAGGED);
+        while !matches!(next_auth(&mut client).await, AuthKind::Succeeded) {}
+        let (poll, _) = client
+            .next_request("/machine/map", |json| json["Stream"] == true)
+            .await;
+        assert_eq!(poll["NodeKey"], a, "waits: {waits}");
+        assert_eq!(
+            poll["MapSessionHandle"].as_str().is_none_or(str::is_empty),
+            waits,
+            "{poll}"
+        );
+    }
+}
+
 /// After an unapproved commit of B, `NodeKeyExpired` makes no key either: the goal keeps its one
 /// key's mark (`made_key`) though the trial is gone. The retry sends the committed B, and a
 /// logout expires B.
