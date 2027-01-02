@@ -108,6 +108,17 @@ pub struct RelayServerStatus {
     pub udp_port: Option<u16>,
     /// Active peer-relay sessions currently tracked by this server.
     pub sessions: Vec<RelayServerSession>,
+    /// Most recent UDP bind error when configured to run but not currently bound.
+    ///
+    /// Excluded from the Go-compatible `debug-peer-relay-sessions` JSON wire schema.
+    #[serde(skip)]
+    pub last_error: Option<String>,
+    /// True when control's `disable-relay-server` or `only-tcp-443` attribute is keeping the
+    /// server stopped.
+    ///
+    /// Excluded from the Go-compatible `debug-peer-relay-sessions` JSON wire schema.
+    #[serde(skip)]
+    pub disabled_by_control: bool,
 }
 
 impl From<ts_magicsock::RelayServerStatus> for RelayServerStatus {
@@ -115,6 +126,8 @@ impl From<ts_magicsock::RelayServerStatus> for RelayServerStatus {
         Self {
             udp_port: v.udp_port,
             sessions: v.sessions.into_iter().map(Into::into).collect(),
+            last_error: None,
+            disabled_by_control: false,
         }
     }
 }
@@ -129,6 +142,7 @@ pub(super) struct RelayServerController {
     disable_relay_server: bool,
     only_static_addr_ports: bool,
     bind_warned: bool,
+    last_error: Option<String>,
     #[cfg(test)]
     bind_warn_count: usize,
     #[cfg(test)]
@@ -154,6 +168,7 @@ impl RelayServerController {
             disable_relay_server: false,
             only_static_addr_ports: false,
             bind_warned: false,
+            last_error: None,
             #[cfg(test)]
             bind_warn_count: 0,
             #[cfg(test)]
@@ -175,6 +190,7 @@ impl RelayServerController {
 
     async fn stop(&mut self) {
         self.bind_warned = false;
+        self.last_error = None;
         if let Some(server) = self.active.take() {
             self.running.send_replace(false);
             server.close().await;
@@ -221,12 +237,14 @@ impl RelayServerController {
             match UdpRelayServer::bind(cfg).await {
                 Ok(server) => {
                     self.bind_warned = false;
+                    self.last_error = None;
                     server.set_static_addr_ports(self.static_endpoints.clone());
                     server.set_stun_servers(self.stun_servers.clone());
                     self.active = Some(Arc::new(server));
                     self.running.send_replace(true);
                 }
                 Err(e) => {
+                    self.last_error = Some(e.to_string());
                     if !self.bind_warned {
                         self.bind_warned = true;
                         #[cfg(test)]
@@ -303,6 +321,8 @@ impl RelayServerController {
                     return RelayServerStatus {
                         udp_port: None,
                         sessions: Vec::new(),
+                        last_error: self.last_error.clone(),
+                        disabled_by_control: self.disable_relay_server,
                     };
                 }
                 let mut st: RelayServerStatus = raw.into();
@@ -312,6 +332,8 @@ impl RelayServerController {
             None => RelayServerStatus {
                 udp_port: None,
                 sessions: Vec::new(),
+                last_error: self.last_error.clone(),
+                disabled_by_control: self.disable_relay_server,
             },
         }
     }
@@ -1184,13 +1206,19 @@ mod tests {
 
         // Stopping and hitting a bind failure again logs one fresh warning for the new failure.
         ctrl.set_port(None).await;
+        assert!(ctrl.status().last_error.is_none());
         let occupied_again = UdpSocket::bind(("0.0.0.0", port)).await.unwrap();
         ctrl.set_port(Some(port)).await;
         assert_eq!(ctrl.bind_warn_count, 2);
+        assert!(ctrl.status().udp_port.is_none());
+        assert!(ctrl.status().last_error.is_some());
         assert!(ctrl.ensure_running_for_alloc().await.is_none());
         assert_eq!(ctrl.bind_warn_count, 2);
 
         drop(occupied_again);
+        ctrl.reconcile().await;
+        assert_eq!(ctrl.status().udp_port, Some(port));
+        assert!(ctrl.status().last_error.is_none());
         ctrl.stop().await;
     }
 
@@ -1213,9 +1241,13 @@ mod tests {
                     bytes_tx: 0,
                 },
             }],
+            last_error: Some("address already in use".into()),
+            disabled_by_control: true,
         };
         let v = serde_json::to_value(&st).unwrap();
         assert_eq!(v["UDPPort"], 40000);
+        assert!(v.get("LastError").is_none());
+        assert!(v.get("DisabledByControl").is_none());
         assert_eq!(v["Sessions"][0]["VNI"], 42);
         assert_eq!(
             v["Sessions"][0]["Client1"]["Endpoint"],
