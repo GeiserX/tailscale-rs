@@ -157,6 +157,8 @@ pub struct ControlRunner {
     map_hold: MapHold,
     /// The timer that judges the self node's expiry when no map does ([`SelfExpiryTimer`]).
     self_expiry: SelfExpiryTimer,
+    /// When an ephemeral node that control removed logs in again.
+    relogin: ReloginTimer,
     /// The keys control RPCs use, and the node key the engine runs under (see
     /// [`KeyHandoff`](crate::key_handoff::KeyHandoff)).
     handoff: crate::key_handoff::KeyHandoff,
@@ -531,6 +533,7 @@ impl kameo::Actor for ControlRunner {
             legacy: Default::default(),
             map_hold,
             self_expiry: SelfExpiryTimer::default(),
+            relogin: ReloginTimer::default(),
             handoff,
             #[cfg(feature = "acme")]
             cert_cache,
@@ -581,6 +584,7 @@ impl kameo::Actor for ControlRunner {
         _: kameo::error::ActorStopReason,
     ) -> Result<(), Self::Error> {
         self.self_expiry.cancel();
+        self.relogin.cancel();
         #[cfg(feature = "acme")]
         self.cert_renewal.cancel();
         self.authority.finish().await;
@@ -3371,6 +3375,7 @@ impl ControlRunner {
         // so it never judges the old map.
         let env = self.params.env.clone();
         self.self_expiry.cancel();
+        self.relogin.cancel();
         end_epoch(&env, self.backend.epoch(), self.finish_tka_task()).await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
@@ -3535,6 +3540,7 @@ impl ControlRunner {
             }
             other => other,
         };
+        self.backend.on_relogin_answer(&kind);
         self.backend.login_event(&kind);
         match kind {
             AuthKind::Url(url) => {
@@ -3587,6 +3593,52 @@ impl ControlRunner {
         }
     }
 
+    /// Whether this node logs in again by itself after control removed it: only an ephemeral one
+    /// with an auth key. Control removes such a node when it was offline for some time, and the
+    /// node cannot tell that from a removal by an admin. This is our own addition: Go v1.106.8
+    /// waits for a login (`ipn/ipnlocal/local.go:7392-7401`).
+    fn may_log_in_again(&self) -> bool {
+        self.params.config.ephemeral && self.params.auth_key.is_some() && !self.rotation_locked()
+    }
+
+    /// Start the one login after a removal, now or after a wait ([`ReloginTimer`]). Nothing is
+    /// blocked until it is over.
+    fn log_in_again(&mut self, runner: WeakActorRef<ControlRunner>) {
+        self.backend.on_removed_for_now();
+        // The timer is of the old key. If this login brings no new one, the removal blocks.
+        self.self_expiry.cancel();
+        let delay = self.relogin.next_delay();
+        tracing::info!(
+            ?delay,
+            "control removed this ephemeral node; logging in again with the auth key"
+        );
+        if delay.is_zero() {
+            self.send_relogin(runner);
+        } else {
+            self.backend.on_relogin_delayed();
+            self.relogin.sleep(delay, runner);
+        }
+    }
+
+    /// Hand that login to the client. While the client has no room for it, it waits on.
+    fn send_relogin(&mut self, runner: WeakActorRef<ControlRunner>) {
+        if self.rotation_locked() {
+            self.backend
+                .on_relogin_over("cannot log in again by itself because Tailnet Lock is on");
+            return;
+        }
+        match self.prepare_and_send_login(LoginFlags::INTERACTIVE) {
+            Ok(()) => self.backend.on_relogin_sent(),
+            Err(ts_control::SubmitError::Busy) => {
+                self.backend.on_relogin_delayed();
+                self.relogin.sleep(RELOGIN_BUSY, runner);
+            }
+            Err(ts_control::SubmitError::Closed) => self
+                .backend
+                .on_relogin_over("cannot log in again because the control client has ended"),
+        }
+    }
+
     /// Until live re-signing (Go control/controlclient/direct.go:741-751),
     /// never send an unsigned replacement, including during bootstrap. An auth key that is signed for
     /// Tailnet Lock signs the replacement (`:752-759`).
@@ -3630,6 +3682,8 @@ impl ControlRunner {
                     .then_some(node.node_key),
                 node.extra.machine_authorized,
             );
+            // The node is back, so a login that still waits is not sent.
+            self.relogin.cancel();
             // The block goes out at once, never behind a map held for a sync. Go stores
             // `keyExpired` on arrival (`local.go:1995-2002`), before the sync (`:2106-2107`), and
             // runs the state machine after it (`:2244`): the runner blocks at the first of these.
@@ -3762,17 +3816,28 @@ impl Message<Status> for ControlRunner {
             NodeKeyHeld::stored(&self.params.key_held, self.backend.epoch());
         }
         // First, so that the end of the first registration sees the key it ended with.
+        let old_key = self.handoff.keys().node_keys.public;
         self.handoff.adopt(st.persist.as_ref());
+        let new_key = self.handoff.keys().node_keys.public != old_key;
+        if new_key {
+            // The armed timer is of the old key. The next map arms it for the new one.
+            self.self_expiry.cancel();
+        }
         if let Some(auth) = &st.auth {
             if self.backend.registering() {
-                if st.persist.is_some() {
+                if new_key {
                     // The cached self and its expiry are the old key's.
-                    self.self_expiry.cancel();
                     self.backend.on_first_new_key();
                 }
                 self.on_first_auth(auth.kind.clone()).await;
             } else {
+                let was_blocked = self.backend.blocked();
                 self.on_auth(auth.kind.clone());
+                if !was_blocked && self.backend.blocked() {
+                    // The automatic login after a removal is over.
+                    self.legacy.reset();
+                }
+                self.block_if_flipped(was_blocked).await;
             }
         }
         if let Some(err) = &st.err {
@@ -3782,7 +3847,11 @@ impl Message<Status> for ControlRunner {
             };
             tracing::warn!(error, "control map poll");
             let was_blocked = self.backend.blocked();
-            if self.backend.on_poll_error(err) {
+            if self.backend.can_log_in_again(err) && self.may_log_in_again() {
+                // Recovery needs a self-node verdict, as below.
+                self.legacy.reset();
+                self.log_in_again(ctx.actor_ref().downgrade());
+            } else if self.backend.on_poll_error(err) {
                 // Recovery needs a self-node verdict even when a resumed map
                 // carries the same self node as the last successful poll.
                 self.legacy.reset();
@@ -3827,7 +3896,7 @@ fn control_health(map: &FoldedMap, server: &url::Url) -> BTreeMap<String, Displa
 }
 
 /// `text` with a space for each character that a terminal acts on.
-fn plain_text(text: &str) -> String {
+pub(crate) fn plain_text(text: &str) -> String {
     text.replace(acts_on_terminal, " ")
 }
 
@@ -3961,6 +4030,85 @@ impl SelfExpiryTimer {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+/// How long the login after a removal waits for room in the client's queue.
+const RELOGIN_BUSY: Duration = Duration::from_secs(1);
+
+/// The waits before the automatic logins of an ephemeral node that control removes again and again.
+/// The first login starts at once. Each one that follows within [`CALM`](Self::CALM) waits twice as
+/// long as the one before.
+#[derive(Default)]
+struct ReloginTimer {
+    /// The logins in a row, and when the last one started or is to start.
+    row: Option<(u32, tokio::time::Instant)>,
+    generation: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ReloginTimer {
+    const FIRST: Duration = Duration::from_secs(5);
+    const MAX: Duration = Duration::from_secs(300);
+    /// After this time without a removal, the next login starts at once again.
+    const CALM: Duration = Duration::from_secs(600);
+
+    fn next_delay(&mut self) -> Duration {
+        let now = tokio::time::Instant::now();
+        let before = match self.row {
+            Some((n, at)) if now.saturating_duration_since(at) < Self::CALM => n,
+            _ => 0,
+        };
+        let delay = match before.checked_sub(1) {
+            None => Duration::ZERO,
+            Some(doublings) => (Self::FIRST * 2u32.pow(doublings.min(8))).min(Self::MAX),
+        };
+        self.row = Some((before.saturating_add(1), now + delay));
+        delay
+    }
+
+    fn sleep(&mut self, delay: Duration, runner: WeakActorRef<ControlRunner>) {
+        self.cancel();
+        let generation = self.generation;
+        let sleep = tokio::time::sleep(delay);
+        self.task = Some(tokio::spawn(async move {
+            sleep.await;
+            if let Some(runner) = runner.upgrade() {
+                runner.tell(ReloginWake(generation)).await.ok();
+            }
+        }));
+    }
+
+    /// Drop the wait, and with it a wake already sent.
+    fn cancel(&mut self) {
+        self.generation += 1;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ReloginTimer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// The wait before the login after a removal is over.
+#[doc(hidden)]
+pub(crate) struct ReloginWake(u64);
+
+impl Message<ReloginWake> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, wake: ReloginWake, ctx: &mut Context<Self, Self::Reply>) {
+        // A map or a login of the program can have ended the wait.
+        if wake.0 != self.relogin.generation || !self.backend.awaits_relogin() {
+            return;
+        }
+        let was_blocked = self.backend.blocked();
+        self.send_relogin(ctx.actor_ref().downgrade());
+        self.block_if_flipped(was_blocked).await;
     }
 }
 

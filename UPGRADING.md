@@ -11,11 +11,15 @@ Your code does not have to change for this version. A node now does some things 
   `Expired` with a newer Headscale. To bring it back, call `Device::login`, or start your program again with
   an auth key that is still valid. Before, the node registered again each time it lost its connection to
   control. With a valid auth key, it then came back as a new node. Without one, it stayed in its old state.
-- **This is also so for an ephemeral node.** If it is offline for long, control removes it. A program that runs
-  such a node must now log in again when the state is `NodeRemoved` or `Expired`.
+- **An ephemeral node with an auth key is different: it logs in again by itself, one time for each removal.**
+  `Config::ephemeral` is on by default. Control removes such a node when it is offline for some time, so this
+  keeps it running. Go's client waits for a login here too. To keep such a node out, also revoke its auth key.
+  While Tailnet Lock is on, the auth key must be signed for the lock. With a newer Headscale, the state is
+  `Expired`, and an ephemeral node waits for a login like all others, unless `Config::reauth_on_expiry` is on.
 - **A removed node does not hold back the traffic of the host.** In TUN mode, the host gets its own routes and
   DNS servers back, also if an exit node is selected. Its traffic then leaves directly. This was already so for
-  a node with an expired key. `Status::health` has the warning `exit-node-bypassed` while this is so.
+  a node with an expired key. `Status::health` has the warning `exit-node-bypassed` while this is so. An
+  ephemeral node keeps its routes and DNS settings while it logs in again by itself.
 - **The state is `NeedsMachineAuth` when an admin takes back the approval of a node that runs.** Before, it
   stayed `Running`.
 

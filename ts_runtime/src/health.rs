@@ -418,8 +418,11 @@ pub static NODE_REMOVED: Warnable = Warnable {
     code: codes::NODE_REMOVED,
     title: "Device removed",
     severity: Severity::High,
-    text: |_| {
-        "This device has been removed from the tailnet. Log in again to reconnect.".to_string()
+    text: |args| match args.get(ARG_ERROR) {
+        None => {
+            "This device has been removed from the tailnet. Log in again to reconnect.".to_string()
+        }
+        Some(now) => format!("This device has been removed from the tailnet. It {now}."),
     },
     depends_on: &[codes::WANT_RUNNING_FALSE],
     impacts_connectivity: true,
@@ -1346,6 +1349,12 @@ impl HealthTracker {
         } else {
             self.set_healthy(&NODE_REMOVED);
         }
+    }
+
+    /// Set [`NODE_REMOVED`] with what the node did about it: `It {what}.`
+    pub(crate) fn set_node_removed_while(&self, what: &str) {
+        let what = what.trim_end_matches('.').to_owned();
+        self.set_unhealthy(&NODE_REMOVED, Args::from([(ARG_ERROR.to_string(), what)]));
     }
 
     /// Record whether any network interface is up: set or clear [`NETWORK_STATUS`]

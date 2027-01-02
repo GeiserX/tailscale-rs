@@ -17,7 +17,7 @@ use ts_control::{AuthKind, Epoch, LoginFlags, LoginGen, Status, SubmitError};
 
 use crate::{
     DeviceState, RegistrationError,
-    control_runner::{LOG_TARGET, LoginProgress, accepts},
+    control_runner::{LOG_TARGET, LoginProgress, accepts, plain_text},
 };
 
 /// What the client's first registration reported before it succeeded.
@@ -81,6 +81,35 @@ enum Expiry {
     Spent,
 }
 
+/// The automatic login of an ephemeral node that control removed: one between two network maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relogin {
+    /// No map came since the last one, or the node may not log in by itself.
+    Spent,
+    /// A map with a live key came, so a removal may start one.
+    Ready,
+    /// The removal came. The login waits for its turn.
+    Waiting,
+    /// The client has the login, and control has not answered it. The poll with the old key can go on.
+    Sent(OldKey),
+    /// Control took the login. The next map shows the node.
+    Accepted,
+}
+
+/// What control said last about the old key while the automatic login is on its way. It decides what
+/// stands if that login fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OldKey {
+    /// Control removed the node.
+    Removed,
+    /// A map showed the node again, with a live key.
+    Live,
+    /// The node is there again, but its key has expired.
+    Expired,
+}
+
+const NEEDS_A_PERSON: &str = "needs a person to log it in again";
+
 /// The backend's lifecycle state and the sole writer of the [`DeviceState`] cell.
 pub(crate) struct Backend {
     /// The device-state cell. Nothing else writes it (the runner's `Params` holds a sender only to
@@ -102,9 +131,9 @@ pub(crate) struct Backend {
     /// connecting: Go reports `Starting` and `Running` only with a netmap (`nextStateLocked`,
     /// `ipn/ipnlocal/local.go:7251-7332`).
     mapped: bool,
-    /// Whether the last map said that an admin approved this node. An admin can take that back. As in
-    /// Go (`nextStateLocked`, v1.106.8 `ipn/ipnlocal/local.go:7392-7433`), a removal and an expired key
-    /// come first.
+    /// Whether the last map said that an admin approved this node. An admin can take that back. As
+    /// in Go (`nextStateLocked`, v1.106.8 `ipn/ipnlocal/local.go:7392-7433`), a removal and an
+    /// expired key come first.
     authorized: bool,
     /// Record the first receipt of each distinct URL (Go ipn/ipnlocal/local.go:4637-4640).
     auth_url: Option<(url::Url, tokio::time::Instant)>,
@@ -119,6 +148,9 @@ pub(crate) struct Backend {
     /// Go ipn/ipnlocal/local.go:1954-1958,2002,7278-7284. A map 404 can
     /// arrive before the first self node and survives registration retries.
     node_removed: bool,
+    /// While this login runs, the removal blocks nothing and [`node_removed`](Self::node_removed) is
+    /// off: the host keeps its routes and DNS servers, so nothing goes around an exit node.
+    relogin: Relogin,
     expiry: Expiry,
     /// Structured health tracker updated on node removal and recovery
     /// (Go `ipn/ipnlocal/local.go:1924-1934`).
@@ -148,6 +180,7 @@ impl Backend {
             accepted: false,
             new_key_expired: false,
             node_removed: false,
+            relogin: Relogin::Spent,
             expiry: Expiry::Live,
             health,
         }
@@ -161,16 +194,17 @@ impl Backend {
             Phase::Registering(None) => DeviceState::Connecting,
             Phase::Registering(Some(Registering::Url(url))) => DeviceState::NeedsLogin(url.clone()),
             Phase::Registering(Some(Registering::Approval)) => DeviceState::NeedsMachineAuth,
+            Phase::Registered if self.relogin_needed() => DeviceState::Reauthenticating,
             Phase::Registered if self.node_removed => match &self.auth_url {
                 Some((url, _)) => DeviceState::NeedsLogin(url.clone()),
                 None if self.renewing() => DeviceState::Reauthenticating,
                 None => DeviceState::NodeRemoved,
             },
-            Phase::Registered => match (self.expiry, &self.auth_url) {
+            Phase::Registered => match (self.expiry, self.shown_url()) {
                 // A URL does not override an automatic re-auth in flight: on a headless auth-key
                 // node nobody can visit it.
                 (Expiry::Pending(_), _) if !self.new_key_expired => DeviceState::Reauthenticating,
-                (_, Some((url, _))) => DeviceState::NeedsLogin(url.clone()),
+                (_, Some(url)) => DeviceState::NeedsLogin(url.clone()),
                 (Expiry::Expired | Expiry::Spent, None) if self.renewing() => {
                     DeviceState::Reauthenticating
                 }
@@ -182,6 +216,16 @@ impl Backend {
                 (Expiry::Live, None) => DeviceState::Running,
             },
         }
+    }
+
+    /// The login URL to show. The automatic login can get one while the old key is live again. Nobody
+    /// has to open that one, so it shows only to a program that logs in.
+    fn shown_url(&self) -> Option<&url::Url> {
+        let hidden = self.relogin == Relogin::Sent(OldKey::Live) && self.login_events.is_none();
+        self.auth_url
+            .as_ref()
+            .filter(|_| !hidden)
+            .map(|(url, _)| url)
     }
 
     /// Whether a login that the program started is under way, or control took it and the map that
@@ -336,10 +380,14 @@ impl Backend {
 
     /// Control asks to authorize this machine again, for the current goal.
     pub(crate) fn on_auth_url(&mut self, url: url::Url) {
+        self.take_url(url);
+        self.publish_if_modified();
+    }
+
+    fn take_url(&mut self, url: url::Url) {
         if self.auth_url.as_ref().is_none_or(|(old, _)| *old != url) {
             self.auth_url = Some((url, tokio::time::Instant::now()));
         }
-        self.publish_if_modified();
     }
 
     /// Go StartLoginInteractiveAs (ipn/ipnlocal/local.go:5021-5042).
@@ -370,6 +418,10 @@ impl Backend {
     /// leaves both the pending URL and its subscribers intact.
     pub(crate) fn watch_login(&mut self) -> LoginProgress {
         self.take_over_auto_login();
+        if self.relogging_in() {
+            // The login of the program takes the place of the automatic one.
+            self.on_relogin_sent();
+        }
         self.auth_url = None;
         let (tx, rx) = watch::channel(None);
         self.login_events = Some(tx);
@@ -414,12 +466,161 @@ impl Backend {
         }
     }
 
+    /// Whether the automatic login after a removal is under way.
+    fn relogging_in(&self) -> bool {
+        matches!(
+            self.relogin,
+            Relogin::Waiting | Relogin::Sent(_) | Relogin::Accepted
+        )
+    }
+
+    /// Whether the node has no live key while that login is under way.
+    fn relogin_needed(&self) -> bool {
+        self.relogging_in() && self.relogin != Relogin::Sent(OldKey::Live)
+    }
+
+    /// Whether `error` is a removal that the one automatic login may answer.
+    pub(crate) fn can_log_in_again(&self, error: &ts_control::StatusError) -> bool {
+        matches!(error, ts_control::StatusError::NodeRemoved)
+            && self.relogin == Relogin::Ready
+            && self.current_login.is_some()
+            && self.login_events.is_none()
+            && !self.blocked()
+    }
+
+    /// Control removed the node, and it is going to log in again by itself.
+    pub(crate) fn on_removed_for_now(&mut self) {
+        self.relogin = Relogin::Waiting;
+        self.auth_url = None;
+        self.publish_if_modified();
+    }
+
+    /// Whether the login of [`on_removed_for_now`](Self::on_removed_for_now) still waits for its
+    /// turn.
+    pub(crate) fn awaits_relogin(&self) -> bool {
+        self.relogin == Relogin::Waiting
+    }
+
+    /// The client has that login, or the one of the program that replaces it.
+    pub(crate) fn on_relogin_sent(&mut self) {
+        if !matches!(self.relogin, Relogin::Sent(_)) {
+            self.relogin = Relogin::Sent(OldKey::Removed);
+        }
+    }
+
+    /// Control has not answered yet, or the login waits: say that the node was removed. Only an
+    /// answer uses the login up, because a removal shows just when a lost network comes back.
+    pub(crate) fn on_relogin_delayed(&mut self) {
+        if self.relogging_in()
+            && !matches!(self.relogin, Relogin::Sent(OldKey::Live | OldKey::Expired))
+        {
+            self.health.set_node_removed_while("is logging in again");
+        }
+    }
+
+    /// That login cannot bring the node back by itself. What control said last about the old key
+    /// stands. If that is the removal, the node says `why`.
+    pub(crate) fn on_relogin_over(&mut self, why: &str) {
+        match self.relogin {
+            Relogin::Ready | Relogin::Spent => {}
+            Relogin::Sent(OldKey::Live) => {
+                self.relogin = Relogin::Ready;
+                self.auth_url = None;
+                self.publish_if_modified();
+            }
+            Relogin::Sent(OldKey::Expired) => {
+                self.relogin = Relogin::Spent;
+                // This login was the one that an expiry may start.
+                self.expiry = Expiry::Spent;
+                self.publish_if_modified();
+            }
+            Relogin::Waiting | Relogin::Sent(OldKey::Removed) | Relogin::Accepted => {
+                self.withdraw_relogin(why);
+            }
+        }
+    }
+
+    /// While the login is on its way, control said this about the old key. A login that waits for a
+    /// person does not hold the tunnel up, so without a live key it is over.
+    fn set_old_key(&mut self, old: OldKey) {
+        self.relogin = Relogin::Sent(old);
+        if old != OldKey::Live && self.auth_url.is_some() {
+            self.on_relogin_over(NEEDS_A_PERSON);
+        }
+        self.publish_if_modified();
+    }
+
+    /// The node has no key that it can use, whatever control said about the old one: the removal
+    /// stands, for this reason.
+    fn withdraw_relogin(&mut self, why: &str) {
+        self.relogin = Relogin::Spent;
+        self.accepted = false;
+        self.node_removed = true;
+        self.health.set_node_removed_while(why);
+        self.publish_if_modified();
+    }
+
+    /// Take an answer to that login.
+    pub(crate) fn on_relogin_answer(&mut self, kind: &AuthKind) {
+        if !matches!(self.relogin, Relogin::Sent(_)) {
+            return;
+        }
+        match kind {
+            AuthKind::Succeeded => {
+                self.relogin = Relogin::Accepted;
+                self.publish_if_modified();
+            }
+            AuthKind::Rejected(reason) => self.on_relogin_over(&format!(
+                "could not log in again with its auth key ({}). Log in to reconnect",
+                plain_text(reason)
+            )),
+            // While the old key is live, the node does not need that person. The client keeps the
+            // login, in case the old key ends.
+            AuthKind::Url(_) if self.relogin == Relogin::Sent(OldKey::Live) => {}
+            AuthKind::Url(url) => {
+                // With the URL, so that nobody sees the node as removed or expired in between.
+                self.take_url(url.clone());
+                self.on_relogin_over(NEEDS_A_PERSON);
+            }
+            // Control took the new key, so the old one is over also if it was live.
+            AuthKind::NeedsMachineApproval => {
+                self.auth_url = None;
+                self.withdraw_relogin("logged in again, and an admin has to approve it");
+            }
+            AuthKind::Failed(failure)
+                if RegistrationError::from(&*failure.error) == RegistrationError::KeyExpired =>
+            {
+                // Control did not take the new key. But the client goes on with that one and no longer
+                // polls with the old one.
+                self.auth_url = None;
+                self.withdraw_relogin("could not log in again, because control calls its new key expired. Log in to reconnect");
+            }
+            AuthKind::Failed(_) => self.on_relogin_delayed(),
+            _ => {}
+        }
+    }
+
     /// Only an accepted map-poll 404 signals removal. Repeating the same error
     /// does not wake watchers, and other errors do not clear the warning.
     /// Returns true on entry so the runner can request a full projection.
     pub(crate) fn on_poll_error(&mut self, error: &ts_control::StatusError) -> bool {
         if !matches!(error, ts_control::StatusError::NodeRemoved) {
+            self.on_relogin_delayed();
             return false;
+        }
+        match self.relogin {
+            // Of a poll with the old key.
+            Relogin::Waiting | Relogin::Sent(OldKey::Removed) => return false,
+            // A map came in between.
+            Relogin::Sent(OldKey::Live | OldKey::Expired) => {
+                self.set_old_key(OldKey::Removed);
+                return true;
+            }
+            Relogin::Accepted => {
+                self.on_relogin_over("logged in again, and was removed again. Log in to reconnect");
+                return true;
+            }
+            Relogin::Ready | Relogin::Spent => self.relogin = Relogin::Spent,
         }
         // Control does not know the node after its login either.
         self.accepted = false;
@@ -448,6 +649,19 @@ impl Backend {
         self.accepted = false;
         self.node_removed = false;
         self.health.set_node_removed(false);
+        // The client ends the poll with the old key before it reports that control took the new one,
+        // so this map is of the old key. It neither ends the login nor starts another.
+        if matches!(self.relogin, Relogin::Sent(_)) {
+            self.set_old_key(match expired {
+                None => OldKey::Live,
+                Some(_) => OldKey::Expired,
+            });
+            return;
+        }
+        self.relogin = match expired {
+            None => Relogin::Ready,
+            Some(_) => Relogin::Spent,
+        };
         if self.login_events.is_none()
             && !matches!(self.expiry, Expiry::Pending(key) if expired == Some(key))
         {
@@ -462,9 +676,12 @@ impl Backend {
         self.publish_if_modified();
     }
 
-    /// A clock verdict cannot clear a removal or an outstanding URL.
+    /// A clock verdict cannot clear a removal or an outstanding URL. It is about the old key, so it
+    /// never ends the login after a removal.
     pub(crate) fn on_self_expiry(&mut self) {
-        if self.expiry == Expiry::Live {
+        if self.relogin == Relogin::Sent(OldKey::Live) {
+            self.set_old_key(OldKey::Expired);
+        } else if !self.relogging_in() && self.expiry == Expiry::Live {
             self.expiry = Expiry::Expired;
         }
         self.publish_if_modified();
@@ -560,6 +777,7 @@ impl Backend {
         self.current_login = None;
         self.login_events = None;
         self.accepted = false;
+        self.on_relogin_over("logged out while it was logging in again");
         // The automatic login has ended too.
         if matches!(self.expiry, Expiry::Pending(_)) {
             self.expiry = Expiry::Spent;
@@ -1495,6 +1713,32 @@ mod tests {
             panic!("the client is gone");
         };
         assert!(b.blocked());
+    }
+
+    /// What ends the login after a removal, or answers it, is published at once, also while the old
+    /// key is live again.
+    #[test]
+    fn the_login_after_a_removal_publishes_each_step() {
+        let on_its_way = || {
+            let (mut b, rx, erx, login) = registered();
+            b.on_self_node(None, true);
+            b.on_removed_for_now();
+            b.on_relogin_sent();
+            b.on_self_node(None, true);
+            assert_eq!(*rx.borrow(), DeviceState::Running);
+            (b, rx, (erx, login))
+        };
+        let (mut b, rx, _keep) = on_its_way();
+        let _progress = b.watch_login();
+        let u = url("https://login.example/1");
+        b.on_auth_url(u.clone());
+        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
+        b.on_relogin_over("has ended");
+        assert_eq!(*rx.borrow(), DeviceState::Running);
+
+        let (mut b, rx, _keep) = on_its_way();
+        b.on_relogin_answer(&AuthKind::Succeeded);
+        assert_eq!(*rx.borrow(), DeviceState::Reauthenticating);
     }
 
     #[test]

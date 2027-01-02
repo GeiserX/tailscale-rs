@@ -72,12 +72,28 @@ Go's client does the same. The node has no option yet to hold the traffic back. 
 `Status::health` has the warning `exit-node-bypassed`, and the log has one warning. In netstack mode, the
 connections of your program fail then. They never use the network of the host.
 
-### A removed node and `reauth_on_expiry`
+### A removed node that comes back by itself
 
-A node that was removed from the tailnet waits for a new login. But newer versions of Headscale tell a removed
-node that its key expired. With `reauth_on_expiry` on, the node then logs in with its auth key. If that key can
-be used more than once and is still valid, the node comes back to the tailnet by itself. To keep it out, also
-make its auth key invalid. The setting is off by default.
+A node that was removed from the tailnet waits for a new login. There are two exceptions.
+
+**An ephemeral node with an auth key.** This is a node with `Config::ephemeral` on, which is the default, or one
+that was started with `tnet up --ephemeral`. Control removes such a node when it is offline for some time. When the
+node finds out, it logs in again with its auth key, one time for each removal. Go's client waits for a login here
+too. The node gets a new node key, and its address can change. While it logs in, its state is `Reauthenticating`,
+and its routes and DNS settings stay in place. If control refuses the login, the state is `NodeRemoved`, and the
+node waits. If control wants a person to open a URL, the state is `NeedsLogin`, and the node waits too. If a
+network map shows the node again during the login, the node goes on with its old key, also when control refuses the
+login or wants a person to open a URL. It does not show that URL while the old key works.
+While Tailnet Lock is on, the node logs in again only with an auth key that is signed for the lock.
+
+To keep such a node out of the tailnet, revoke its auth key and then remove the node. If you only remove the node,
+it comes back while the key is valid. An auth key that works only once does not bring the node back.
+
+**A node with `reauth_on_expiry`.** Newer versions of Headscale tell a removed node that its key
+expired. With this setting, the node then logs in again with its auth key. Until that login is done, the host has
+its own routes and DNS servers back, as for each node with an expired key. To keep such a node out, also revoke its
+auth key and then remove the node. The setting is off by default. Without it, each removed node of such a Headscale
+waits for a login, also an ephemeral one.
 
 ### Windows: TUN mode
 

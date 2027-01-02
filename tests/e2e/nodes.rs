@@ -325,7 +325,12 @@ async fn removed_node_waits(headscale: bool) {
     let second = std::time::Duration::from_secs(1);
     let net = Net::start().await;
     let auth_key = Some("tskey-auth-test".to_owned());
-    let device = Device::new(&net.config("a"), auth_key).await.unwrap();
+    let config = Config {
+        // Only the 404 lets an ephemeral node log in again.
+        ephemeral: headscale,
+        ..net.config("a")
+    };
+    let device = Device::new(&config, auth_key).await.unwrap();
     let peer = net.join("b").await;
     within("the login", device.wait_until_running(None))
         .await
@@ -385,6 +390,74 @@ async fn removed_node_waits(headscale: bool) {
     .await
     .unwrap();
     assert_eq!(net.control.machines(), 2);
+}
+
+/// Control also removes an ephemeral node that was offline for some time. With an auth key it logs in
+/// again by itself, also if the connection ends in the middle of the login.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_ephemeral_node_logs_in_again() {
+    let net = Net::start().await;
+    let auth_key = Some("tskey-auth-test".to_owned());
+    let device = Device::new(&net.config("a"), auth_key).await.unwrap();
+    let peer = net.join("b").await;
+    within("the login", device.wait_until_running(None))
+        .await
+        .unwrap();
+
+    for lost in [0, 2] {
+        net.control.lose_logins(lost);
+        let old = net.control.remove("a");
+        assert_eq!(net.control.machines(), 1);
+        within("the login", net.control.wait_for(|c| c.machines() == 2)).await;
+        assert!(!net.control.loses_logins());
+        within("the node", async {
+            // The state can still be the one from before the removal.
+            while net.control.polls(net.control.node("a").id) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            device.wait_until_running(None).await.unwrap();
+        })
+        .await;
+        let new = net.control.node("a");
+        assert_ne!(new.key, old.key);
+        assert_eq!(new.logins, 0, "one login");
+        // The node is a new one for control, with a new address. A connection from the old one fails.
+        within("the new address", async {
+            let wait = std::time::Duration::from_secs(1);
+            while peer.ping(new.ip().into(), wait).await.is_err() {}
+        })
+        .await;
+        let (mut client, mut server) = connect(&device, &peer, 80).await;
+        round_trip(&mut client, &mut server, b"after").await;
+    }
+}
+
+/// An auth key that is used up brings no ephemeral node back. One login request shows that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_ephemeral_node_with_a_used_key_asks_once() {
+    let net = Net::start().await;
+    let auth_key = Some("tskey-auth-test".to_owned());
+    let device = Device::new(&net.config("a"), auth_key).await.unwrap();
+    within("the login", device.wait_until_running(None))
+        .await
+        .unwrap();
+    let mut state = device.watch_state();
+    net.control.refuse_logins("auth key already used");
+    net.control.remove("a");
+    within(
+        "the refusal",
+        state.wait_for(|s| matches!(s, DeviceState::NodeRemoved)),
+    )
+    .await
+    .unwrap();
+    let health = device.health();
+    assert!(
+        health.iter().any(|m| m.contains("auth key already used")),
+        "{health:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(*state.borrow(), DeviceState::NodeRemoved);
+    assert_eq!(net.control.refused(), 1);
 }
 
 /// Wait for the login URL of `device`, and approve it as a person does.
