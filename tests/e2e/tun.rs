@@ -8,7 +8,7 @@ use std::{
 
 use futures_util::FutureExt as _;
 use serde_json::json;
-use tailscale::{Config, Device, LinuxNetfilter, NetfilterMode};
+use tailscale::{Config, Device, DeviceState, LinuxNetfilter, NetfilterMode};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use ts_test_util::{firewall_rules, in_new_netns, sh, try_sh};
 
@@ -465,6 +465,61 @@ async fn root_a_persistent_tun_device_keeps_service_addresses() {
     let left = sh(&addresses());
     assert!(!left.contains(&own), "{left}");
     assert!(others.iter().all(|ip| left.contains(ip)), "{left}");
+}
+
+/// Control removes the node, and the login that brings it back takes longer than its old key lives. The
+/// traffic of the machine goes to the exit node all the time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_removed_tun_device_keeps_its_routes_while_it_logs_in() {
+    if !in_new_netns("tun::root_a_removed_tun_device_keeps_its_routes_while_it_logs_in") {
+        return;
+    }
+    sh("ip link set lo up");
+    let net = Net::start().await;
+    let _exit = RawPeer::join(&net, "exit", &["0.0.0.0/0", "::/0"]);
+    let config = Config {
+        accept_dns: false,
+        disable_port_mapper: true,
+        exit_node: Some(net.control.node("exit").ip().to_string().parse().unwrap()),
+        ..tun_config(&net)
+    };
+    let auth_key = Some("tskey-auth-test".to_owned());
+    let tun = Device::new(&config, auth_key).await.unwrap();
+    within("the login", tun.wait_until_running(None))
+        .await
+        .unwrap();
+    let route = "ip -4 route get 192.0.2.9";
+    prints(route, NAME).await;
+    // The engine judges the key 10 seconds after this.
+    let expiry = chrono::Utc::now() + chrono::TimeDelta::seconds(3);
+    net.control.set_expiry("tun", expiry);
+    within("the expiry", async {
+        while tun.self_key_expiry_unix().await.unwrap().is_none() {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    net.control.hold_logins(true);
+    let old = net.control.remove("tun");
+    let mut state = tun.watch_state();
+    let relogin = state.wait_for(|s| *s == DeviceState::Reauthenticating);
+    within("the login", relogin).await.unwrap();
+    while chrono::Utc::now() < expiry + chrono::TimeDelta::seconds(12) {
+        let out = sh(route);
+        assert!(out.contains(NAME), "{out}");
+        assert_eq!(*tun.watch_state().borrow(), DeviceState::Reauthenticating);
+        tokio::time::sleep(core::time::Duration::from_millis(100)).await;
+    }
+
+    net.control.hold_logins(false);
+    within("the node", tun.wait_until_running(None))
+        .await
+        .unwrap();
+    assert_ne!(net.control.node("tun").key, old.key);
+    prints(route, NAME).await;
+    assert!(tun.shutdown(None).await);
 }
 
 /// The exit node sends to programs of this machine under the machine's own tailnet address. The

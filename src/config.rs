@@ -65,6 +65,12 @@ pub struct Config {
     /// default for short-lived clients. A long-lived node that must survive brief disconnects —
     /// such as a persistent exit node or subnet router — should set this to `false`, or control
     /// will GC it out of the tailnet while it is momentarily offline. Defaults to `true`.
+    ///
+    /// When control removed an ephemeral node, the node logs in again by itself if the device has an
+    /// auth key, one time for each removal. While Tailnet Lock is on, that auth key must be signed for
+    /// the lock. Go waits for a login here, and so does a node with `false`. To keep an ephemeral node
+    /// out of the tailnet, also revoke its auth key. Newer versions of Headscale say that the key of a
+    /// removed node expired: see [`reauth_on_expiry`](Self::reauth_on_expiry).
     pub ephemeral: bool,
 
     /// Whether the node logs in again by itself, with a new node key and the stored auth key, when
@@ -78,10 +84,10 @@ pub struct Config {
     ///
     /// Set `true` for a node that runs unattended and must stay online past the expiry date of its
     /// key. The node then also comes back after an admin expired its key, because it cannot tell
-    /// the two apart. To keep it out, revoke its auth key and delete the node: a deleted node joins
-    /// again with an auth key that is still valid. The login needs an auth key that control still
-    /// accepts. While Tailnet Lock is enforced, it needs an auth key that is signed for the lock. There
-    /// is one login for each expiry.
+    /// the two apart. To keep it out, revoke its auth key and delete the node. With newer versions
+    /// of Headscale, a deleted node joins again with an auth key that is still valid. The login
+    /// needs an auth key that control still accepts. While Tailnet Lock is enforced, it needs an
+    /// auth key that is signed for the lock. There is one login for each expiry.
     ///
     /// The option has no effect at a start: a device that starts with an expired key always logs in
     /// with a new one, as Go does. With an auth key that is still valid, a restart brings the node

@@ -33,26 +33,29 @@ pub enum DeviceState {
     NeedsLogin(url::Url),
     /// The node is registered with a valid key but awaiting **admin approval** on an approval-gated
     /// tailnet, and control offered **no** interactive auth URL (so, unlike
-    /// [`NeedsLogin`](Self::NeedsLogin), there is nothing for a human to open — an admin must approve
-    /// the node out of band). **Transient** — treated like [`Connecting`](Self::Connecting) by the
-    /// waiters ([`wait_until_running`](crate::Runtime::wait_until_running) keeps waiting, never
-    /// settling on it); the runtime polls registration and, once an admin approves, auto-transitions
-    /// to [`Running`](Self::Running) with no re-registration (Go's `ipn.State::NeedsMachineAuth` →
-    /// `Starting`). No `browse_to_url` is derived from it (there is no URL). A node that runs gets here
-    /// too when an admin takes its approval back.
+    /// [`NeedsLogin`](Self::NeedsLogin), there is nothing for a human to open — an admin must
+    /// approve the node out of band). **Transient** — treated like [`Connecting`](Self::Connecting)
+    /// by the waiters ([`wait_until_running`](crate::Runtime::wait_until_running) keeps waiting,
+    /// never settling on it); the runtime polls registration and, once an admin approves,
+    /// auto-transitions to [`Running`](Self::Running) with no re-registration (Go's
+    /// `ipn.State::NeedsMachineAuth` → `Starting`). No `browse_to_url` is derived from it (there is
+    /// no URL). A node that runs gets here too when an admin takes its approval back.
     NeedsMachineAuth,
     /// The node key expired, or control removed the node, and a login is in progress: one that the
     /// program started with `Device::login`, until the first netmap after it, or the automatic one
-    /// with the stored auth key after an expiry.
+    /// with the stored auth key after an expiry, or after the removal of an ephemeral node.
     /// **Transient** — treated like [`Connecting`](Self::Connecting) by the waiters
     /// ([`wait_until_running`](crate::Runtime::wait_until_running) keeps waiting, never settling on
     /// it), and the next good self-node flips the state back to [`Running`](Self::Running). No
     /// `browse_to_url` is derived from it: a login that needs a person shows as
     /// [`NeedsLogin`](Self::NeedsLogin).
     ///
-    /// The automatic login needs a retained auth key and `Config::reauth_on_expiry` (off by default),
-    /// and an auth key that is signed for the lock while Tailnet Lock is enforced. Without them the node
-    /// shows [`Expired`](Self::Expired). One login is submitted per expiry, after withdrawal.
+    /// The automatic login after an expiry needs a retained auth key and `Config::reauth_on_expiry`
+    /// (off by default), and an auth key that is signed for the lock while Tailnet Lock is
+    /// enforced. Without them the node shows [`Expired`](Self::Expired). One login is submitted per
+    /// expiry, after withdrawal. The login after a removal needs an ephemeral node, an auth key,
+    /// signed for the lock in the same case, and a node key that was still valid. Without them the
+    /// node shows [`NodeRemoved`](Self::NodeRemoved). The tunnel stays up while this login runs.
     ///
     /// The node also shows [`Expired`](Self::Expired) when control calls the new key expired too, and
     /// after a logout. After the first of the two, the login goes on and can still succeed.
@@ -60,9 +63,12 @@ pub enum DeviceState {
     /// The node key has expired (control reported the self-node's key expiry is in the past). The
     /// node must re-authenticate to continue. Surfaced from the netmap self-node, not registration.
     Expired,
-    /// Control removed this node (HTTP 404 on the map poll). The node does not log in by itself. It
-    /// keeps asking for a netmap, and a new one with a self node supersedes the removal. Newer versions
-    /// of Headscale say that the key expired instead ([`Expired`](Self::Expired)).
+    /// Control removed this node (HTTP 404 on the map poll). The node does not log in by itself: an
+    /// ephemeral node with an auth key does, one time, and is
+    /// [`Reauthenticating`](Self::Reauthenticating) meanwhile. It gets here when that login does
+    /// not help. The node keeps asking for a netmap, and a new one with a self node supersedes the
+    /// removal. Newer versions of Headscale say that the key expired instead
+    /// ([`Expired`](Self::Expired)).
     NodeRemoved,
     /// The last registration attempt failed; this carries the typed reason. The control runner
     /// backs off and registers again, as Go `authRoutine` does, so a later attempt can still reach

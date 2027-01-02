@@ -19,7 +19,8 @@ use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_transport::PeerId;
 
 use super::{
-    ControlRunner, Params, SelfExpiryWake, SetAdvertiseRoutes, SetHostname, TkaChainStore,
+    ControlRunner, Params, ReloginTimer, SelfExpiryWake, SetAdvertiseRoutes, SetHostname,
+    TkaChainStore,
 };
 use crate::{
     DeviceState,
@@ -228,6 +229,8 @@ struct Setup {
     open_commands: bool,
     /// `reauth_on_expiry`, where the test does not want the default.
     reauth: Option<bool>,
+    /// The node is not ephemeral.
+    persistent: bool,
     /// The node-key expiry of a logout may fetch control's key over HTTP, so it dials the hanging
     /// listener and waits.
     expiry_dials: bool,
@@ -330,6 +333,7 @@ impl Rig {
             reauth_on_expiry: setup
                 .reauth
                 .unwrap_or(ts_control::Config::default().reauth_on_expiry),
+            ephemeral: !setup.persistent,
             allow_http_key_fetch: setup.expiry_dials,
             #[cfg(feature = "acme")]
             cert_cache: setup.cert_cache,
@@ -1527,6 +1531,557 @@ async fn the_self_node_tells_of_a_withdrawn_approval_after_a_removal_and_an_expi
     rig.state(DeviceState::Running).await;
 }
 
+/// A rig of a node with an auth key that runs, with the peer `a`.
+async fn running(persistent: bool) -> Rig {
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        persistent,
+        ..Setup::default()
+    })
+    .await;
+    rig.map(E0, None, &[row("a", 2, 2)]).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+    rig
+}
+
+impl Rig {
+    /// The login submitted last.
+    async fn goal(&self) -> LoginGen {
+        self.runner.ask(CurrentLogin).await.unwrap().0
+    }
+
+    /// Control's answer to the login submitted last.
+    async fn answer(&self, kind: AuthKind) {
+        let login_gen = self.goal().await;
+        let auth = Some(AuthOutcome { login_gen, kind });
+        self.status(Status {
+            auth,
+            ..self.login_result(AuthKind::Succeeded)
+        })
+        .await;
+        self.settle().await;
+    }
+
+    /// The health text about the removal.
+    fn removal(&self) -> Option<String> {
+        let state = self.health.current_state();
+        let warning = state.warnings.get(crate::health::codes::NODE_REMOVED);
+        warning.map(|warning| warning.text.clone())
+    }
+
+    /// Whether any snapshot since the start has withdrawn the tunnel, its routes and its DNS.
+    fn was_withdrawn(&self) -> bool {
+        self.states.lock().unwrap().iter().any(|s| s.withdrawn)
+    }
+}
+
+fn lost_network() -> AuthKind {
+    AuthKind::Failed(ts_control::AuthFailure {
+        error: Arc::new(ts_control::Error::NetworkError(
+            ts_control::Operation::Registration,
+        )),
+    })
+}
+
+/// An ephemeral node with an auth key that control removed logs in once. Nothing is withdrawn
+/// meanwhile, so the host's traffic does not go around an exit node. A network that is lost in the
+/// middle does not use the login up.
+#[tokio::test(start_paused = true)]
+async fn a_removed_ephemeral_node_logs_in_with_the_tunnel_in_place() {
+    let rig = running(false).await;
+    for _ in 0..2 {
+        let first = rig.goal().await;
+        rig.status(rig.removed()).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        let goal = rig.goal().await;
+        assert_ne!(goal, first, "a login");
+        assert_eq!(rig.removal(), None, "it can be over at once");
+
+        // Of the poll with the old key, and a login that control never saw.
+        rig.status(rig.removed()).await;
+        rig.answer(lost_network()).await;
+        rig.answer(lost_network()).await;
+        assert_eq!(rig.goal().await, goal, "the client repeats the one login");
+        assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+        let text = rig.removal().unwrap();
+        assert!(text.contains("is logging in again"), "{text}");
+        assert!(rig.up("a", 2, 2).await);
+
+        rig.answer(AuthKind::Succeeded).await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+        rig.map(E0, None, &[row("a", 2, 2)]).await;
+        rig.state(DeviceState::Running).await;
+        assert_eq!(rig.removal(), None);
+        assert_eq!(rig.blocks().await, 0);
+        assert!(!rig.was_withdrawn());
+        // So that the second login starts at once too.
+        tokio::time::sleep(Duration::from_secs(1200)).await;
+    }
+}
+
+/// What ends the automatic login without a map withdraws the tunnel, as a removal does without one.
+/// There is no other login until a map came.
+#[tokio::test]
+async fn a_login_after_a_removal_that_does_not_help_is_the_only_one() {
+    let login: url::Url = "https://login.example/a".parse().unwrap();
+    let over = [
+        (AuthKind::Succeeded, "removed again"),
+        (
+            AuthKind::Rejected("key already used".into()),
+            "key already used",
+        ),
+        (AuthKind::Url(login.clone()), "needs a person"),
+        (AuthKind::NeedsMachineApproval, "an admin has to approve"),
+    ];
+    for (kind, why) in over {
+        let rig = running(false).await;
+        rig.status(rig.removed()).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        let goal = rig.goal().await;
+        let (again, url) = (
+            matches!(kind, AuthKind::Succeeded),
+            matches!(kind, AuthKind::Url(_)),
+        );
+        rig.answer(kind).await;
+        if again {
+            assert_eq!(rig.blocks().await, 0);
+            rig.status(rig.removed()).await;
+        }
+        rig.state(if url {
+            DeviceState::NeedsLogin(login.clone())
+        } else {
+            DeviceState::NodeRemoved
+        })
+        .await;
+        assert_eq!(rig.blocks().await, 1, "{why}");
+        assert!(rig.down("a", 2).await, "{why}");
+        rig.status(rig.removed()).await;
+        rig.status(rig.removed()).await;
+        assert_eq!(rig.goal().await, goal, "{why}: no other login");
+        assert_eq!(rig.blocks().await, 1, "{why}");
+        let text = rig.removal().unwrap();
+        assert!(
+            text.contains("has been removed") && text.contains(why),
+            "{text}"
+        );
+
+        rig.map(E0, None, &[row("a", 2, 2)]).await;
+        rig.state(DeviceState::Running).await;
+        assert!(rig.up("a", 2, 2).await, "{why}");
+    }
+}
+
+/// Every other node waits for its program: one that is not ephemeral, one without an auth key, one
+/// under Tailnet Lock, and one whose key had expired before.
+#[tokio::test]
+async fn only_an_ephemeral_node_with_a_key_logs_in_after_a_removal() {
+    for (ephemeral, auth_key, locked, expired) in [
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+    ] {
+        let rig = Rig::with(Setup {
+            auth_key,
+            open_commands: true,
+            persistent: !ephemeral,
+            ..Setup::default()
+        })
+        .await;
+        let goal = rig.goal().await;
+        if locked {
+            let lock = Some(lock_authority());
+            rig.runner.ask(SetTkaAuthority(lock)).await.unwrap();
+        }
+        let expiry = expired.then(|| local_now() - TimeDelta::hours(1));
+        rig.map(E0, expiry, &[]).await;
+        rig.status(rig.removed()).await;
+        rig.state(DeviceState::NodeRemoved).await;
+        assert_eq!(rig.blocks().await, 1);
+        assert_eq!(rig.goal().await, goal, "no login");
+    }
+}
+
+/// If control takes each login and removes the node again after its map, the logins get further and
+/// further apart.
+#[tokio::test(start_paused = true)]
+async fn removals_in_a_row_slow_the_logins_down() {
+    let rig = running(false).await;
+    let mut waits = Vec::new();
+    // Nothing takes the logins from the queue of this client, which has room for 8 commands.
+    for _ in 0..6 {
+        let (before, start) = (rig.goal().await, tokio::time::Instant::now());
+        rig.status(rig.removed()).await;
+        while rig.goal().await == before {
+            assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+            assert!(start.elapsed() < Duration::from_secs(600), "{waits:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        waits.push(start.elapsed().as_secs());
+        rig.answer(AuthKind::Succeeded).await;
+        rig.map(E0, None, &[row("a", 2, 2)]).await;
+    }
+    assert_eq!(waits, [0, 5, 10, 20, 40, 80]);
+    assert_eq!(rig.blocks().await, 0);
+
+    // After a calm time the next one starts at once.
+    tokio::time::sleep(Duration::from_secs(1200)).await;
+    let before = rig.goal().await;
+    rig.status(rig.removed()).await;
+    assert_ne!(rig.goal().await, before);
+}
+
+/// The wait before a login after a removal never gets longer than five minutes, and ten minutes
+/// without one start the count again.
+#[tokio::test(start_paused = true)]
+async fn the_wait_between_logins_after_removals_has_a_limit() {
+    let mut timer = ReloginTimer::default();
+    let mut waits = Vec::new();
+    for _ in 0..100 {
+        let wait = timer.next_delay();
+        tokio::time::advance(wait).await;
+        waits.push(wait.as_secs());
+    }
+    assert_eq!(waits[..9], [0, 5, 10, 20, 40, 80, 160, 300, 300]);
+    assert!(waits[9..].iter().all(|&wait| wait == 300));
+    tokio::time::advance(Duration::from_secs(599)).await;
+    assert_eq!(timer.next_delay(), ReloginTimer::MAX);
+    tokio::time::advance(ReloginTimer::MAX + ReloginTimer::CALM).await;
+    assert_eq!(timer.next_delay(), Duration::ZERO);
+}
+
+/// Control knows the node again while the login waits: a map ends the wait.
+#[tokio::test(start_paused = true)]
+async fn a_map_ends_the_wait_for_a_login_after_a_removal() {
+    let rig = running(false).await;
+    rig.status(rig.removed()).await;
+    rig.answer(AuthKind::Succeeded).await;
+    rig.map(E0, None, &[row("a", 2, 2)]).await;
+    let goal = rig.goal().await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::Reauthenticating).await;
+    rig.map(E0, None, &[row("a", 2, 2)]).await;
+    rig.state(DeviceState::Running).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(rig.goal().await, goal);
+}
+
+/// `text` is in the health text about the removal.
+#[track_caller]
+fn assert_removal(rig: &Rig, text: &str) {
+    let removal = rig.removal().expect("a health text");
+    assert!(removal.contains(text), "{removal}");
+}
+
+fn expired_new_key() -> AuthKind {
+    AuthKind::Failed(ts_control::AuthFailure {
+        error: Arc::new(ts_control::Error::Internal(
+            ts_control::InternalErrorKind::NodeKeyExpired,
+            ts_control::Operation::Registration,
+        )),
+    })
+}
+
+/// The poll with the old key goes on while control answers the login. A map of it says that the old
+/// key is live again. It does not end the login, and a second removal starts no other one.
+#[tokio::test(start_paused = true)]
+async fn a_map_of_the_old_key_does_not_end_the_login_after_a_removal() {
+    let rig = running(false).await;
+    rig.status(rig.removed()).await;
+    let goal = rig.goal().await;
+    for _ in 0..2 {
+        rig.map(E0, None, &[row("a", 2, 2)]).await;
+        rig.state(DeviceState::Running).await;
+        assert_eq!(rig.removal(), None);
+        rig.answer(lost_network()).await;
+        rig.status(rig.server_error()).await;
+        assert_eq!(rig.removal(), None, "control knows the node");
+
+        rig.status(rig.removed()).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(rig.goal().await, goal, "one login");
+    }
+    rig.answer(AuthKind::Rejected("key already used".into()))
+        .await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_removal(&rig, "key already used");
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// What the answer of control does after such a map. A refused login leaves the node as it is, with
+/// the old key. If control took the new key, or calls it expired, the old one does not help.
+#[tokio::test(start_paused = true)]
+async fn a_live_old_key_outlives_a_refused_login_and_no_other() {
+    let login: url::Url = "https://login.example/a".parse().unwrap();
+    for (kind, over) in [
+        (AuthKind::Rejected("key already used".into()), None),
+        (AuthKind::Url(login.clone()), None),
+        (
+            AuthKind::NeedsMachineApproval,
+            Some("an admin has to approve it"),
+        ),
+        (expired_new_key(), Some("its new key expired")),
+    ] {
+        let rig = running(false).await;
+        rig.status(rig.removed()).await;
+        rig.map(E0, None, &[row("a", 2, 2)]).await;
+        let goal = rig.goal().await;
+        rig.answer(kind.clone()).await;
+        if let Some(why) = over {
+            rig.state(DeviceState::NodeRemoved).await;
+            assert_removal(&rig, why);
+            assert!(rig.down("a", 2).await, "{why}");
+            continue;
+        }
+        assert_eq!(*rig.state.borrow(), DeviceState::Running, "{kind:?}");
+        assert_eq!(rig.removal(), None, "{kind:?}");
+        assert_eq!(rig.blocks().await, 0, "{kind:?}");
+        rig.map(E0, None, &[row("a", 2, 2)]).await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Running, "{kind:?}");
+
+        // The next removal is a new one.
+        rig.status(rig.removed()).await;
+        if matches!(kind, AuthKind::Url(_)) {
+            // The login still waits for that person, so now the node does too.
+            rig.state(DeviceState::NeedsLogin(login.clone())).await;
+            assert_removal(&rig, "needs a person");
+            assert_eq!(rig.blocks().await, 1);
+        } else {
+            rig.state(DeviceState::Reauthenticating).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            rig.settle().await;
+            assert_ne!(rig.goal().await, goal);
+        }
+    }
+}
+
+/// A map can also say that the old key has expired. `reauth_on_expiry` starts no second login then,
+/// and if the first one is refused, the node is an expired one.
+#[tokio::test(start_paused = true)]
+async fn an_expired_old_key_starts_no_second_login() {
+    for by_timer in [false, true] {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            auth_key: true,
+            reauth: Some(true),
+            open_commands: true,
+            ..Setup::default()
+        })
+        .await;
+        let peers = [row("a", 2, 2)];
+        rig.map(E0, Some(at(60)), &peers).await;
+        rig.status(rig.removed()).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        let goal = rig.goal().await;
+        assert_ne!(goal, rig.login);
+        if by_timer {
+            rig.map(E0, Some(at(60)), &peers).await;
+            rig.state(DeviceState::Running).await;
+            tokio::time::advance(Duration::from_secs(71)).await;
+            rig.state(DeviceState::Reauthenticating).await;
+        } else {
+            rig.map(E0, Some(at(-60)), &peers).await;
+        }
+        rig.settle().await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+        assert_eq!(rig.goal().await, goal, "one login");
+        assert_eq!(rig.blocks().await, 0);
+
+        rig.answer(AuthKind::Rejected("key already used".into()))
+            .await;
+        rig.map(E0, Some(at(-60)), &peers).await;
+        rig.state(DeviceState::Expired).await;
+        assert_eq!(rig.blocks().await, 1);
+        assert_eq!(rig.removal(), None);
+        assert_eq!(rig.goal().await, goal, "no login after it");
+    }
+}
+
+/// The old key can expire while the login is on its way. The tunnel, its routes and its DNS stay, as
+/// they do for a key without an expiry.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_of_the_old_key_does_not_stop_the_login_after_a_removal() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+    let peers = [row("a", 2, 2)];
+    rig.map(E0, Some(at(60)), &peers).await;
+    rig.status(rig.removed()).await;
+    let armed = async |rig: &Rig| rig.runner.ask(TimerState).await.unwrap().2;
+    assert_eq!(armed(&rig).await, None);
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.settle().await;
+    rig.answer(lost_network()).await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+    assert_eq!(rig.blocks().await, 0);
+    assert!(!rig.was_withdrawn());
+
+    rig.answer(AuthKind::Succeeded).await;
+    rig.map(E0, Some(at(600)), &peers).await;
+    rig.state(DeviceState::Running).await;
+    assert_eq!(armed(&rig).await, Some(at(610)));
+}
+
+/// The same if a map showed the old key again for a while, with its expiry, and control then removed
+/// the node once more.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_of_an_old_key_that_came_back_does_not_stop_the_login() {
+    let _clock = test_clock::install(at(0));
+    let rig = running(false).await;
+    rig.status(rig.removed()).await;
+    rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
+    rig.state(DeviceState::Running).await;
+    rig.status(rig.removed()).await;
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.settle().await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+    assert_eq!(rig.blocks().await, 0);
+    assert!(!rig.was_withdrawn());
+
+    rig.answer(AuthKind::Rejected("key already used".into()))
+        .await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// Any login can bring a new key. The timer of the old one ends with it.
+#[tokio::test(start_paused = true)]
+async fn a_new_key_ends_the_expiry_timer_of_the_old_one() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+    rig.map(E0, Some(at(60)), &[]).await;
+    rig.runner.ask(interactive()).await.unwrap();
+    let armed = async |rig: &Rig| rig.runner.ask(TimerState).await.unwrap().2;
+    assert_eq!(armed(&rig).await, Some(at(70)));
+    let login_gen = rig.goal().await;
+    let fresh = Arc::new(NodeKeyPair::new());
+    rig.status(Status {
+        auth: Some(AuthOutcome {
+            login_gen,
+            kind: AuthKind::Succeeded,
+        }),
+        persist: Some(persist(&fresh)),
+        ..rig.login_result(AuthKind::Succeeded)
+    })
+    .await;
+    assert_eq!(armed(&rig).await, None);
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.settle().await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Running);
+    assert_eq!(rig.blocks().await, 0);
+}
+
+/// A rig of a node that control removed again right after a login, so that the next login waits.
+async fn waiting() -> Rig {
+    let rig = running(false).await;
+    rig.status(rig.removed()).await;
+    rig.answer(AuthKind::Succeeded).await;
+    rig.map(E0, None, &[row("a", 2, 2)]).await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::Reauthenticating).await;
+    rig
+}
+
+/// Tailnet Lock can come on while the login waits for its turn. The new key would not be signed, so
+/// the login does not go out.
+#[tokio::test(start_paused = true)]
+async fn a_lock_that_comes_on_stops_a_waiting_login() {
+    let rig = waiting().await;
+    let goal = rig.goal().await;
+    let lock = Some(lock_authority());
+    rig.runner.ask(SetTkaAuthority(lock)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_removal(&rig, "Tailnet Lock is on");
+    assert_eq!(rig.goal().await, goal, "no login");
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// A login of the program takes the place of one that waits.
+#[tokio::test(start_paused = true)]
+async fn a_login_of_the_program_replaces_a_waiting_one() {
+    let rig = waiting().await;
+    rig.runner.ask(interactive()).await.unwrap();
+    let goal = rig.goal().await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(rig.goal().await, goal);
+    assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+}
+
+/// Control takes the login of the program and removes the node again before any map. The login is
+/// over then, so the state is the removal, and a wait for the node ends.
+#[tokio::test(start_paused = true)]
+async fn a_removal_right_after_a_login_of_the_program_ends_it() {
+    let rig = waiting().await;
+    rig.runner.ask(interactive()).await.unwrap();
+    rig.answer(AuthKind::Succeeded).await;
+    rig.state(DeviceState::Reauthenticating).await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_removal(&rig, "was removed again");
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// Control answers the login with a URL. Who waits for the node hears of the URL first, and not that
+/// the node was removed or that its key expired.
+#[tokio::test(start_paused = true)]
+async fn a_login_url_is_the_first_state_after_the_login() {
+    let login: url::Url = "https://login.example/a".parse().unwrap();
+    for expired in [false, true] {
+        let rig = running(false).await;
+        rig.status(rig.removed()).await;
+        if expired {
+            let past = local_now() - TimeDelta::hours(1);
+            rig.map(E0, Some(past), &[row("a", 2, 2)]).await;
+        }
+        rig.state(DeviceState::Reauthenticating).await;
+        crate::backend::PUBLISHED.with_borrow_mut(Vec::clear);
+        rig.answer(AuthKind::Url(login.clone())).await;
+        rig.state(DeviceState::NeedsLogin(login.clone())).await;
+        let published = crate::backend::PUBLISHED.with_borrow(Clone::clone);
+        let want = [DeviceState::NeedsLogin(login.clone())];
+        assert_eq!(published, want, "expired: {expired}");
+        assert_eq!(rig.blocks().await, 1);
+    }
+}
+
+/// While the client has no room for the login, the health text says what the node is doing.
+#[tokio::test(start_paused = true)]
+async fn a_login_that_finds_no_room_says_so() {
+    let rig = running(false).await;
+    while rig.runner.ask(interactive()).await.is_ok() {}
+    rig.answer(AuthKind::Succeeded).await;
+    rig.map(E0, None, &[row("a", 2, 2)]).await;
+    let goal = rig.goal().await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::Reauthenticating).await;
+    assert_eq!(rig.goal().await, goal, "no room");
+    assert_removal(&rig, "is logging in again");
+}
+
+/// Control's reason is its own text. A terminal shows it, so it must not act on it.
+#[tokio::test]
+async fn a_refusal_shows_control_s_reason_as_plain_text() {
+    let rig = running(false).await;
+    rig.status(rig.removed()).await;
+    rig.answer(AuthKind::Rejected("bad\u{1b}[2J key".into()))
+        .await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_removal(&rig, "(bad [2J key)");
+}
+
 /// A 404 before any map blocks too: there is nothing to withdraw yet, and the first map's peers
 /// are installed once it arrives.
 #[tokio::test]
@@ -1818,6 +2373,7 @@ async fn the_self_timer_does_not_clear_a_removal() {
     let rig = Rig::with(Setup {
         auth_key: true,
         reauth: Some(true),
+        persistent: true,
         open_commands: true,
         ..Setup::default()
     })

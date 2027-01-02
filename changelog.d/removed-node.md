@@ -1,7 +1,9 @@
 * **control:** A node that control removed from the tailnet now says so: its state is `NodeRemoved`, or `Expired`
   with a newer Headscale. It waits for a login, as a Go node does. Before, a node registered again each
   time it connected to control again.
-  * With a valid auth key, a removed node came back by itself. This is no longer so, also for an ephemeral node.
+  * With a valid auth key, a removed node came back by itself. This is now only so for an ephemeral node: it logs
+    in again one time for each removal. While Tailnet Lock is on, the auth key must be signed for the lock. To keep
+    such a node out, also revoke its auth key.
   * Without one, it stayed in its old state and asked control for a new login URL again and again.
 * **control:** When an admin takes back the approval of a node that runs, its state is now `NeedsMachineAuth`.
   Before, it stayed `Running`.

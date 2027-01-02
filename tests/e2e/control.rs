@@ -131,6 +131,8 @@ impl Node {
 struct State {
     /// By machine key: a node keeps its identity when its node key changes.
     nodes: BTreeMap<String, Node>,
+    /// The number of the last new node.
+    last_id: u64,
     with_endpoints: bool,
     derp_map: Value,
     ssh_policy: Value,
@@ -148,6 +150,12 @@ struct State {
     unknown_is_expired: bool,
     /// Why control refuses every login, if it does.
     refusal: String,
+    /// How many logins it has refused.
+    refused: usize,
+    /// How many of the next logins get no answer, because every connection closes.
+    lost_logins: usize,
+    /// Whether logins wait for their answer.
+    holds_logins: bool,
     /// Whether a login without an auth key needs a person at a URL.
     asks_for_visits: bool,
     /// How many login URLs control has handed out.
@@ -391,6 +399,33 @@ impl Control {
         });
     }
 
+    /// Let the key of the node `name` expire at `expiry`.
+    pub fn set_expiry(&self, name: &str, expiry: chrono::DateTime<chrono::Utc>) {
+        let expiry = expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.inner
+            .change_node(name, |n| n.expiry = expiry.clone().into());
+    }
+
+    /// Answer no login, or answer them all again.
+    pub fn hold_logins(&self, hold: bool) {
+        self.inner.change(|s| s.holds_logins = hold);
+    }
+
+    /// How many logins control has refused.
+    pub fn refused(&self) -> usize {
+        self.inner.lock().refused
+    }
+
+    /// Close every connection when one of the next `n` logins comes.
+    pub fn lose_logins(&self, n: usize) {
+        self.inner.lock().lost_logins = n;
+    }
+
+    /// Whether a lost login is still to come.
+    pub fn loses_logins(&self) -> bool {
+        self.inner.lock().lost_logins > 0
+    }
+
     /// Tell an unknown node that its key expired, as Headscale 0.29.9 does, and not with a 404.
     pub fn answer_unknown_nodes(&self) {
         self.inner.change(|s| s.unknown_is_expired = true);
@@ -441,7 +476,11 @@ fn ipv6(id: u64) -> Ipv6Addr {
 
 impl State {
     fn register(&mut self, machine: String, key: String, name: &str) {
-        let id = self.nodes.len() as u64 + 1;
+        // A node that comes back after its removal is a new one, with its own number and addresses.
+        if !self.nodes.contains_key(&machine) {
+            self.last_id += 1;
+        }
+        let id = self.last_id;
         self.nodes
             .entry(machine.clone())
             .and_modify(|n| {
@@ -599,6 +638,22 @@ impl Inner {
         let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
         match path.as_str() {
             "/machine/register" => {
+                let lost = {
+                    let mut s = self.lock();
+                    let lost = s.lost_logins > 0;
+                    if lost {
+                        s.lost_logins -= 1;
+                        s.conns.abort_all();
+                    }
+                    lost
+                };
+                if lost {
+                    std::future::pending::<()>().await;
+                }
+                let mut changed = self.changed.subscribe();
+                while self.lock().holds_logins {
+                    changed.changed().await.ok();
+                }
                 let key = body["NodeKey"].as_str().unwrap().to_owned();
                 let name = body["Hostinfo"]["Hostname"].as_str().unwrap();
                 let has_auth_key = body["Auth"]["AuthKey"]
@@ -636,6 +691,9 @@ impl Inner {
                         node.replaced = body["OldNodeKey"].as_str().map(ToOwned::to_owned);
                     }
                 });
+                if !refusal.is_empty() {
+                    self.lock().refused += 1;
+                }
                 Response::new(full(
                     json!({
                         "User": { "ID": 1 },

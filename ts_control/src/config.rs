@@ -243,6 +243,10 @@ pub struct Config {
     /// disconnects. That is the right default for short-lived clients, but a persistent exit node
     /// or subnet router must set this to `false` or it will be GC'd out of the tailnet while
     /// briefly offline. Defaults to `true` to match the historical behavior of this client.
+    ///
+    /// The runtime logs a removed ephemeral node in again, one time for each removal, if there is an
+    /// auth key. While Tailnet Lock is on, that auth key must be signed for the lock. Go waits for a login
+    /// here.
     #[serde(default = "default_ephemeral")]
     pub ephemeral: bool,
 
