@@ -100,8 +100,8 @@ pub struct ForwarderConfig {
     /// [`Config::forward_exit_egress`](ts_control::Config::forward_exit_egress).
     pub forward_exit_egress: bool,
 
-    /// Shields-up: when `true`, the packet-filter updater wraps the live filter so inbound packets
-    /// destined to this node's own addresses are dropped (refuse inbound peer connections).
+    /// Shields-up: when `true`, the packet-filter updater publishes a filter that refuses every new
+    /// connection of a peer, to this node and through it.
     /// See [`Config::block_incoming`](ts_control::Config::block_incoming).
     pub block_incoming: bool,
 
@@ -388,7 +388,7 @@ pub struct Env {
     /// See [`ForwarderConfig::forward_exit_egress`].
     pub forward_exit_egress: bool,
 
-    /// Shields-up: drop inbound peer connections terminating on this node (read by the
+    /// Shields-up: refuse every new connection of a peer, to this node and through it (read by the
     /// packet-filter updater). See [`ForwarderConfig::block_incoming`].
     pub block_incoming: bool,
 

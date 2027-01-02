@@ -4,16 +4,19 @@
 use core::time::Duration;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-use tailscale::{Config, Device};
+use tailscale::{Config, Device, netstack};
 use tokio::{
     io::AsyncReadExt as _,
     net::{TcpListener, UdpSocket},
+    time::timeout,
 };
+use ts_packet::tsmp::{RejectReason, TailscaleRejectedHeader};
 use ts_test_util::{in_new_netns, sh};
 
 use crate::{
     control::Control,
-    nodes::{Net, round_trip, sees_peer},
+    exit_node::RawPeer,
+    nodes::{Net, connect, round_trip, sees_peer},
     tun::{prints, tun_config},
     within,
 };
@@ -49,12 +52,20 @@ async fn tcp_works(client: &Device, dial: &str, listen: &str) {
     .await;
 }
 
+/// A UDP socket of `client`, in the address family of `dst`.
+async fn udp_socket(client: &Device, dst: IpAddr) -> netstack::UdpSocket {
+    let own = match dst {
+        IpAddr::V4(_) => IpAddr::from(client.ipv4_addr().await.unwrap()),
+        IpAddr::V6(_) => IpAddr::from(client.ipv6_addr().await.unwrap()),
+    };
+    client.udp_bind((own, 0).into()).await.unwrap()
+}
+
 /// The same for UDP. The answer has to come from `dial`.
 async fn udp_works(client: &Device, dial: &str, listen: &str) {
     let service = UdpSocket::bind((listen, 0)).await.unwrap();
     let dst = SocketAddr::new(dial.parse().unwrap(), service.local_addr().unwrap().port());
-    let own = IpAddr::from(client.ipv6_addr().await.unwrap());
-    let socket = client.udp_bind((own, 0).into()).await.unwrap();
+    let socket = udp_socket(client, dst.ip()).await;
     within(&format!("a datagram to {dial} and back"), async {
         let mut buf = [0; 16];
         socket.send_to(dst, b"ping").await.unwrap();
@@ -106,11 +117,7 @@ async fn exit_traffic_ends_with_the_flag(router: &Device, client: &Device, exits
         round_trip(&mut near, &mut far, b"open").await;
 
         let service = UdpSocket::bind((listen, port)).await.unwrap();
-        let own = match dst.ip() {
-            IpAddr::V4(_) => IpAddr::from(client.ipv4_addr().await.unwrap()),
-            IpAddr::V6(_) => IpAddr::from(client.ipv6_addr().await.unwrap()),
-        };
-        let socket = client.udp_bind((own, 0).into()).await.unwrap();
+        let socket = udp_socket(client, dst.ip()).await;
         let mut buf = [0; 16];
         socket.send_to(dst, b"ping").await.unwrap();
         let (_, relay) = service.recv_from(&mut buf).await.unwrap();
@@ -143,7 +150,7 @@ async fn exit_traffic_ends_with_the_flag(router: &Device, client: &Device, exits
                     got = socket.recv_from_bytes() => format!("{got:?}"),
                 }
             };
-            let arrived = tokio::time::timeout(Duration::from_millis(500), arrives).await;
+            let arrived = timeout(Duration::from_millis(500), arrives).await;
             assert!(arrived.is_err(), "to or from {dst}: {arrived:?}");
         }
 
@@ -156,7 +163,7 @@ async fn exit_traffic_ends_with_the_flag(router: &Device, client: &Device, exits
 
 async fn is_refused_fast(client: &Device, dst: &str) {
     let connect = client.tcp_connect(dst.parse().unwrap());
-    let result = tokio::time::timeout(FAST, connect).await;
+    let result = timeout(FAST, connect).await;
     let result = result.unwrap_or_else(|_| panic!("no answer from {dst}"));
     assert!(result.is_err(), "{dst} was reached");
 }
@@ -219,9 +226,9 @@ async fn forwards_ipv6(tun: bool) {
     // The refusal for a loopback address comes from that address, and the client drops it: no peer may
     // send from there. So this dial only ends when it gives up.
     let loopback = client.tcp_connect((Ipv6Addr::LOCALHOST, port).into());
-    let result = tokio::time::timeout(FAST, loopback).await;
+    let result = timeout(FAST, loopback).await;
     assert!(!matches!(result, Ok(Ok(_))), "loopback was reached");
-    let accepted = tokio::time::timeout(Duration::from_millis(100), local.accept()).await;
+    let accepted = timeout(Duration::from_millis(100), local.accept()).await;
     assert!(accepted.is_err(), "a connection reached the node itself");
 
     exit_traffic_ends_with_the_flag(&router, &client, &[WAN, "198.51.100.2"]).await;
@@ -249,6 +256,12 @@ async fn root_a_node_forwards_ipv6_where_the_host_has_it() {
     if !in_new_netns("forward::root_a_node_forwards_ipv6_where_the_host_has_it") {
         return;
     }
+    set_up_lan_and_wan();
+    forwards_ipv6(false).await;
+    forwards_ipv6(true).await;
+}
+
+fn set_up_lan_and_wan() {
     for command in [
         "ip link set lo up",
         "ip link add lan0 type dummy",
@@ -261,6 +274,104 @@ async fn root_a_node_forwards_ipv6_where_the_host_has_it() {
     ] {
         sh(command);
     }
-    forwards_ipv6(false).await;
-    forwards_ipv6(true).await;
+}
+
+/// With shields up, a subnet router and exit node lets nothing of a peer through. It still gets out
+/// itself, also to the subnet of another router.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_router_with_shields_up_lets_no_peer_through() {
+    if !in_new_netns("forward::root_a_router_with_shields_up_lets_no_peer_through") {
+        return;
+    }
+    set_up_lan_and_wan();
+    let net = Net::start().await;
+    let config = |name: &str, route: &str| Config {
+        advertise_routes: vec![route.parse().unwrap()],
+        forward_all_ports: true,
+        accept_routes: true,
+        ..net.config(name)
+    };
+    let open = net.join_with(config("open", "192.0.2.0/24")).await;
+    net.control.set_routes("open", &["192.0.2.0/24"]);
+    let shielded = net
+        .join_with(Config {
+            advertise_exit_node: true,
+            forward_exit_egress: true,
+            block_incoming: true,
+            ..config("shielded", "198.51.100.0/24")
+        })
+        .await;
+    let routes = ["198.51.100.0/24", "0.0.0.0/0", "::/0"];
+    net.control.set_routes("shielded", &routes);
+    let exit = net.control.node("shielded").ip().to_string();
+    let client = net
+        .join_with(Config {
+            accept_routes: true,
+            exit_node: Some(exit.parse().unwrap()),
+            ..net.config("client")
+        })
+        .await;
+    let mut raw = RawPeer::join(&net, "raw", &[]);
+    for name in ["open", "shielded"] {
+        sees_peer(&client, |p| p.display_name.starts_with(name)).await;
+    }
+    for name in ["open", "client", "raw"] {
+        sees_peer(&shielded, |p| p.display_name.starts_with(name)).await;
+    }
+
+    let (lan, wan) = ("192.0.2.2", "198.51.100.2");
+    for device in [&client, &shielded] {
+        tcp_works(device, lan, lan).await;
+        udp_works(device, lan, lan).await;
+        device.ping(lan.parse().unwrap(), FAST).await.unwrap();
+    }
+    // The client and the router have a working tunnel, so only the filter can stop what follows.
+    let (mut near, mut far) = connect(&shielded, &client, 80).await;
+    round_trip(&mut near, &mut far, b"opened by the router").await;
+    raw.talk_to("shielded").await;
+    let raw_ip = net.control.node("raw").ip();
+
+    // The second address is in no subnet route, so it is exit traffic.
+    sh("ip addr add 203.0.113.2/32 dev wan0");
+    for dst in [wan, "203.0.113.2"] {
+        let service = UdpSocket::bind((dst, 0)).await.unwrap();
+        let to = service.local_addr().unwrap();
+        let listener = TcpListener::bind(to).await.unwrap();
+        // The client's own stack gets no answer to a refused SYN.
+        let connection = async {
+            tokio::select! {
+                Ok(_) = client.tcp_connect(to) => "the client has",
+                _ = listener.accept() => "the service has",
+            }
+        };
+        let opened = timeout(Duration::from_secs(3), connection).await;
+        assert!(opened.is_err(), "{} a connection to {dst}", opened.unwrap());
+        // A peer that reads the packets itself sees who refused it, and why.
+        let from = raw.from(raw_ip.into());
+        raw.tcp(from, to, 1000, None, &[]);
+        let refusal = within("the refusal", async {
+            loop {
+                let packets = raw.receive().await;
+                let mut refusals = packets
+                    .iter()
+                    .filter_map(|p| TailscaleRejectedHeader::parse(p.as_ref()));
+                if let Some(refusal) = refusals.find(|r| (r.src, r.dst) == (from, to)) {
+                    break refusal;
+                }
+            }
+        })
+        .await;
+        assert_eq!(refusal.reason, RejectReason::SHIELDS_UP);
+        let socket = udp_socket(&client, to.ip()).await;
+        socket.send_to(to, b"in").await.unwrap();
+        let arrived = timeout(Duration::from_secs(1), service.recv_from(&mut [0; 16])).await;
+        assert!(arrived.is_err(), "a datagram to {dst}");
+        let ping = client.ping(to.ip(), Duration::from_secs(1)).await;
+        assert!(ping.is_err(), "a ping to {dst}");
+    }
+    round_trip(&mut near, &mut far, b"still open").await;
+    for device in [open, shielded, client] {
+        assert!(device.shutdown(None).await);
+    }
 }

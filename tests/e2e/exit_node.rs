@@ -107,7 +107,7 @@ impl<'a> RawPeer<'a> {
     }
 
     /// The next packets from the node.
-    async fn receive(&mut self) -> Vec<PacketMut> {
+    pub async fn receive(&mut self) -> Vec<PacketMut> {
         let sealed = self.from_node.recv().await.unwrap();
         let result = self.tunnel.recv([PacketMut::from(sealed)]);
         self.transmit(result.to_peers.into_values().flatten());

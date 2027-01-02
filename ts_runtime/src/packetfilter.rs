@@ -19,10 +19,6 @@ pub struct PacketfilterUpdater {
         ts_packetfilter::HashbrownFilter,
         ts_bart_packetfilter::BartFilter,
     >,
-    /// This node's own host addresses (tailnet IPv4/IPv6 + MagicDNS + VIP-service addresses), from
-    /// the latest netmap self node — the destinations shields-up ([`Env::block_incoming`]) denies.
-    /// Empty until the first netmap carrying a self node.
-    self_addrs: Vec<std::net::IpAddr>,
     /// Sender for the latest retained cap-grants. The control runner publishes the compiled filter
     /// on the bus (no replay), but `Runtime::whois` needs the *current* grants on demand, so they
     /// ride a `watch` cell whose receiver `Runtime` holds — mirroring `active_exit_rx`/`state_rx`.
@@ -178,7 +174,6 @@ impl kameo::Actor for PacketfilterUpdater {
         Ok(Self {
             env,
             pf_state: Default::default(),
-            self_addrs: Vec::new(),
             cap_grants_tx,
             retained_cap_grants: Default::default(),
             live_filter_tx,
@@ -194,28 +189,35 @@ impl kameo::Actor for PacketfilterUpdater {
 }
 
 impl PacketfilterUpdater {
-    /// The filter to hand the dataplane: the live control-derived one, unless control has been
-    /// caught granting an unlocked peer network access, in which case none of it is installed.
+    /// The filter to hand the dataplane: the live control-derived one, unless shields are up
+    /// ([`Env::block_incoming`]) or control has been caught granting an unlocked peer network access.
+    /// In these two cases none of it is installed.
     fn published_filter(&self) -> PacketFilterState {
-        if self.unlocked_nodes_permitted {
+        PacketFilterState(if self.env.block_incoming {
+            // Go puts a filter without rules in the place of control's (`NewShieldsUpFilter`, v1.106.8
+            // `ipn/ipnlocal/local.go:3729`): what the node routes is closed like the node itself. It
+            // is not the same as the deny-all below, as it tells a refused peer why.
+            Arc::new(ts_packetfilter::ShieldsUpFilter {
+                inner: ts_packetfilter::DropAllFilter,
+                self_addrs: Vec::new(),
+            })
+        } else if self.unlocked_nodes_permitted {
             // Control handed us an ACL that grants network access to a peer outside tailnet lock's
             // coverage, so the whole filter is untrustworthy and none of it is installed. Deny-all,
             // not allow-all: Go replaces the match list with `nil` and builds the filter from that,
-            // which admits nothing. The shields-up wrapper still goes on when it is enabled, so a
-            // dropped packet is still reported to the peer as a shields-up drop rather than an ACL
-            // one.
-            self.wrap_for_publication(ts_packetfilter::HashbrownFilter::default())
+            // which admits nothing.
+            Arc::new(ts_packetfilter::HashbrownFilter::default())
         } else if self.src_caps.is_empty() {
             // No source address holds a capability the filter names, so every `cap:` source is
             // already unmatchable: publish the filter bare and keep the per-packet lookup off the
             // path entirely.
-            self.wrap_for_publication(self.pf_state.clone())
+            Arc::new(self.pf_state.clone())
         } else {
-            self.wrap_for_publication(ts_packetfilter::NodeCapsFilter::new(
+            Arc::new(ts_packetfilter::NodeCapsFilter::new(
                 self.pf_state.clone(),
                 Arc::clone(&self.src_caps),
             ))
-        }
+        })
     }
 
     /// The cap-grants to publish to WhoIs and the peerAPI handler gates. In Go a peer's
@@ -232,25 +234,6 @@ impl PacketfilterUpdater {
             CapGrants::default()
         } else {
             self.retained_cap_grants.clone()
-        }
-    }
-
-    /// Apply shields-up to whichever filter is being published, when [`Env::block_incoming`] is
-    /// set: inbound packets destined to one of this node's own addresses are dropped (refuse
-    /// inbound peer connections terminating on us), while forwarded transit and replies handled by
-    /// the underlying ACL pass through. A no-op wrapper when shields-up is off, so the non-shielded
-    /// path is byte-for-byte the prior behavior.
-    fn wrap_for_publication(
-        &self,
-        inner: impl ts_packetfilter::Filter + Send + Sync + 'static,
-    ) -> PacketFilterState {
-        if self.env.block_incoming {
-            PacketFilterState(Arc::new(ts_packetfilter::ShieldsUpFilter {
-                inner,
-                self_addrs: self.self_addrs.clone(),
-            }))
-        } else {
-            PacketFilterState(Arc::new(inner))
         }
     }
 
@@ -472,20 +455,6 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         state_update: Arc<ts_control::StateUpdate>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        // Track this node's own addresses (for the shields-up deny set) whenever the netmap carries a
-        // self node — independent of the packet-filter ruleset, which may update on a different
-        // response. The published filter holds a copy of them, so a change publishes it again below:
-        // the node takes a new address at once, and Go drops every inbound connection with shields
-        // up, whatever address it is for.
-        let mut self_addrs_changed = false;
-        if self.env.block_incoming
-            && let Some(self_node) = state_update.node.as_ref()
-        {
-            let addrs = self_node_addresses(self_node);
-            self_addrs_changed = addrs != self.self_addrs;
-            self.self_addrs = addrs;
-        }
-
         // Retain the cap-grants for flow-scoped WhoIs and the peerAPI gates. They ride the same
         // response as the compiled filter (`Some` exactly when `packetfilter` is `Some`). They are
         // published below, once this response's filter verdict is known.
@@ -517,7 +486,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         }
         let caps_changed = (caps_dirty || filter_changed) && self.rebuild_src_caps();
 
-        if !filter_changed && !peers_changed && !caps_changed && !self_addrs_changed {
+        if !filter_changed && !peers_changed && !caps_changed {
             if grants_changed {
                 self.cap_grants_tx.send_replace(self.effective_cap_grants());
             }
@@ -539,11 +508,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             self.cap_grants_tx.send_replace(self.effective_cap_grants());
         }
 
-        // Republish on an update of only the capabilities or our own addresses only once a filter has
-        // already been compiled, so `live_filter_tx` stays `None` until control sends a packet
-        // filter.
-        let republish =
-            (caps_changed || self_addrs_changed) && self.live_filter_tx.borrow().is_some();
+        // Republish on an update of only the capabilities only once a filter has already been
+        // compiled, so `live_filter_tx` stays `None` until control sends a packet filter.
+        let republish = caps_changed && self.live_filter_tx.borrow().is_some();
         if !filter_changed && !verdict_changed && !republish {
             return;
         }
@@ -560,32 +527,6 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             tracing::error!(error = %e, "publishing packet filter state");
         }
     }
-}
-
-/// This node's own host addresses for the shields-up deny set: both tailnet addresses, both
-/// MagicDNS service addresses, and the VIP-service addresses control assigned.
-///
-/// The IPv6 ones are in the set whatever `Config::enable_ipv6` says. That flag does not decide what
-/// the host can receive: in TUN mode the packet goes to the kernel, not to our netstack. Go drops
-/// every inbound connection with shields up, of either family (v1.106.0
-/// `wgengine/filter/filter.go:208-216`).
-fn self_node_addresses(self_node: &ts_control::Node) -> Vec<std::net::IpAddr> {
-    let own = &self_node.tailnet_address;
-    let mut addrs: Vec<std::net::IpAddr> = Vec::new();
-    for addr in [own.ipv4.addr().into(), own.ipv6.addr().into()]
-        .into_iter()
-        .chain([
-            core::net::Ipv4Addr::new(100, 100, 100, 100).into(),
-            core::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53).into(),
-        ])
-        .chain(self_node.service_addresses())
-    {
-        let addr: std::net::IpAddr = addr;
-        if !addr.is_unspecified() && !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
-    }
-    addrs
 }
 
 #[cfg(test)]
@@ -1258,105 +1199,72 @@ mod node_cap_tests {
         }
     }
 
-    /// With shields up, a new inbound connection to the node's own IPv6 address is refused like one
-    /// to its IPv4 address, with `enable_ipv6` off: in TUN mode the host's kernel would answer it.
+    /// With shields up, no peer opens anything: not to the node, and not through it to a subnet that it
+    /// routes or to the internet, also before the first map that names the node. Without them, the
+    /// rules decide.
     #[tokio::test]
-    async fn shields_up_covers_the_nodes_ipv6_address() {
-        use ts_packetfilter::FilterExt as _;
+    async fn shields_up_refuses_every_destination() {
+        use ts_packetfilter::IpProto;
 
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut cfg = forwarder_cfg();
-        cfg.block_incoming = true;
-        assert!(!cfg.enable_ipv6);
-        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
-        let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
-        let (filter_tx, filter_rx) = watch::channel(None);
-        let (health_tx, _health_rx) = watch::channel(None);
-        let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
-
-        let any = ts_packetfilter::Rule {
-            src: ts_packetfilter::SrcMatch {
-                pfxs: vec![
-                    "100.64.0.0/10".parse().unwrap(),
-                    "fd7a::/16".parse().unwrap(),
-                ],
-                caps: vec![],
-            },
-            protos: vec![ts_packetfilter::IpProto::TCP],
-            dst: vec![ts_packetfilter::DstMatch {
-                ports: 0..=65535,
-                ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
-            }],
-        };
-        let node = |v4: &str, v6: &str, vips: &[&str]| {
-            let mut node = node_with_caps(1, v4, &[], false);
-            node.tailnet_address.ipv4 = v4.parse().unwrap();
-            node.tailnet_address.ipv6 = v6.parse().unwrap();
-            let vips = vips.iter().map(|ip| ip.parse().unwrap()).collect();
-            node.service_vips.insert("svc:web".to_owned(), vips);
-            node
-        };
-        let mut update = base_update();
-        update.node = Some(node("100.64.0.1/32", "fd7a::1/128", &["fd7a::50"]));
-        update.packetfilter = Some((Some(vec![any]), Default::default()));
-        updater.ask(Arc::new(update)).await.unwrap();
-
-        let allowed = |src: &str, dst: &str| {
-            let filter = filter_rx.borrow().clone().expect("a filter is published");
-            filter.0.can_access(
-                &ts_packetfilter::PacketInfo {
-                    src: src.parse().unwrap(),
-                    dst: dst.parse().unwrap(),
-                    ip_proto: ts_packetfilter::IpProto::TCP,
-                    port: 22,
-                    l4: ts_packetfilter::L4Header::Unknown,
-                },
-                core::iter::empty(),
-            )
-        };
-        assert!(!allowed("100.64.0.2", "100.64.0.1"));
-        assert!(!allowed("fd7a::2", "fd7a::1"), "own IPv6 address");
-        assert!(!allowed("fd7a::2", "fd7a:115c:a1e0::53"), "MagicDNS");
-        assert!(!allowed("fd7a::2", "fd7a::50"), "a service of ours");
-        assert!(allowed("fd7a::2", "2001:db8::1"), "transit is not ours");
-
-        // New addresses in a map that brings no packet filter.
-        let mut open = Vec::new();
-        for (v4, v6, vips, new) in [
-            (
-                "100.64.0.9/32",
-                "fd7a::1/128",
-                &["fd7a::50"][..],
-                "100.64.0.9",
-            ),
-            ("100.64.0.9/32", "fd7a::9/128", &["fd7a::50"], "fd7a::9"),
-            (
-                "100.64.0.9/32",
-                "fd7a::9/128",
-                &["fd7a::50", "100.64.0.60"],
-                "100.64.0.60",
-            ),
-            (
-                "100.64.0.9/32",
-                "fd7a::9/128",
-                &["fd7a::50", "fd7a::60"],
-                "fd7a::60",
-            ),
-        ] {
-            let src = if new.contains(':') {
-                "fd7a::2"
-            } else {
-                "100.64.0.2"
+        for shields_up in [false, true] {
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let cfg = crate::env::ForwarderConfig {
+                block_incoming: shields_up,
+                ..forwarder_cfg()
             };
-            assert!(allowed(src, new), "{new} is not ours yet");
-            let mut update = base_update();
-            update.node = Some(node(v4, v6, vips));
-            updater.ask(Arc::new(update)).await.unwrap();
-            if allowed(src, new) {
-                open.push(new);
+            let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
+            let (filter_tx, filter_rx) = watch::channel(None);
+            let (grants_tx, health_tx) = (watch::Sender::default(), watch::Sender::new(None));
+            let updater = PacketfilterUpdater::spawn((env, grants_tx, filter_tx, health_tx));
+
+            let any = ts_packetfilter::Rule {
+                src: ts_packetfilter::SrcMatch {
+                    pfxs: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                    caps: vec![],
+                },
+                protos: vec![IpProto::TCP, IpProto::UDP, IpProto::ICMP, IpProto::ICMPV6],
+                dst: vec![ts_packetfilter::DstMatch {
+                    ports: 0..=65535,
+                    ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                }],
+            };
+            let mut rules = base_update();
+            rules.packetfilter = Some((Some(vec![any]), Default::default()));
+            let mut named = base_update();
+            named.node = Some(node_with_caps(1, "100.64.0.1/32", &[], false));
+
+            for update in [rules, named] {
+                updater.ask(Arc::new(update)).await.unwrap();
+                let filter = filter_rx.borrow().clone().expect("a filter is published");
+                assert_eq!(filter.0.shields_up(), shields_up);
+                for (src, icmp, dsts) in [
+                    (
+                        "100.64.0.2",
+                        IpProto::ICMP,
+                        ["100.64.0.1", "100.100.100.100", "10.0.0.5", "203.0.113.1"],
+                    ),
+                    (
+                        "fd7a::2",
+                        IpProto::ICMPV6,
+                        ["fd7a::1", "fd7a:115c:a1e0::53", "fd00:77::5", "2001:db8::1"],
+                    ),
+                ] {
+                    for dst in dsts {
+                        for ip_proto in [IpProto::TCP, IpProto::UDP, icmp] {
+                            let packet = ts_packetfilter::PacketInfo {
+                                src: src.parse().unwrap(),
+                                dst: dst.parse().unwrap(),
+                                ip_proto,
+                                port: 22,
+                                l4: ts_packetfilter::L4Header::Unknown,
+                            };
+                            let allowed = filter.0.can_access(&packet, core::iter::empty());
+                            assert_eq!(allowed, !shields_up, "{ip_proto:?} to {dst}");
+                        }
+                    }
+                }
             }
         }
-        assert!(open.is_empty(), "ours now, and still open: {open:?}");
     }
 
     fn cap_tcp_rule(cap: &str) -> ts_packetfilter::Rule {
