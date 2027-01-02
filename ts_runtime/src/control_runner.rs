@@ -638,6 +638,33 @@ impl ControlRunner {
             .await;
     }
 
+    /// If the last map brings the node to `Running`, show that once the netstack has its addresses. Go has
+    /// the same order: the lock's sync, the netstack's addresses and then the state
+    /// (v1.106.8 `ipn/ipnlocal/local.go:2117`, `:2148` with `:7862`, `:2254`). A map that is held for
+    /// that sync calls this again when it goes out. The runner does not wait here: an actor that the bus
+    /// waits for may ask it something.
+    async fn release_running_when_addressed(&self, runner: &ActorRef<Self>) {
+        let Some(hold) = self.backend.running_hold() else {
+            return;
+        };
+        if !self.map_hold.held.is_empty() {
+            return;
+        }
+        let (applied, done) = tokio::sync::oneshot::channel();
+        let applied = crate::netstack_actor::AddressesApplied(Arc::new(applied));
+        if let Err(e) = self.params.env.publish(applied).await {
+            tracing::error!(error = %e, "asking for the netstack's addresses");
+        }
+        let runner = runner.downgrade();
+        self.spawn_until_shutdown(async move {
+            // It ends with an error when the last copy of the sender is gone.
+            drop(done.await);
+            if let Some(runner) = runner.upgrade() {
+                drop(runner.tell(ReleaseRunning(hold)).await);
+            }
+        });
+    }
+
     /// Stop the running authority task and join it before this runner hands the profile on (a
     /// logout): nothing of it writes the chain afterwards, and a chain it committed before it
     /// stopped is enforced ([`TkaAuthority::finish`], design F2a-3). The maps held for it are the
@@ -668,6 +695,7 @@ impl ControlRunner {
     ) {
         let config = &self.params.config;
         let keys = self.handoff.keys().clone();
+        let runner = self_ref.clone();
         self.map_hold.blocked = self.backend.blocked();
         let current = self.authority.ends_task(generation);
         let enforced = self
@@ -682,6 +710,7 @@ impl ControlRunner {
                 |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
             )
             .await;
+        self.release_running_when_addressed(&runner).await;
         // The result of a task that a logout ended says nothing: the logout cleared the warnings.
         // Go drops it with its map (`ipn/ipnlocal/local.go:2111-2115`).
         if current {
@@ -3677,6 +3706,7 @@ impl ControlRunner {
         if let Some(node) = msg.node.as_ref() {
             let was_blocked = self.backend.blocked();
             let now = local_now();
+            self.backend.hold_running();
             self.backend.on_self_node(
                 node.key_expired_at_unix(now.timestamp())
                     .then_some(node.node_key),
@@ -3754,6 +3784,7 @@ impl ControlRunner {
         // the bus is not installing it.
         self.maybe_sync_tka(lock, msg, install, self_key, ctx.actor_ref().clone())
             .await;
+        self.release_running_when_addressed(ctx.actor_ref()).await;
         self.update_tka_health();
         self.maybe_auto_login();
     }
@@ -4176,6 +4207,17 @@ impl Message<TkaSynced> for ControlRunner {
     async fn handle(&mut self, msg: TkaSynced, ctx: &mut Context<Self, Self::Reply>) {
         self.apply_tka_synced(msg.result, msg.generation, ctx.actor_ref().clone())
             .await;
+    }
+}
+
+/// The netstack has the addresses of the map that started this hold ([`Backend::hold_running`]).
+struct ReleaseRunning(u64);
+
+impl Message<ReleaseRunning> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: ReleaseRunning, _: &mut Context<Self, Self::Reply>) {
+        self.backend.release_running(msg.0);
     }
 }
 
@@ -7877,6 +7919,16 @@ mod first_sync_hold_tests {
     /// for the first sync go out as one update, the newer map's.
     #[tokio::test]
     async fn a_failed_first_sync_admits_the_held_maps_and_the_next_map_waits_for_the_retry() {
+        first_sync_ends_with(unreachable()).await;
+    }
+
+    /// A panic before a chain was verified is no different from control not answering.
+    #[tokio::test]
+    async fn a_first_sync_that_panics_ends_like_one_that_control_does_not_answer() {
+        first_sync_ends_with(Err(TkaSyncDriverError::Panicked)).await;
+    }
+
+    async fn first_sync_ends_with(failure: SyncResult) {
         let mut rt = Harness::start().await;
         let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
         let (chain, signer) = lock(1);
@@ -7898,7 +7950,7 @@ mod first_sync_hold_tests {
                 map(&on, peers()),
                 None,
                 None,
-                starter(&tx, gate, unreachable()),
+                starter(&tx, gate, failure),
             )
             .await;
         rt.hold
@@ -9464,7 +9516,7 @@ pub(crate) mod status_handoff_tests {
     async fn only_a_current_removal_changes_state_and_an_unchanged_self_recovers() {
         use crate::DeviceState;
         let stack = Stack::start().await;
-        let (runner, state) = runner(&stack).await;
+        let (runner, mut state) = runner(&stack).await;
         let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(
             "self",
             stack.startup.to_bytes(),
@@ -9472,6 +9524,7 @@ pub(crate) mod status_handoff_tests {
         ));
         let map = map_status(None, &node);
         runner.ask(map.clone()).await.unwrap();
+        running(&mut state).await;
         let mut failure = Status {
             epoch: Epoch::initial().next(),
             err: Some(ts_control::StatusError::NodeRemoved),
@@ -9488,7 +9541,101 @@ pub(crate) mod status_handoff_tests {
         runner.ask(failure).await.unwrap();
         assert_eq!(*state.borrow(), DeviceState::NodeRemoved);
         runner.ask(map).await.unwrap();
-        assert_eq!(*state.borrow(), DeviceState::Running);
+        running(&mut state).await;
+    }
+
+    async fn running(state: &mut watch::Receiver<crate::DeviceState>) {
+        let running = state.wait_for(|s| *s == crate::DeviceState::Running);
+        drop(
+            tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .expect("the node runs")
+                .unwrap(),
+        );
+    }
+
+    /// Takes the place of the netstack and hands each message on, so the test says when it has the
+    /// addresses.
+    struct Netstack(tokio::sync::mpsc::UnboundedSender<Arc<tokio::sync::oneshot::Sender<()>>>);
+
+    impl kameo::Actor for Netstack {
+        type Args = Self;
+        type Error = crate::Error;
+        async fn on_start(this: Self, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(this)
+        }
+    }
+
+    impl Message<crate::netstack_actor::AddressesApplied> for Netstack {
+        type Reply = ();
+        async fn handle(
+            &mut self,
+            msg: crate::netstack_actor::AddressesApplied,
+            _: &mut Context<Self, Self::Reply>,
+        ) {
+            self.0.send(msg.0).unwrap();
+        }
+    }
+
+    /// The next question for the netstack's addresses.
+    async fn asked<T>(pending: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), pending.recv())
+            .await
+            .expect("the runner asks for the addresses")
+            .unwrap()
+    }
+
+    /// A program that sees `Running` may dial at once, so the netstack has the addresses first. That
+    /// also holds when the node comes back, and the addresses of an older map do not count.
+    #[tokio::test]
+    async fn running_waits_for_the_addresses_of_its_map() {
+        use crate::DeviceState;
+        let stack = Stack::start().await;
+        let (tx, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let netstack = Netstack::spawn(Netstack(tx));
+        stack
+            .env
+            .subscribe::<crate::netstack_actor::AddressesApplied>(&netstack)
+            .await
+            .unwrap();
+        let (runner, mut state) = runner(&stack).await;
+        let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(
+            "self",
+            stack.startup.to_bytes(),
+            Vec::new(),
+        ));
+        let map = map_status(None, &node);
+        let removal = Status {
+            err: Some(ts_control::StatusError::NodeRemoved),
+            in_map_poll: false,
+            map: None,
+            ..map.clone()
+        };
+        let settled = Duration::from_millis(100);
+
+        runner.ask(map.clone()).await.unwrap();
+        let first = asked(&mut pending).await;
+        tokio::time::sleep(settled).await;
+        assert_eq!(*state.borrow(), DeviceState::Connecting);
+        drop(first);
+        running(&mut state).await;
+
+        // A map for a node that runs asks for nothing.
+        runner.ask(map.clone()).await.unwrap();
+        tokio::time::sleep(settled).await;
+        assert!(pending.try_recv().is_err());
+
+        runner.ask(removal.clone()).await.unwrap();
+        runner.ask(map.clone()).await.unwrap();
+        let old = asked(&mut pending).await;
+        runner.ask(removal).await.unwrap();
+        runner.ask(map).await.unwrap();
+        let new = asked(&mut pending).await;
+        drop(old);
+        tokio::time::sleep(settled).await;
+        assert_eq!(*state.borrow(), DeviceState::NodeRemoved);
+        drop(new);
+        running(&mut state).await;
     }
 
     /// A logout during the first registration expires the node key at control, as Go `Logout` calls

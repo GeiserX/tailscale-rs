@@ -51,8 +51,9 @@
 //! **Do not "simplify" by removing enforcement to match an outdated "observe-only" reading** — that
 //! would silently downgrade a working, fail-closed security control to verify-only.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::SystemTime};
 
+use futures::FutureExt as _;
 use ts_control::{
     TkaBootstrapResponse, TkaSyncError, TkaSyncOfferRequest, TkaSyncOfferResponse,
     TkaSyncSendRequest, TkaSyncSendResponse, tka_bootstrap, tka_sync_offer, tka_sync_send,
@@ -241,6 +242,9 @@ pub(crate) enum TkaSyncDriverError {
     /// `tkaBootstrapFromGenesisLocked`, `ipn/ipnlocal/tailnet-lock.go:546-557`).
     #[error("TKA with stateID of {0:?} is disallowed on this node")]
     DisallowedStateId(String),
+    /// The sync panicked. It counts as a failed sync, so the maps that wait for it go out.
+    #[error("the TKA sync panicked")]
+    Panicked,
 }
 
 /// Decode a base64-of-CBOR AUM batch (the wire form of `MissingAUMs`) into domain [`Aum`]s.
@@ -395,7 +399,12 @@ async fn sync_tka_with_at(
     let Some(genesis) = bootstrap_at(control, disallowed_state_ids, now).await? else {
         return Ok(None);
     };
-    match advance_at(control, node_key, genesis.clone(), now).await {
+    // A panic is one more way to fail here: the verified genesis chain still filters the map.
+    let advanced = AssertUnwindSafe(advance_at(control, node_key, genesis.clone(), now))
+        .catch_unwind()
+        .await
+        .unwrap_or(Err(TkaSyncDriverError::Panicked));
+    match advanced {
         Ok(synced) => Ok(Some(synced)),
         Err(e) => {
             tracing::warn!(
@@ -1593,6 +1602,20 @@ mod first_sync_tests {
                 .node_key_authorized(&signed, &forged)
                 .is_err()
         );
+    }
+
+    /// A panic after the bootstrap leaves the same chain in force as an offer that fails, so a peer
+    /// without a valid signature gets no more access.
+    #[tokio::test]
+    async fn a_panic_after_the_bootstrap_keeps_the_genesis_chain() {
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        let genesis = signed_genesis(&signer);
+        let control = StubControl::offer_answers_after(&genesis, || {
+            panic!("a panic in the sync, on purpose")
+        });
+        let synced = sync_tka_with(&control, node_key(), &[], None).await;
+        let synced = synced.unwrap().expect("the genesis chain");
+        assert_genesis_chain(&synced, &genesis, &signer);
     }
 
     /// The bootstrap verifies and the offer round trip fails: the genesis chain is returned, so the
