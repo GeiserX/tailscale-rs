@@ -368,12 +368,11 @@ pub struct Config {
     #[serde(default)]
     pub forward_exit_egress: bool,
 
-    /// Shields-up (Go `ipn` prefs `ShieldsUp`): when `true`, refuse all **inbound** connections from
-    /// peers that terminate on this node — the packet filter drops inbound packets aimed at this
-    /// node's own addresses. Replies to connections this node itself initiated, and forwarded
-    /// subnet/exit transit, are unaffected (the deny is scoped to self-destined packets; see
-    /// `ts_packetfilter::ShieldsUpFilter`), which the runtime's packet-filter updater does. Control
-    /// learns of it as `Hostinfo.ShieldsUp`. Defaults to `false`.
+    /// Shields-up (Go `ipn` prefs `ShieldsUp`): when `true`, refuse every new connection of a peer, to
+    /// this node and through it: also to the subnets that it advertises, and to the internet if it is
+    /// an exit node. Replies to what this node opened still arrive. The runtime's packet-filter updater
+    /// does this (`ts_packetfilter::ShieldsUpFilter`). Control learns of it as `Hostinfo.ShieldsUp`.
+    /// Defaults to `false`.
     #[serde(default)]
     pub block_incoming: bool,
 

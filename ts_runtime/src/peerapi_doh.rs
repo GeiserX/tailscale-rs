@@ -1946,11 +1946,25 @@ mod tests {
         watch::Sender<Option<crate::packetfilter::PacketFilterState>>,
         crate::env::Env,
     ) {
+        updater_with_shields(false)
+    }
+
+    fn updater_with_shields(
+        block_incoming: bool,
+    ) -> (
+        kameo::actor::ActorRef<crate::packetfilter::PacketfilterUpdater>,
+        crate::packetfilter::LiveFilterRx,
+        watch::Sender<Option<crate::packetfilter::PacketFilterState>>,
+        crate::env::Env,
+    ) {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         // The shutdown sender is dropped here on purpose: nothing in these tests reads it, and the
         // `Env` only ever borrows the receiver.
-        let env =
-            crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, forwarder_cfg());
+        let cfg = crate::env::ForwarderConfig {
+            block_incoming,
+            ..forwarder_cfg()
+        };
+        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
         let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
         let (filter_tx, filter_rx) = watch::channel(None);
         let updater = crate::packetfilter::PacketfilterUpdater::spawn((
@@ -1971,6 +1985,18 @@ mod tests {
     ) -> bool {
         let filter = filter_rx.borrow().clone();
         dns_source_allowed(view, filter.as_ref().map(|f| &*f.0), src.parse().unwrap())
+    }
+
+    /// An exit node with shields up answers no DNS question of a peer.
+    #[tokio::test]
+    async fn shields_up_refuses_the_dns_of_an_exit_node() {
+        for shields_up in [false, true] {
+            let (updater, filter_rx, ..) = updater_with_shields(shields_up);
+            let rules = vec![tcp_rule("100.64.0.1/32", "0.0.0.0/0", 0..=u16::MAX)];
+            updater.ask(netmap_with(rules)).await.unwrap();
+            let answered = gate_says_yes(&view_with_peer(), &filter_rx, "100.64.0.1");
+            assert_eq!(answered, !shields_up);
+        }
     }
 
     /// A filter compiled before the gate existed still reaches it. The peerAPI server task is

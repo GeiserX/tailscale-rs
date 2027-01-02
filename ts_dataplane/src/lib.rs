@@ -2765,6 +2765,7 @@ mod tests {
 
     mod jailed;
     mod peerapi_only;
+    mod shields_up;
 
     /// Records `(path, bytes)` for each capture-hook invocation in a test.
     type CaptureLog = Arc<Mutex<Vec<(CapturePath, Vec<u8>)>>>;

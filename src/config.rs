@@ -188,10 +188,10 @@ pub struct Config {
     /// cloud VPS). Subnet routes are dialed identically regardless of this flag.
     pub forward_exit_egress: bool,
 
-    /// Shields-up (Go `tailscale set --shields-up` / `ipn` `ShieldsUp`): when `true`, refuse all
-    /// **inbound** connections from peers that terminate on this node. The packet filter drops
-    /// inbound packets destined to this node's own addresses; forwarded subnet/exit transit and
-    /// replies to connections this node itself initiated are unaffected. Defaults to `false`.
+    /// Shields-up (Go `tailscale set --shields-up` / `ipn` `ShieldsUp`): when `true`, refuse every new
+    /// connection of a peer, to this node and through it. Peers then reach no subnet of
+    /// [`advertise_routes`](Config::advertise_routes) by way of this node, and cannot use it as an exit
+    /// node or for its DNS. Replies to what this node opened still arrive. Defaults to `false`.
     pub block_incoming: bool,
 
     /// Optional upstream proxy that exit-node egress is routed through, so the node egresses via

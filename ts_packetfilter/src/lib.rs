@@ -179,45 +179,26 @@ impl Filter for DropAllFilter {
     }
 }
 
-/// A [`Filter`] wrapper that enforces **shields-up** (Go `ipn` `ShieldsUp` / `block_incoming`): drop
-/// every inbound packet destined to **one of this node's own addresses**, while delegating all other
-/// packets to the wrapped `inner` filter.
+/// The **shields-up** filter (`block_incoming`, Go `filter.NewShieldsUpFilter`,
+/// `wgengine/filter/filter.go:208-216`): it refuses every packet that it is asked about, whatever its
+/// destination. So no peer opens a connection to this node, to a subnet that the node routes, or to
+/// the internet through it.
 ///
-/// Scoping the deny to `self_addrs` (rather than dropping everything) is deliberate, because this
-/// filter itself is **stateless** — it holds no flow table, so on its own it could not tell a new
-/// inbound TCP connection from a reply to one we initiated. Dropping only packets aimed at our own
-/// host addresses means:
-/// - new inbound connections *terminating on this node* are refused (the shields-up intent), but
-/// - **forwarded transit** (subnet-route / exit-node traffic, whose `dst` is some other route, never
-///   a self address) is unaffected, and
-/// - reply admission for our own outbound flows is decided before this filter is ever consulted:
-///   `ts_dataplane` admits a TCP segment that is not a SYN, an ICMP echo response or ICMP error, and
-///   a UDP/SCTP datagram matching a tracked outbound flow, all ahead of the rule match — which is
-///   exactly where Go's `runIn4`/`runIn6` apply the same three accepts. Shields-up blocks inbound
-///   *connections*, not the answers to ours — same as upstream, whose shields-up filter is likewise
-///   a ruleset behind those carve-outs rather than in front of them.
-///
-/// This is the honest stateless-filter approximation of Go's stateful ShieldsUp: it blocks inbound
-/// *to self* and leaves everything else to the real filter. Mirrors `DropAllFilter`'s "deny by
-/// returning `None`" pattern, scoped by destination.
+/// Answers to what this node opened never get here. `ts_dataplane` lets them in first, as Go's
+/// `runIn4`/`runIn6` do: a TCP segment that is not a SYN, an ICMP echo response or error, and a
+/// datagram of a flow that the node started.
 #[derive(Debug, Clone)]
 pub struct ShieldsUpFilter<F> {
-    /// The underlying (control-derived) filter consulted for any packet not denied by shields-up.
+    /// The filter that shields up takes the place of. It is never asked.
     pub inner: F,
-    /// This node's own addresses; an inbound packet whose `dst` is in this set is dropped.
+    /// Not used: the destination does not matter.
     pub self_addrs: alloc::vec::Vec<IpAddr>,
 }
 
 impl<F: Filter> Filter for ShieldsUpFilter<F> {
-    fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
-        if self.self_addrs.contains(&info.dst) {
-            tracing::trace!(
-                ?info,
-                "shields-up: dropping inbound packet to a self address"
-            );
-            return None;
-        }
-        self.inner.match_for(info, caps)
+    fn match_for(&self, info: &PacketInfo, _caps: CapIter) -> Option<&str> {
+        tracing::trace!(?info, "shields-up: drop");
+        None
     }
 
     /// Go `filter.Filter.ShieldsUp`. This *is* the shields-up filter, so a packet it denies was
@@ -419,8 +400,7 @@ mod reply_tests {
 mod shields_tests {
     use super::*;
 
-    /// A trivial inner filter that accepts everything — so the wrapper's deny is the only thing that
-    /// can drop a packet (isolates `ShieldsUpFilter`'s behavior from any ruleset).
+    /// An inner filter that accepts everything, so only the shields can refuse a packet.
     struct AllowAll;
     impl Filter for AllowAll {
         fn match_for(&self, _info: &PacketInfo, _caps: CapIter) -> Option<&str> {
@@ -438,49 +418,23 @@ mod shields_tests {
         }
     }
 
+    /// The node's own address, a subnet behind it and the internet, also when the filter knows no
+    /// address of the node.
     #[test]
-    fn shields_up_drops_inbound_to_self_address() {
-        let f = ShieldsUpFilter {
-            inner: AllowAll,
-            self_addrs: alloc::vec!["100.64.0.1".parse().unwrap()],
-        };
-        // Destined to our own address → dropped, even though the inner filter would allow it.
-        assert!(
-            f.match_for(&pkt("100.64.0.1"), &mut core::iter::empty())
-                .is_none()
-        );
+    fn shields_up_refuses_every_destination() {
+        for self_addrs in [alloc::vec!["100.64.0.1".parse().unwrap()], alloc::vec![]] {
+            let f = ShieldsUpFilter {
+                inner: AllowAll,
+                self_addrs,
+            };
+            for dst in ["100.64.0.1", "10.0.0.5", "203.0.113.1", "2001:db8::1"] {
+                let got = f.match_for(&pkt(dst), &mut core::iter::empty());
+                assert_eq!(got, None, "{dst}");
+            }
+        }
     }
 
-    #[test]
-    fn shields_up_passes_non_self_dst_to_inner() {
-        let f = ShieldsUpFilter {
-            inner: AllowAll,
-            self_addrs: alloc::vec!["100.64.0.1".parse().unwrap()],
-        };
-        // A forwarded/subnet dst (not one of our addresses) → delegated to the inner filter, which
-        // accepts. This is why shields-up doesn't break subnet/exit transit.
-        assert_eq!(
-            f.match_for(&pkt("10.0.0.5"), &mut core::iter::empty()),
-            Some("allow-all")
-        );
-    }
-
-    #[test]
-    fn shields_up_empty_self_addrs_is_transparent() {
-        // Before the first netmap (no self addresses known yet), the wrapper denies nothing — it is
-        // a pass-through to the inner filter, never a blanket drop.
-        let f = ShieldsUpFilter {
-            inner: AllowAll,
-            self_addrs: alloc::vec![],
-        };
-        assert_eq!(
-            f.match_for(&pkt("100.64.0.1"), &mut core::iter::empty()),
-            Some("allow-all")
-        );
-    }
-
-    /// Go `filter.Filter.ShieldsUp`: only the shields-up wrapper answers `true`, and it answers it
-    /// even before the first netmap has told it any self addresses. A caller that drops a packet
+    /// Go `filter.Filter.ShieldsUp`: only the shields-up wrapper answers `true`. A caller that drops a packet
     /// reads this to decide which reason a TSMP rejected-connection message carries, so a plain
     /// ruleset answering anything but `false` would mislabel every ACL deny as a shields-up deny.
     #[test]
