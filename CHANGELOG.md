@@ -86,6 +86,22 @@ Record breaking or significant changes here. All dates are UTC.
 * **netstack:** abort queued and half-open connections when closing a TCP listener ([f206078](https://github.com/GeiserX/tailscale-rs/commit/f206078a8ce3e6b40c90ae95152ebfa0324c3459))
 * **tun:** keep the warning about a bypassed exit node up to date ([7048d5b](https://github.com/GeiserX/tailscale-rs/commit/7048d5beb85a81a09c988a39edc4b5b24e4cadd4))
 
+<!-- changelog.d -->
+### Change details
+
+* **exit node:** The warning in the log about an exit node that cannot be used comes once, not with each network map.
+* **health:** In TUN mode, the warning `exit-node-bypassed` follows a new selection of the exit node at once, also if
+  the host refuses the routes at that moment.
+* **netstack:** Closing a TCP listener now resets (`RST`) queued and half-open connections that were
+  never accepted instead of gracefully closing them. Before, a peer whose handshake was still in
+  flight when the listener closed could hang with neither data nor EOF. Connections that were
+  already accepted before the listener closed stay open.
+* **state:** A running node that logs in again, and whose login an admin has to approve, now says so: its state is
+  `NeedsMachineAuth` until the approval. Before, it stayed `Running`.
+* **control:** A removed node no longer asks the control server for its network map without a pause while it waits for
+  a login. This was so in 0.77.2 with Headscale 0.29.
+<!-- /changelog.d -->
+
 ## [0.77.2](https://github.com/GeiserX/tailscale-rs/compare/v0.77.1...v0.77.2) (2027-01-02)
 
 
