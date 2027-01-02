@@ -3,7 +3,7 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
-## Next version
+## 0.77.2
 
 Your code does not have to change for this version. A node now does some things differently:
 
@@ -22,6 +22,8 @@ Your code does not have to change for this version. A node now does some things 
   ephemeral node keeps its routes and DNS settings while it logs in again by itself.
 - **The state is `NeedsMachineAuth` when an admin takes back the approval of a node that runs.** Before, it
   stayed `Running`.
+- **`AsyncControlClient::connect` in `geiserx_ts_control` does not log a removed node in again.** Its stream then
+  gets no more maps and does not say why. Use `start_registered` to see the removal.
 
 ## 0.77.1
 
