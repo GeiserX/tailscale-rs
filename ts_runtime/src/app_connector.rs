@@ -254,6 +254,9 @@ impl Configuration {
         };
         for raw in domains {
             let name = raw.strip_suffix('.').unwrap_or(&raw).to_ascii_lowercase();
+            if name.chars().any(char::is_control) {
+                continue;
+            }
             match name.strip_prefix("*.") {
                 Some("") => {}
                 Some(suffix) => config.wildcards.push(suffix.to_owned()),
@@ -533,7 +536,10 @@ impl AppConnector {
             for raw in ri.wildcards {
                 let norm = raw.strip_suffix('.').unwrap_or(&raw).to_ascii_lowercase();
                 let suffix = norm.strip_prefix("*.").unwrap_or(&norm);
-                if !suffix.is_empty() && !wildcards.iter().any(|w| w == suffix) {
+                if !suffix.is_empty()
+                    && !suffix.chars().any(char::is_control)
+                    && !wildcards.iter().any(|w| w == suffix)
+                {
                     wildcards.push(suffix.to_owned());
                 }
             }
@@ -554,7 +560,10 @@ impl AppConnector {
                     .strip_suffix('.')
                     .unwrap_or(&raw_name)
                     .to_ascii_lowercase();
-                if name.is_empty() {
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    if !name.is_empty() {
+                        state.refuse_disallowed("control_chars_in_name");
+                    }
                     continue;
                 }
                 if !state.config.wildcard_covers(&name) {
@@ -715,6 +724,10 @@ impl AppConnector {
                 let Some(name) = s.routed_domain(&owner, &cname_chain) else {
                     continue;
                 };
+                if name.chars().any(char::is_control) {
+                    s.refuse_disallowed("control_chars_in_name");
+                    continue;
+                }
                 if let Some(domain) = s.domains.get_mut(&name) {
                     domain.last_answer = now;
                 }
@@ -1229,6 +1242,53 @@ pub(crate) mod tests {
         // Seed round-trip preserves both IPv6 learned addresses and 4via6 admin routes.
         let seeded = AppConnector::from_initial_routes(Some(ac.route_info()));
         assert_eq!(seeded.routes(&[]), ac.routes(&[]));
+    }
+
+    #[test]
+    fn domain_names_with_control_characters_are_not_learned_or_seeded() {
+        let ac = connector(&["*.example.com"], &[]);
+        let before = ac.state().refused_disallowed;
+        let ctrl_name = "bad\x1b[31m.example.com";
+        let c1_name = "csi\u{009b}2j.example.com";
+        let nul_name = "nul\x00byte.example.com";
+        let good_name = "clean.example.com";
+        let resp = build_dns_response(
+            good_name,
+            &[
+                TestRr::A(ctrl_name, Ipv4Addr::new(192, 0, 2, 11)),
+                TestRr::A(c1_name, Ipv4Addr::new(192, 0, 2, 12)),
+                TestRr::A(nul_name, Ipv4Addr::new(192, 0, 2, 13)),
+                TestRr::A(good_name, Ipv4Addr::new(192, 0, 2, 14)),
+            ],
+        );
+        ac.learn(&resp);
+        assert_eq!(ac.routes(&[]), vec![net("192.0.2.14/32")]);
+        assert_eq!(ac.domain_routes().len(), 1);
+        assert!(ac.domain_routes().contains_key(good_name));
+        assert_eq!(ac.state().refused_disallowed - before, 3);
+
+        // Persisted seed with control chars is also rejected on load.
+        let initial = ts_control::AppConnectorRouteInfo {
+            control: vec![],
+            domains: BTreeMap::from([
+                (
+                    ctrl_name.to_owned(),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21))],
+                ),
+                (
+                    good_name.to_owned(),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 22))],
+                ),
+            ]),
+            wildcards: vec!["bad\x07.example".to_owned(), "*.good.example".to_owned()],
+        };
+        let seeded = AppConnector::from_initial_routes(Some(initial));
+        assert_eq!(seeded.routes(&[]), vec![net("192.0.2.22/32")]);
+        assert_eq!(
+            seeded.route_info().wildcards,
+            vec!["good.example".to_owned()]
+        );
+        assert_eq!(seeded.state().refused_disallowed, 1);
     }
 
     /// `*.apps.example` covers the names under `apps.example` and not that name itself
