@@ -68,6 +68,9 @@ pub struct RouteUpdater {
     /// The most recent peer state, cached so periodic recomputes can re-evaluate direct paths
     /// without waiting for a new control update.
     last_peer_state: Option<Arc<PeerState>>,
+    /// The exit node problem that the log has: the selector, the peer it matched, and whether that
+    /// peer advertises a default route. `None` while there is none.
+    exit_node_warned: Option<ExitNodeProblem>,
     /// The underlay tables we last published, so a periodic recompute that produces no change can
     /// skip republishing.
     last_underlay: UnderlayTables,
@@ -78,6 +81,12 @@ pub struct RouteUpdater {
     /// than re-resolving. `None` whenever no exit node is configured or the selector matches no peer.
     active_exit_tx: watch::Sender<Option<ts_control::StableNodeId>>,
 }
+
+type ExitNodeProblem = (
+    Option<ts_control::ExitNodeSelector>,
+    Option<ts_control::StableNodeId>,
+    bool,
+);
 
 /// Self-message asking the route updater to recompute routes from cached state.
 #[derive(Clone)]
@@ -137,6 +146,7 @@ impl kameo::Actor for RouteUpdater {
             forwarder_overlay_transport: forwarder_transport,
             env,
             last_peer_state: None,
+            exit_node_warned: None,
             last_underlay: UnderlayTables::default(),
             active_exit_tx,
         })
@@ -426,7 +436,16 @@ impl RouteUpdater {
             }
         }
 
-        if !exit_node_satisfied {
+        let problem = (!exit_node_satisfied).then(|| {
+            (
+                exit_node_selector.clone(),
+                exit_node_id.clone(),
+                resolved_exit_advertises_default,
+            )
+        });
+        let new_problem = self.exit_node_warned != problem;
+        self.exit_node_warned = problem;
+        if !exit_node_satisfied && new_problem {
             // An exit node is configured but installed no default route. Egress is fail-closed
             // (internet-bound traffic dropped), not leaked — surface it so the operator can spot
             // the cause. Distinguish the three cases:
@@ -1595,6 +1614,55 @@ mod tests {
         .await
         .expect("the new selection is resolved")
         .unwrap();
+    }
+
+    /// Counts the warnings of this module while it is the thread's default subscriber.
+    #[derive(Clone, Default)]
+    struct WarningCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for WarningCount {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+                && metadata.target().ends_with("::route_updater")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// An exit node that cannot be used is logged once, not on each network map, and again when
+    /// the selection changes.
+    #[tokio::test]
+    async fn an_unusable_exit_node_is_logged_once() {
+        let warnings = WarningCount::default();
+        // A second live dispatcher makes tracing ask every live one, also if a parallel test
+        // reached the log first.
+        let _second = tracing::Dispatch::new(WarningCount::default());
+        let _default = tracing::subscriber::set_default(warnings.clone());
+        let count = || warnings.0.load(std::sync::atomic::Ordering::Relaxed);
+        let h = Harness::start().await;
+        for (name, want) in [("nobody", 1), ("nobody-else", 2), ("nobody", 3)] {
+            h.exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::Name(name.into())));
+            for _ in 0..3 {
+                h.updater.ask(snapshot(&[]).0).await.unwrap();
+            }
+            assert_eq!(count(), want, "{name}");
+        }
+        // The same problem after a time without one is new.
+        h.exit_node.send_replace(None);
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        h.exit_node
+            .send_replace(Some(ts_control::ExitNodeSelector::Name("nobody".into())));
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        assert_eq!(count(), 4);
     }
 
     /// An error-driven rebind carries the socket generation it saw. If an explicit rebind replaced
