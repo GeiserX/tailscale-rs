@@ -43,6 +43,9 @@ const FROM_RESOLVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// An address on the other network, where the app is.
 const APP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+/// Two more: control configures a route to the first, and nothing leads to the second.
+const CONFIGURED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 8);
+const OTHER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
 
 /// Another machine on the network of `lan0`: a second network namespace.
 struct Neighbor(Child);
@@ -433,7 +436,7 @@ async fn funnel(net: &Net, tun: &Device, peer: &Device, ip: IpAddr, peer_ip: IpA
 }
 
 /// The device learns the address of an app from the DNS question of a peer, offers a route to it
-/// and carries the peer's connection there.
+/// and carries the peer's connection there. It carries nothing else to the internet.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn root_a_tun_device_is_an_app_connector() {
@@ -448,7 +451,9 @@ async fn root_a_tun_device_is_an_app_connector() {
             sh(&format!("mount -t tmpfs tmpfs {hidden}"));
         }
     }
-    sh(&format!("ip addr add {APP}/32 dev lan0"));
+    for address in [APP, CONFIGURED, OTHER] {
+        sh(&format!("ip addr add {address}/32 dev lan0"));
+    }
     // The resolver of this host, where the connector asks.
     serve_on_host((Ipv4Addr::LOCALHOST, 53).into(), APP).await;
     // In an `/etc` of its own. A mount on the file alone goes away when another process replaces the
@@ -470,6 +475,8 @@ async fn root_a_tun_device_is_an_app_connector() {
     let config = Config {
         peerapi_port: Some(PEERAPI),
         advertise_app_connector: true,
+        // Not enough for an exit node: it does not advertise itself as one.
+        forward_exit_egress: true,
         forward_tcp_ports: vec![443],
         ..tun_config(&net)
     };
@@ -510,6 +517,46 @@ async fn root_a_tun_device_is_an_app_connector() {
         &[5; 64 * 1024],
     )
     .await;
+
+    // A route that control configures works too. A peer that takes the node for an exit node reaches
+    // nothing more, and its DNS questions get their answers as before.
+    let configured = TcpListener::bind((CONFIGURED, 443)).await.unwrap();
+    let other = TcpListener::bind((OTHER, 443)).await.unwrap();
+    let second = format!("{CONFIGURED}/32");
+    let apps = json!({
+        "name": "app", "domains": ["app.test"], "connectors": ["*"], "routes": [second],
+    });
+    net.control
+        .set_caps("tun", json!({ "tailscale.com/app-connectors": [apps] }));
+    within("the configured route", async {
+        while !net.control.node("tun").offers(&second) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(!net.control.node("tun").offers("0.0.0.0/0"));
+    net.control
+        .set_routes("tun", &[&route, &second, "0.0.0.0/0", "::/0"]);
+    let exit = ip.to_string().parse().unwrap();
+    peer.set_exit_node(Some(exit)).await.unwrap();
+    let reaches = async |to: Ipv4Addr, listener: &TcpListener| {
+        let both = async { tokio::join!(peer.tcp_connect((to, 443).into()), listener.accept()) };
+        timeout(Duration::from_secs(3), both).await.is_ok()
+    };
+    within("a connection by the configured route", async {
+        while !reaches(CONFIGURED, &configured).await {}
+    })
+    .await;
+    assert!(!reaches(OTHER, &other).await, "internet traffic went out");
+    until_address(&peer, ip, "other.test", APP).await;
+    assert!(!reaches(OTHER, &other).await, "internet traffic went out");
+    // Only its own word makes it an exit node.
+    tun.set_advertise_exit_node(true).await.unwrap();
+    within("a connection by the exit node", async {
+        while !reaches(OTHER, &other).await {}
+    })
+    .await;
+
     assert!(try_sh("ip route show table 52").is_ok_and(|table| !table.contains(&APP.to_string())));
     assert!(tun.shutdown(None).await);
 }
