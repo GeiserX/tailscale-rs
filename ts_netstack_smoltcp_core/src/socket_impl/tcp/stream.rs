@@ -266,7 +266,10 @@ impl Netstack {
             }
             TcpStreamCommand::Abort => {
                 let handle = unwrap_handle!(handle);
-                get_socket_mut!(self, tcp::Socket, Some(handle)).abort();
+                let sock = get_socket_mut!(self, tcp::Socket, Some(handle));
+                sock.abort();
+                // The buffer is a ring, so this can take two reads.
+                while let Ok(1..) = sock.recv(|data| (data.len(), data.len())) {}
                 self.pending_tcp_closes.insert(handle);
 
                 Response::Ok
