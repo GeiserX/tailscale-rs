@@ -1197,36 +1197,42 @@ fn advance_session(session: &mut MapSession, update: &MapResponse<'_>, opening: 
     }
 }
 
-/// Whether a received response is a **substantive** netmap response (not a bare keep-alive)
-/// and so should reset the reconnect backoff. The discriminator is the `KeepAlive` flag, NOT `seq`:
-/// `seq` is a map-session resume cursor that is only assigned within a named session and is left `0`
-/// on *every* response by a control plane that doesn't implement resumption (e.g. Headscale), so a
-/// substantive netmap can legitimately carry `seq == 0` — gating on `seq` would wrongly withhold the
-/// reset against such a server and let the backoff climb to its cap against a perfectly healthy
-/// control plane. This mirrors Go exactly: its map-poll backoff resets only in `UpdateFullNetmap`
-/// (`controlclient/auto.go`), reached only from `HandleNonKeepAliveMapResponse`, while a keep-alive
-/// is consumed with `metricMapResponseKeepAlives.Add(1); continue` (`direct.go`) and never resets —
-/// classified solely by the `KeepAlive` bool, never by `seq`. So a keep-alive-only-then-close
-/// control server escalates the backoff in both Go and this fork rather than pinning it at the
-/// bottom.
+/// Whether a received response is a **substantive** netmap response (not a bare keep-alive) and so
+/// can reset the reconnect backoff, once the poll went on for [`STEADY_POLL`]. The discriminator is
+/// the `KeepAlive` flag, NOT `seq`: `seq` is a map-session resume cursor that is only assigned
+/// within a named session and is left `0` on *every* response by a control plane that doesn't
+/// implement resumption (e.g. Headscale), so a substantive netmap can legitimately carry `seq == 0`
+/// — gating on `seq` would wrongly withhold the reset against such a server and let the backoff
+/// climb to its cap against a perfectly healthy control plane. Go classifies a frame in the same
+/// way: its map-poll backoff resets only in `UpdateFullNetmap` (`controlclient/auto.go`), reached
+/// only from `HandleNonKeepAliveMapResponse`, while a keep-alive is consumed with
+/// `metricMapResponseKeepAlives.Add(1); continue` (`direct.go`) and never resets — classified
+/// solely by the `KeepAlive` bool, never by `seq`. So a keep-alive-only-then-close control server
+/// escalates the backoff in both Go and this fork rather than pinning it at the bottom.
 fn frame_resets_backoff(update: &MapResponse<'_>) -> bool {
     !update.keep_alive.unwrap_or(false)
 }
+
+/// How long a map poll must go on after its first netmap to reset the reconnect backoff. Headscale
+/// answers each poll of a node with an expired key with one netmap and then ends the stream. Go
+/// resets its backoff on that netmap and polls again at once, without end; this client does not.
+const STEADY_POLL: core::time::Duration = core::time::Duration::from_secs(5);
 
 /// Reconnect backoff for the map-poll loop, mirroring Go's `util/backoff` (the schedule
 /// `controlclient`'s `mapRoutine` uses): the delay grows as `n²·10ms`, is capped at
 /// [`MAP_BACKOFF_MAX`], and is jittered to a uniform `[0.5×, 1.5×)` to avoid a thundering herd of
 /// clients reconnecting in lock-step against a control server that just came back. `n` increments
-/// on each consecutive failed poll and resets to 0 once a poll has delivered a **substantive**
-/// (non-keep-alive) netmap response, so a flaky control plane is retried with increasing spacing
-/// instead of a flat 2 Hz storm (or, on the clean-EOF path, an unthrottled hot loop).
+/// on each consecutive failed poll and resets to 0 after a poll that went on for [`STEADY_POLL`]
+/// after a **substantive** (non-keep-alive) netmap response, so a flaky control plane is retried
+/// with increasing spacing instead of a flat 2 Hz storm (or, on the clean-EOF path, an
+/// unthrottled hot loop).
 ///
 /// This is the same shape as `ts_runtime`'s `DerpBackoff`; it is duplicated here (rather than
 /// shared) because `ts_control` is an upstream crate that cannot depend on `ts_runtime`, and the
 /// cap differs (Go passes `30*time.Second` to `NewBackoff` for `mapRoutine`, vs `5s` for the DERP
 /// readers).
 ///
-/// Reset granularity matches Go: a bare keep-alive does **not** reset the schedule. Go resets its
+/// As in Go, a bare keep-alive does **not** reset the schedule. Go resets its
 /// map-poll backoff only in `UpdateFullNetmap` (`controlclient/auto.go` `bo.Reset()`), which is
 /// reached only from `HandleNonKeepAliveMapResponse`, and when a poll ends paused (`SetPaused`); a keep-alive frame is consumed with
 /// `metricMapResponseKeepAlives.Add(1); continue` (`direct.go`) and never touches the backoff, after
@@ -1236,8 +1242,8 @@ fn frame_resets_backoff(update: &MapResponse<'_>) -> bool {
 /// site on [`frame_resets_backoff`], i.e. the `KeepAlive` flag — NOT on `seq` (which is a resume
 /// cursor a non-resuming control plane like Headscale leaves `0` on every response, including real
 /// netmaps; gating on `seq` would never reset against such a server). Go relies on the existing
-/// machine-key relationship (no max-consecutive-reconnect cap), and so does this fork: a substantive
-/// netmap resets and reconnects promptly, a keep-alive-only stream escalates.
+/// machine-key relationship (no max-consecutive-reconnect cap), and so does this fork: a poll that
+/// went on after its netmap reconnects promptly, a shorter or keep-alive-only one escalates.
 #[derive(Debug, Default)]
 struct ControlBackoff {
     n: u32,
@@ -1248,10 +1254,9 @@ struct ControlBackoff {
 const MAP_BACKOFF_MAX: core::time::Duration = core::time::Duration::from_secs(30);
 
 impl ControlBackoff {
-    /// Reset the backoff after a poll that actually received a response, so the next failure starts
-    /// from the bottom of the schedule again. Crucially this is driven by *receiving a frame*, not
-    /// by the poll merely ending: a control server that accepts the request then closes the body
-    /// with zero frames never resets, so the clean-EOF path still backs off and escalates.
+    /// Reset the backoff after a steady poll, so the next failure starts from the bottom of the
+    /// schedule again. A control server that closes the body with no netmap, or soon after it,
+    /// never resets it, so the clean-EOF path still backs off and escalates.
     fn reset(&mut self) {
         self.n = 0;
     }
@@ -1279,25 +1284,21 @@ impl ControlBackoff {
 
 /// Decide how long to wait before the next map-poll reconnect, resetting the schedule when the poll
 /// made progress. This is the **single, tested site of the load-bearing anti-DoS gate**: a poll
-/// that delivered at least one frame (`received_frame`) proves the whole connect→register→poll path
-/// works, so it resets the backoff and the next reconnect is immediate (Go resets its backoff on a
-/// received netmap); a poll that delivered **zero** frames — a clean-EOF hot-loop, a watchdog kill,
-/// or a frame the stream swallowed to `None` — does **not** reset, so a zero-progress control server
-/// escalates up the `n²·10ms` schedule instead of being hammered at full speed.
+/// that went on for [`STEADY_POLL`] after its first netmap (`steady`) proves that control serves
+/// this node, so it resets the backoff and the next reconnect is immediate; a poll that delivered
+/// no netmap, or ended soon after it, does **not** reset, so a control server that keeps ending the
+/// poll escalates up the `n²·10ms` schedule instead of being hammered at full speed.
 ///
 /// The gate lives in this named function rather than as a bare `backoff.reset()` buried in the poll
 /// loop precisely so it cannot be silently relocated: moving the reset onto the poll-*end* path
 /// (e.g. resetting unconditionally on `Ok(())`) would reintroduce the clean-EOF hot loop, and
-/// [`reconnect_delay_resets_only_when_a_frame_arrived`] would fail. The reset granularity is
-/// observationally identical to resetting the instant a frame arrives: the backoff is only ever
-/// read here (after the poll returns), so deferring the reset to this point changes nothing the
-/// schedule can observe.
+/// [`reconnect_delay_resets_only_after_a_steady_poll`] would fail.
 fn reconnect_delay_after_poll(
-    received_frame: bool,
+    steady: bool,
     backoff: &mut ControlBackoff,
     rng: &mut impl rand::RngExt,
 ) -> core::time::Duration {
-    if received_frame {
+    if steady {
         backoff.reset();
     }
     backoff.next_delay(rng)
@@ -1310,13 +1311,13 @@ fn reconnect_delay_after_poll(
 /// (`control/controlclient/auto.go`). Any other ending takes [`reconnect_delay_after_poll`].
 fn reconnect_delay(
     outcome: &Result<(), Error>,
-    received_frame: bool,
+    steady: bool,
     backoff: &mut ControlBackoff,
     rng: &mut impl rand::RngExt,
 ) -> core::time::Duration {
     match outcome {
         Err(Error::RateLimited(rle)) => rle.wait(),
-        _ => reconnect_delay_after_poll(received_frame, backoff, rng),
+        _ => reconnect_delay_after_poll(steady, backoff, rng),
     }
 }
 
@@ -1591,7 +1592,8 @@ struct Attempt {
     needs_full: bool,
     /// Whether the first map status of the attempt has been produced.
     opened_map: bool,
-    received_frame: bool,
+    /// When the attempt's first netmap arrived.
+    netmap_at: Option<tokio::time::Instant>,
     conn: Option<Http2<BytesBody>>,
 }
 
@@ -2132,6 +2134,7 @@ impl ClientLoop {
                 self.m.lite.retry = None;
                 self.cancel_attempt();
                 self.m.map.wait = None;
+                self.m.map.backoff.reset();
             }
             ControlCommand::Logout { epoch, done } => {
                 tracing::info!("logout requested");
@@ -2455,7 +2458,7 @@ impl ClientLoop {
             open: None,
             needs_full: false,
             opened_map: false,
-            received_frame: false,
+            netmap_at: None,
             conn: None,
         });
     }
@@ -2513,7 +2516,9 @@ impl ClientLoop {
         let map = &mut self.m.map;
         let delay = reconnect_delay(
             &outcome,
-            attempt.received_frame,
+            attempt
+                .netmap_at
+                .is_some_and(|at| at.elapsed() >= STEADY_POLL),
             &mut map.backoff,
             &mut rand::rng(),
         );
@@ -2615,7 +2620,9 @@ impl ClientLoop {
         }
         advance_session(&mut map.session, &resp, opening);
         if frame_resets_backoff(&resp) {
-            attempt.received_frame = true;
+            attempt
+                .netmap_at
+                .get_or_insert_with(tokio::time::Instant::now);
         }
         if let Some(plan) = resp.control_dial_plan.clone() {
             self.shared
@@ -3263,44 +3270,43 @@ mod tests {
     }
 
     /// The load-bearing anti-DoS gate: [`reconnect_delay_after_poll`] resets the schedule ONLY when
-    /// the poll delivered a frame. A poll that delivered ZERO frames (the clean-EOF hot-loop, a
-    /// watchdog kill, or a frame swallowed to `None`) must NOT reset, so a zero-progress control
-    /// server escalates up the schedule instead of being hammered at full speed.
+    /// the poll was steady. One that delivered no netmap, or ended soon after it, must NOT reset, so
+    /// a control server that keeps ending the poll is not hammered at full speed.
     ///
     /// This pins the gate that protects the whole fix: if a future change resets the backoff on the
-    /// poll-*end* path (e.g. unconditionally on `Ok(())`) instead of on frame receipt, this test
-    /// fails — the frameless branch would start returning the `n=0` (zero) delay.
+    /// poll-*end* path (e.g. unconditionally on `Ok(())`), this test fails — the short-poll branch
+    /// would start returning the `n=0` (zero) delay.
     #[test]
-    fn reconnect_delay_resets_only_when_a_frame_arrived() {
+    fn reconnect_delay_resets_only_after_a_steady_poll() {
         let mut rng = rand::rng();
         let mut backoff = ControlBackoff::default();
 
-        // A run of frameless polls (zero progress) must escalate: each delay strictly larger than
-        // the last in expectation, and crucially NONE collapses back to the n=0 zero delay.
+        // A run of short polls must escalate: each delay strictly larger than the last in
+        // expectation, and crucially NONE collapses back to the n=0 zero delay.
         let mut last_n = backoff.n;
         for i in 0..6 {
             let d = reconnect_delay_after_poll(false, &mut backoff, &mut rng);
             assert!(
                 backoff.n > last_n,
-                "frameless poll {i} must advance the counter (no reset)"
+                "short poll {i} must advance the counter (no reset)"
             );
             last_n = backoff.n;
             if i > 0 {
-                // Past n=0, a frameless reconnect is never the zero delay (the hot-loop we fixed).
+                // Past n=0, a short poll's reconnect is never the zero delay (the hot-loop we fixed).
                 assert!(
                     d > core::time::Duration::ZERO,
-                    "frameless reconnect {i} must be delayed, not a 0ms spin"
+                    "reconnect {i} after a short poll must be delayed, not a 0ms spin"
                 );
             }
         }
 
-        // Now a poll that DID receive a frame resets the schedule: the next delay is the n=0 zero
-        // delay (immediate reconnect for a healthy, progressing poll), and the counter is back to 1.
+        // Now a steady poll resets the schedule: the next delay is the n=0 zero delay (immediate
+        // reconnect), and the counter is back to 1.
         let d = reconnect_delay_after_poll(true, &mut backoff, &mut rng);
         assert_eq!(
             d,
             core::time::Duration::ZERO,
-            "a poll that delivered a frame resets to the immediate (n=0) reconnect"
+            "a steady poll resets to the immediate (n=0) reconnect"
         );
         assert_eq!(backoff.n, 1, "reset then one draw leaves the counter at 1");
     }
@@ -3890,12 +3896,12 @@ mod tests {
             )))
         };
         for (secs, want) in [(30, 30), (299, 299), (300, 300), (301, 300), (3600, 300)] {
-            for received_frame in [false, true] {
+            for steady in [false, true] {
                 let mut backoff = ControlBackoff { n: 3 };
                 assert_eq!(
-                    reconnect_delay(&rate_limited(secs), received_frame, &mut backoff, &mut rng),
+                    reconnect_delay(&rate_limited(secs), steady, &mut backoff, &mut rng),
                     core::time::Duration::from_secs(want),
-                    "Retry-After {secs}s, received_frame={received_frame}"
+                    "Retry-After {secs}s, steady={steady}"
                 );
                 assert_eq!(backoff.n, 3, "a rate limit leaves the backoff alone");
             }
@@ -4299,8 +4305,8 @@ mod watchdog_reconnect_tests {
                         ));
                     }
                     assert_eq!(started.elapsed(), core::time::Duration::from_secs(120));
-                    let delay =
-                        reconnect_delay_after_poll(received_frame, &mut backoff, &mut rand::rng());
+                    let steady = received_frame && started.elapsed() >= STEADY_POLL;
+                    let delay = reconnect_delay_after_poll(steady, &mut backoff, &mut rand::rng());
                     tokio::time::sleep(delay).await;
                 } else {
                     assert!(outcome.is_ok());
