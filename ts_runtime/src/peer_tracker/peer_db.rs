@@ -959,7 +959,8 @@ mod test {
         };
 
         Node {
-            stable_id: StableNodeId(rand_string(&mut rng, 32)),
+            // Of one length, so that no two nodes get the same one.
+            stable_id: StableNodeId(Alphanumeric.sample_string(&mut rng, 32)),
             addresses: vec![tailnet_address.ipv4.into(), tailnet_address.ipv6.into()],
             tailnet_address,
             node_key: rng.random::<[u8; 32]>().into(),
