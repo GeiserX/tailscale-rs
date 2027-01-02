@@ -160,6 +160,63 @@ async fn two_nodes_talk_over_derp_then_directly() {
     .await;
 }
 
+/// The program of a peer stops and starts again. The peer then has a new disco key and a new port, and
+/// it has nothing to send. This node finds it again, over a direct path.
+async fn finds_a_peer_that_starts_again(relay: bool) {
+    // A node never offers a loopback address, and a build sandbox has no other.
+    if ts_test_util::in_nix_build() {
+        return;
+    }
+    let net = Net::start().await;
+    let broken = net.derp.broken_map().await;
+    if !relay {
+        net.control.set_derp_map(broken.0.clone());
+    }
+    let config = |key_state| Config {
+        ephemeral: false,
+        key_state,
+        ..net.config("b")
+    };
+    let (a, mut b) = tokio::join!(net.join("a"), net.join_with(config(Default::default())));
+    net.control.hand_out_endpoints(true);
+    sees_peer(&a, |p| p.display_name.starts_with('b')).await;
+    sees_peer(&b, |p| p.display_name.starts_with('a')).await;
+    let ip = IpAddr::from(b.ipv4_addr().await.unwrap());
+    // The port tells this process of b from the one before.
+    let direct = async || {
+        let port_of_b = |port| net.control.node("b").listens_on(port);
+        while !matches!(a.direct_path(ip).await.unwrap(), Some((to, _)) if port_of_b(to.port())) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let answer = async || {
+        while a.ping(ip, std::time::Duration::from_secs(1)).await.is_err() {}
+    };
+    let found = async || tokio::join!(answer(), direct());
+    within("a direct path", found()).await;
+
+    for _ in 0..2 {
+        let before = net.control.node("b");
+        let keys = b.watch_key_state().borrow().clone();
+        drop(b);
+        b = net.join_with(config(keys)).await;
+        let after = net.control.node("b");
+        assert_eq!(after.key, before.key);
+        assert_ne!(after.disco(), before.disco(), "a new disco key");
+        within("a direct path after the restart", found()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_starts_again_is_found_with_a_relay() {
+    finds_a_peer_that_starts_again(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_starts_again_is_found_without_a_relay() {
+    finds_a_peer_that_starts_again(false).await;
+}
+
 /// The first connection to a peer comes up over the direct path when the relay does not work, also if
 /// only the caller knows an address of the other. Only handshakes can go out before the first session,
 /// so what waits for one has to start the search for a path. The relay comes back later, and the
