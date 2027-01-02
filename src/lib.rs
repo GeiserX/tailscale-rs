@@ -2140,8 +2140,9 @@ impl Device {
     /// Update [`Config::exit_node_dns`] for new redirected DNS flows and peerAPI DoH requests.
     /// Use a trusted, operator-selected resolver. Host lookups remain disabled with an exit
     /// proxy or without exit egress. `None` restores the default refusal of private DNS
-    /// destinations and the usual peerAPI fallback to tailnet resolvers. Existing sockets,
-    /// host DNS settings and the control connection are unaffected.
+    /// destinations. PeerAPI DoH requests then go to the DNS server of this host, or to the tailnet
+    /// resolvers if the host has none. Existing sockets, host DNS settings and the control
+    /// connection are unaffected.
     pub fn set_exit_node_dns(&self, resolver: Option<SocketAddr>) {
         self.runtime.set_exit_node_dns(resolver);
     }
