@@ -75,6 +75,23 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.78.0](https://github.com/GeiserX/tailscale-rs/compare/v0.77.3...v0.78.0) (2027-01-02)
+
+
+### Features
+
+* **appc:** expose RouteInfo readback, initial route seeding, watch channel, and stricter DNS route filtering ([ea744f4](https://github.com/GeiserX/tailscale-rs/commit/ea744f4a88e9c09f5891d2324ef1a44ba70a902e))
+* **appc:** learn IPv6 AAAA records and advertise IPv6 and 4via6 policy routes ([54417cd](https://github.com/GeiserX/tailscale-rs/commit/54417cddadfd4704c453c094511797b8d0c59d97))
+* **relay-server:** expose last bind error and control-disable state on RelayServerStatus ([2a3d3a0](https://github.com/GeiserX/tailscale-rs/commit/2a3d3a01a2107d2c8f69b4b3a2070e7b37cbcba7))
+
+
+### Bug Fixes
+
+* **appc:** advertise only routes that carry traffic, and keep the newest snapshot ([38da759](https://github.com/GeiserX/tailscale-rs/commit/38da759630f121d7ff0761ec407ad7e6de3af8eb))
+* **appc:** allow RFC 1918 DNS learning and 4via6 policy routes, count refused addresses ([9c70038](https://github.com/GeiserX/tailscale-rs/commit/9c70038127262c98bcbf3877a573cea49d166bb2))
+* **appc:** coalesce rapid app connector route pushes to control ([0295f02](https://github.com/GeiserX/tailscale-rs/commit/0295f02ef35bf1271bf50c6d849a2c1e44168d35))
+* **appc:** refuse domain names containing control characters ([251f66e](https://github.com/GeiserX/tailscale-rs/commit/251f66efa01cb556ac6eae0483cb4ddd2cee6e23))
+
 ## [0.77.3](https://github.com/GeiserX/tailscale-rs/compare/v0.77.2...v0.77.3) (2027-01-02)
 
 
