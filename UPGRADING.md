@@ -12,7 +12,8 @@ Your code does not have to change for this version, unless one of these is true 
   `disabled_by_control`.
 - **It runs an app connector for apps with link-local or reserved addresses.** The node no longer advertises
   these, also if the policy of the tailnet names them. It also refuses a wider route from the policy that
-  contains such a range, for example `168.0.0.0/6`. Write the parts that you need as smaller routes. From DNS
+  contains such a range, for example `168.0.0.0/6`. A 4via6 route must be at least a `/96` and have a site ID of
+  at most 65535, as for `advertise_routes`. Write the parts that you need as smaller routes. From DNS
   answers, the node no longer learns addresses of the tailnet.
 
 An app connector now also advertises IPv6 addresses. If peers should reach the apps over IPv6, the rules of the

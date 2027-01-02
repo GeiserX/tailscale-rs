@@ -411,8 +411,8 @@ pub struct Config {
     /// `false`.
     ///
     /// Requires [`peerapi_port`](Self::peerapi_port), because the connector learns from the DNS
-    /// queries that peers send to the PeerAPI. It advertises IPv4 only; IPv6 routes and answers are
-    /// skipped. Setting this to `true` with `peerapi_port: None` is rejected by [`Config::validate`] and
+    /// queries that peers send to the PeerAPI. It learns and advertises IPv4 and IPv6 addresses.
+    /// Setting this to `true` with `peerapi_port: None` is rejected by [`Config::validate`] and
     /// [`Device::new`](crate::Device::new) with
     /// [`Error::InvalidConfig`](crate::Error::InvalidConfig)`(`[`ConfigError::AppConnectorUnsupported`](crate::ConfigError::AppConnectorUnsupported)`)`.
     ///
