@@ -206,6 +206,9 @@ pub use ts_control::{
     AUDIT_LOG_TIMEOUT, AUDIT_NODE_DISCONNECT, AuditLogError, AuditLogInternalErrorKind,
     AuditLogRequest, ClientAuditAction,
 };
+pub use ts_control::{
+    AppConnectorRouteInfo, LinuxNetfilter, NetfilterMode, ProgramInfo, TransportMode, TunConfig,
+};
 /// The DERP map returned by [`Device::derp_map`] (Go `tailcfg.DERPMap`), with the types of its
 /// fields.
 #[doc(inline)]
@@ -213,7 +216,6 @@ pub use ts_control::{
     DerpHomeParams, DerpIpUsage, DerpRegionId, DerpStunPort, FoldedDerpMap, GoDerpNode,
     GoDerpRegion,
 };
-pub use ts_control::{LinuxNetfilter, NetfilterMode, ProgramInfo, TransportMode, TunConfig};
 #[doc(inline)]
 pub use ts_control::{PingResult, PingType};
 /// The answer and the error of [`Device::web_client_init`] and [`Device::web_client_wait`].
@@ -243,14 +245,15 @@ pub use ts_runtime::routecheck::{ReachableRouter, RouteCheckReport};
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    BackendState, BindParseError, DeviceState, DnsQueryResult, EngineStatus, ExitNodeSuggestion,
-    FileTarget, FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location,
-    NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
-    PeerState, PeerTraffic, PeerWireGuardState, PingError, PortMapFacets, PortMapProbeResult,
-    PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo,
-    RelayServerSession, RelayServerStatus, SessionProtocol, Severity, Status, StatusNode,
-    TaildropTargetStatus, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
-    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
+    AppConnectorRouteSnapshot, BackendState, BindParseError, DeviceState, DnsQueryResult,
+    EngineStatus, ExitNodeSuggestion, FileTarget, FullNetcheckReport, HealthState,
+    IpnBusResumeHandle, IpnBusWatcher, Location, NetcheckReport, NetcheckReportConfig,
+    NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch, PeerState, PeerTraffic,
+    PeerWireGuardState, PingError, PortMapFacets, PortMapProbeResult, PortMapStatus,
+    ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo, RelayServerSession,
+    RelayServerStatus, SessionProtocol, Severity, Status, StatusNode, TaildropTargetStatus,
+    TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode,
+    WatchError, WhoIs, WhoIsProto,
 };
 #[cfg(feature = "tun")]
 #[doc(inline)]
@@ -2266,6 +2269,27 @@ impl Device {
             .peer_relay_server_status()
             .await
             .map_err(Into::into)
+    }
+
+    /// Return the live App Connector route state (`Control`, `Domains`, `Wildcards`) when this
+    /// node is running with [`Config::advertise_app_connector`](crate::Config::advertise_app_connector)
+    /// enabled, or `None` otherwise (Go `LocalBackend.ReadRouteInfo`, `ipn/localapi/localapi.go:1951`).
+    pub fn app_connector_route_info(&self) -> Option<AppConnectorRouteInfo> {
+        self.runtime.app_connector_route_info()
+    }
+
+    /// Watch updates to the App Connector's route state and control's `store-appc-routes`
+    /// persistence knob (`None` when `advertise_app_connector` is `false`).
+    pub fn watch_app_connector_routes(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<AppConnectorRouteSnapshot>> {
+        self.runtime.watch_app_connector_routes()
+    }
+
+    /// Return all routes currently advertised by this node (user subnet routes, exit-node default
+    /// routes when enabled, and live App Connector routes).
+    pub fn advertised_routes(&self) -> Vec<ipnet::IpNet> {
+        self.runtime.advertised_routes()
     }
 
     /// Re-bind the underlay UDP socket after a **network/link change** — Wi-Fi switch, sleep/wake,

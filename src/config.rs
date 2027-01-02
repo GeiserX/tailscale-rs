@@ -431,9 +431,15 @@ pub struct Config {
     /// then advertises routes that carry nothing. For web apps, set `forward_tcp_ports` to 80 and
     /// 443 and, for HTTP/3, `forward_udp_ports` to 443.
     ///
-    /// Learned addresses live in memory only, also when control sets `store-appc-routes`. After a
-    /// restart, each comes back with the next lookup by a peer.
+    /// Learned addresses can be seeded from disk on restart via
+    /// [`app_connector_initial_routes`](Self::app_connector_initial_routes) and observed via
+    /// [`Device::watch_app_connector_routes`](crate::Device::watch_app_connector_routes).
     pub advertise_app_connector: bool,
+
+    /// Persisted App Connector routes loaded from disk to seed this node on restart (Go
+    /// `appc.Config.RouteInfo`). Ignored when [`advertise_app_connector`](Self::advertise_app_connector)
+    /// is `false`.
+    pub app_connector_initial_routes: Option<ts_control::AppConnectorRouteInfo>,
 
     /// The tailnet this node should join (Go `ipn.Prefs.Tailnet`). It is a tailnet name or ID, or
     /// several with commas between them. Control then recommends that tailnet at login. With
@@ -902,6 +908,7 @@ impl From<&Config> for ts_control::Config {
             hosted_services: std::sync::Arc::new(ts_control::HostedServices::new()),
             ssh_servers: Default::default(),
             advertise_app_connector: value.advertise_app_connector,
+            app_connector_initial_routes: value.app_connector_initial_routes.clone(),
             tailnet: value.tailnet.clone(),
             program: value.program.clone(),
             auto_update_apply: value.auto_update_apply,
@@ -961,6 +968,7 @@ impl Default for Config {
             wire_ingress: false,
             advertise_services: vec![],
             advertise_app_connector: false,
+            app_connector_initial_routes: None,
             tailnet: None,
             program: ts_control::ProgramInfo::default(),
             auto_update_apply: None,
@@ -1198,6 +1206,7 @@ mod tests {
         assert_eq!(Config::default().validate(), Ok(()));
         let explicit_false = Config {
             advertise_app_connector: false,
+            app_connector_initial_routes: None,
             ..Default::default()
         };
         assert_eq!(explicit_false.validate(), Ok(()));

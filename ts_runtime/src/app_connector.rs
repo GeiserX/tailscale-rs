@@ -26,7 +26,17 @@ use std::{
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+
+/// Snapshot published whenever the App Connector's route state or control's `store-appc-routes`
+/// persistence knob changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppConnectorRouteSnapshot {
+    /// Current App Connector route state (`Control`, `Domains`, `Wildcards`).
+    pub route_info: ts_control::AppConnectorRouteInfo,
+    /// Whether control's `store-appc-routes` capability knob is enabled on the self node.
+    pub should_store: bool,
+}
 
 /// Node capability name carrying App Connector configuration in `Node.CapMap`
 /// (Go v1.106.0 `ipn/ipnlocal/local.go:6302`).
@@ -80,12 +90,16 @@ pub(crate) enum ObserveError {
 
 /// Whether `ipp` is permitted as an auto-advertised App Connector route.
 ///
-/// Ported verbatim from Go v1.106.0 `ipn/ipnlocal/local.go:9164-9190` (`allowedAutoRoute`):
-/// - Rejects prefixes with host bits set (`ipp != ipp.trunc()`, `local.go:9038-9041`).
-/// - Rejects `::1`, `::`, `0.0.0.0` as `ipp.addr()`.
-/// - Rejects prefixes overlapping `127.0.0.0/8`, `224.0.0.0/4`, or `ff00::/8`.
+/// Stricter than Go v1.106.8 `ipn/ipnlocal/local.go:9288-9301` (`allowedAutoRoute`):
+/// - Rejects prefixes with host bits set (`ipp != ipp.trunc()`, `local.go:9145-9148`).
+/// - Rejects default routes (`prefix_len == 0`).
+/// - Rejects `0.0.0.0/8` (RFC 1122), `127.0.0.0/8` (loopback), `100.64.0.0/10` (tailnet CGNAT /
+///   Quad100), `169.254.0.0/16` (link-local / cloud metadata), `224.0.0.0/4` (multicast), and
+///   `240.0.0.0/4` (reserved / broadcast).
+/// - Rejects `::/128`, `::1/128`, `fe80::/10` (link-local), `ff00::/8` (multicast), and
+///   `fd7a:115c:a1e0::/48` (tailnet ULA).
 pub(crate) fn allowed_auto_route(ipp: IpNet) -> bool {
-    if ipp != ipp.trunc() {
+    if ipp != ipp.trunc() || ipp.prefix_len() == 0 {
         return false;
     }
     let addr = ipp.addr();
@@ -95,15 +109,23 @@ pub(crate) fn allowed_auto_route(ipp: IpNet) -> bool {
     {
         return false;
     }
-    let disallowed_v4: [ipnet::Ipv4Net; 2] = [
+    let disallowed_v4: [ipnet::Ipv4Net; 6] = [
+        ipnet::Ipv4Net::new(Ipv4Addr::new(0, 0, 0, 0), 8).expect("valid"),
+        ipnet::Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 0), 10).expect("valid"),
         ipnet::Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).expect("valid"),
+        ipnet::Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16).expect("valid"),
         ipnet::Ipv4Net::new(Ipv4Addr::new(224, 0, 0, 0), 4).expect("valid"),
+        ipnet::Ipv4Net::new(Ipv4Addr::new(240, 0, 0, 0), 4).expect("valid"),
     ];
-    let disallowed_v6 =
-        ipnet::Ipv6Net::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).expect("valid");
+    let disallowed_v6: [ipnet::Ipv6Net; 3] = [
+        ipnet::Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).expect("valid"),
+        ipnet::Ipv6Net::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).expect("valid"),
+        ipnet::Ipv6Net::new(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48)
+            .expect("valid"),
+    ];
     match ipp {
         IpNet::V4(v4) => !disallowed_v4.iter().any(|d| prefixes_overlap_v4(*d, v4)),
-        IpNet::V6(v6) => !prefixes_overlap_v6(disallowed_v6, v6),
+        IpNet::V6(v6) => !disallowed_v6.iter().any(|d| prefixes_overlap_v6(*d, v6)),
     }
 }
 
@@ -220,6 +242,10 @@ pub(crate) struct Generation(u64);
 struct State {
     /// Counts the new configurations and the edits of the user's routes.
     generation: Generation,
+    /// True after seeding from persisted routes until the first authoritative netmap reconciles.
+    seeded: bool,
+    /// Whether control's `store-appc-routes` knob is enabled on the self node.
+    should_store: bool,
     config: Configuration,
     /// By name, as in [`Configuration`].
     domains: BTreeMap<String, Domain>,
@@ -234,11 +260,44 @@ struct State {
 }
 
 impl State {
+    fn route_info(&self) -> ts_control::AppConnectorRouteInfo {
+        let mut control: Vec<IpNet> = self
+            .config
+            .routes
+            .iter()
+            .copied()
+            .filter(|r| allowed_auto_route(*r))
+            .collect();
+        control.sort_by_key(|p| (p.addr(), p.prefix_len()));
+        control.dedup();
+        let domains = self
+            .domains
+            .iter()
+            .map(|(name, d)| (name.clone(), d.addrs.keys().copied().collect()))
+            .collect();
+        let mut wildcards = self.config.wildcards.clone();
+        wildcards.sort();
+        wildcards.dedup();
+        ts_control::AppConnectorRouteInfo {
+            control,
+            domains,
+            wildcards,
+        }
+    }
+
+    fn snapshot(&self) -> AppConnectorRouteSnapshot {
+        AppConnectorRouteSnapshot {
+            route_info: self.route_info(),
+            should_store: self.should_store,
+        }
+    }
+
     /// Replace control's configuration. Domains that no longer match lose their addresses.
     fn configure(&mut self, config: Configuration, now: Instant) {
-        if self.config == config {
+        if !self.seeded && self.config == config {
             return;
         }
+        self.seeded = false;
         self.config = config;
         self.next_generation();
         let config = &self.config;
@@ -389,18 +448,107 @@ fn metric_addrs_not_learned() -> &'static ts_metrics::Metric {
     M.get_or_init(|| ts_metrics::Metric::new_counter("appc_addresses_not_learned"))
 }
 
-/// Subnet-mode App Connector (Go v1.106.0 `appc/appconnector.go`).
-#[derive(Default)]
+/// Subnet-mode App Connector (Go v1.106.8 `appc/appconnector.go`).
 pub struct AppConnector {
     state: Mutex<State>,
     limits: Limits,
     /// Signalled when [`AppConnector::routes`] may have changed.
     changed: Notify,
+    /// Latest route-info snapshot for daemon-side persistence (`store-appc-routes`).
+    snapshot_tx: watch::Sender<AppConnectorRouteSnapshot>,
+}
+
+impl Default for AppConnector {
+    fn default() -> Self {
+        Self::with_limits(Limits::default(), None)
+    }
 }
 
 impl AppConnector {
+    /// Create an App Connector optionally seeded from previously persisted routes (Go
+    /// `appc.NewAppConnector` with `Config.RouteInfo`).
+    pub(crate) fn from_initial_routes(initial: Option<ts_control::AppConnectorRouteInfo>) -> Self {
+        Self::with_limits(Limits::default(), initial)
+    }
+
+    fn with_limits(limits: Limits, initial: Option<ts_control::AppConnectorRouteInfo>) -> Self {
+        let mut state = State::default();
+        if let Some(ri) = initial {
+            let now = Instant::now();
+            let mut wildcards = Vec::new();
+            for raw in ri.wildcards {
+                let norm = raw.strip_suffix('.').unwrap_or(&raw).to_ascii_lowercase();
+                let suffix = norm.strip_prefix("*.").unwrap_or(&norm);
+                if !suffix.is_empty() && !wildcards.iter().any(|w| w == suffix) {
+                    wildcards.push(suffix.to_owned());
+                }
+            }
+            let mut control_routes: Vec<IpNet> = ri
+                .control
+                .into_iter()
+                .filter(|r| matches!(r, IpNet::V4(_)) && allowed_auto_route(*r))
+                .collect();
+            control_routes.sort_by_key(|p| (p.addr(), p.prefix_len()));
+            control_routes.dedup();
+            state.config.wildcards = wildcards;
+            state.config.routes = control_routes;
+            for (raw_name, addrs) in ri.domains {
+                let name = raw_name
+                    .strip_suffix('.')
+                    .unwrap_or(&raw_name)
+                    .to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                if !state.config.wildcard_covers(&name) {
+                    state.config.domains.insert(name.clone());
+                    if state.domains.len() < limits.domains {
+                        state.domains.entry(name.clone()).or_insert_with(|| Domain {
+                            last_answer: now,
+                            addrs: BTreeMap::new(),
+                        });
+                    }
+                }
+                for addr in addrs.into_iter().filter(|a| learnable(*a)) {
+                    state.learn(&name, addr, now, limits);
+                }
+            }
+            state.seeded = true;
+        }
+        let initial_snap = state.snapshot();
+        let (snapshot_tx, _) = watch::channel(initial_snap);
+        Self {
+            state: Mutex::new(state),
+            limits,
+            changed: Notify::new(),
+            snapshot_tx,
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish_snapshot(&self, snap: AppConnectorRouteSnapshot) {
+        self.snapshot_tx.send_if_modified(|current| {
+            if *current == snap {
+                false
+            } else {
+                *current = snap;
+                true
+            }
+        });
+    }
+
+    /// Current route info (`Control`, `Domains`, `Wildcards`) for LocalAPI `appc-route-info`
+    /// and `tnet appc-routes`.
+    pub(crate) fn route_info(&self) -> ts_control::AppConnectorRouteInfo {
+        self.state().route_info()
+    }
+
+    /// Watch route-info snapshots and control's `store-appc-routes` persistence knob.
+    pub(crate) fn watch(&self) -> watch::Receiver<AppConnectorRouteSnapshot> {
+        self.snapshot_tx.subscribe()
     }
 
     /// The routes to advertise beside the user's own `user_routes`: control's routes, and each
@@ -457,12 +605,20 @@ impl AppConnector {
     /// Go advertises every known address again after each netmap (`local.go:6365-6395`), so this
     /// always signals a change.
     pub(crate) fn reconfig_from_self_node(&self, self_node: &ts_control::Node) {
-        match extract_config_from_self_node(self_node) {
-            Ok((domains, routes)) => self
-                .state()
-                .configure(Configuration::new(domains, routes), Instant::now()),
-            Err(e) => tracing::warn!(error = %e, "invalid app connector capability"),
-        }
+        let should_store =
+            ts_control::ControlKnobs::from_cap_map(&self_node.cap_map).appc_store_routes;
+        let snap = {
+            let mut s = self.state();
+            s.should_store = should_store;
+            match extract_config_from_self_node(self_node) {
+                Ok((domains, routes)) => {
+                    s.configure(Configuration::new(domains, routes), Instant::now());
+                }
+                Err(e) => tracing::warn!(error = %e, "invalid app connector capability"),
+            }
+            s.snapshot()
+        };
+        self.publish_snapshot(snap);
         self.changed.notify_one();
     }
 
@@ -489,7 +645,7 @@ impl AppConnector {
     fn observe_at(&self, asked: Generation, res: &[u8], now: Instant) -> Result<(), ObserveError> {
         let (cname_chain, address_records) = parse_dns_answers(res)?;
         let mut changed = false;
-        {
+        let snap = {
             let mut s = self.state();
             if s.generation != asked {
                 return Ok(());
@@ -505,8 +661,10 @@ impl AppConnector {
                     changed |= s.learn(&name, addr, now, self.limits);
                 }
             }
-        }
-        if changed {
+            changed.then(|| s.snapshot())
+        };
+        if let Some(snap) = snap {
+            self.publish_snapshot(snap);
             self.changed.notify_one();
         }
         Ok(())
@@ -516,35 +674,49 @@ impl AppConnector {
     /// edits `AdvertiseRoutes` (`ipn/ipnlocal/local.go:5521-5534`): it clears the connector, and
     /// the netmap then configures it again. The caller applies the new routes.
     pub(crate) fn forget_learned(&self) {
-        let mut s = self.state();
-        let State {
-            config, domains, ..
-        } = &mut *s;
-        domains.retain(|name, _| config.domains.contains(name));
-        for domain in domains.values_mut() {
-            domain.addrs.clear();
-        }
-        s.total_addrs = 0;
-        s.next_generation();
+        let snap = {
+            let mut s = self.state();
+            let State {
+                config, domains, ..
+            } = &mut *s;
+            domains.retain(|name, _| config.domains.contains(name));
+            for domain in domains.values_mut() {
+                domain.addrs.clear();
+            }
+            s.total_addrs = 0;
+            s.next_generation();
+            s.snapshot()
+        };
+        self.publish_snapshot(snap);
     }
 
     /// Forget everything, for a logout. Nothing is learned until the next configuration, which has
     /// its own [`Generation`].
     pub(crate) fn reset(&self) {
-        {
+        let snap = {
             let mut s = self.state();
             *s = State {
                 generation: s.generation,
                 ..State::default()
             };
-        }
+            s.snapshot()
+        };
+        self.publish_snapshot(snap);
         self.changed.notify_one();
     }
 }
 
-/// Whether the connector may learn `addr` from a DNS answer.
+/// Whether the connector may learn `addr` from an untrusted DNS answer.
+///
+/// Rejects IPv6 (connector is IPv4-only), all [`allowed_auto_route`] ranges (unspecified,
+/// loopback, tailnet CGNAT, link-local/IMDS, multicast, reserved/broadcast), and RFC 1918
+/// private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) so a hostile DNS answer
+/// cannot steer peer traffic into this host's LAN/VPC.
 fn learnable(addr: IpAddr) -> bool {
-    addr.is_ipv4() && allowed_auto_route(IpNet::from(addr))
+    match addr {
+        IpAddr::V4(v4) => !v4.is_private() && allowed_auto_route(IpNet::from(addr)),
+        IpAddr::V6(_) => false,
+    }
 }
 
 /// Whether `name` is under `suffix`, and not `suffix` itself: Go `dnsname.HasSuffix`
@@ -844,10 +1016,7 @@ pub(crate) mod tests {
     }
 
     fn limited(limits: Limits, domains: &[&str], routes: &[&str]) -> AppConnector {
-        let ac = AppConnector {
-            limits,
-            ..Default::default()
-        };
+        let ac = AppConnector::with_limits(limits, None);
         configure(&ac, domains, routes);
         ac
     }
@@ -1240,5 +1409,130 @@ pub(crate) mod tests {
         let (domains, routes) = extract_config_from_self_node(&node).unwrap();
         assert_eq!(domains, vec!["*.prod.example", "a.example"]);
         assert_eq!(routes, vec!["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+    }
+
+    #[test]
+    fn hostile_dns_answers_cannot_advertise_private_tailnet_link_local_or_default_routes() {
+        // Disallowed everywhere (both control routes and DNS answers).
+        for bad in [
+            "0.0.0.0/0",
+            "0.0.0.0/8",
+            "0.1.2.3/32",
+            "100.64.0.0/10",
+            "100.64.0.1/32",
+            "100.100.100.100/32",
+            "127.0.0.1/32",
+            "169.254.0.0/16",
+            "169.254.169.254/32",
+            "224.0.0.1/32",
+            "240.0.0.1/32",
+            "255.255.255.255/32",
+            "::/0",
+            "::/128",
+            "::1/128",
+            "fe80::1/128",
+            "ff02::1/128",
+            "fd7a:115c:a1e0::1/128",
+        ] {
+            assert!(!allowed_auto_route(net(bad)), "{bad} must be disallowed");
+        }
+        // Admin-configured control routes still permit RFC 1918 CIDRs.
+        assert!(allowed_auto_route(net("10.1.0.0/16")));
+        assert!(allowed_auto_route(net("192.168.10.0/24")));
+
+        // Untrusted DNS answers must NEVER learn RFC 1918, tailnet CGNAT, IMDS, or unspecified.
+        let ac = connector(&["*.evil.example"], &[]);
+        let hostile = build_dns_response(
+            "a.evil.example",
+            &[
+                TestRr::A("a.evil.example", Ipv4Addr::new(10, 0, 0, 1)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(172, 16, 0, 1)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(192, 168, 1, 1)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(100, 64, 0, 5)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(100, 100, 100, 100)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(169, 254, 169, 254)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(0, 1, 2, 3)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(255, 255, 255, 255)),
+                // One legitimate public address alongside the hostile ones.
+                TestRr::A("a.evil.example", Ipv4Addr::new(198, 51, 100, 7)),
+            ],
+        );
+        ac.learn(&hostile);
+        assert_eq!(ac.routes(&[]), vec![net("198.51.100.7/32")]);
+        assert_eq!(
+            ac.route_info().domains,
+            BTreeMap::from([(
+                "a.evil.example".to_owned(),
+                vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))],
+            )])
+        );
+    }
+
+    #[test]
+    fn initial_routes_seed_sanitize_reconcile_and_watch_store_knob() {
+        let initial = ts_control::AppConnectorRouteInfo {
+            control: vec![net("198.51.100.0/24"), net("100.64.0.0/10")],
+            domains: BTreeMap::from([
+                (
+                    "app.example".to_owned(),
+                    vec![
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), // dropped on load
+                    ],
+                ),
+                (
+                    "sub.wc.example".to_owned(),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))],
+                ),
+                (
+                    "stale.old.example".to_owned(),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))],
+                ),
+            ]),
+            wildcards: vec!["*.wc.example".to_owned()],
+        };
+        let ac = AppConnector::from_initial_routes(Some(initial));
+        let rx = ac.watch();
+
+        // Seeded state filters out disallowed control/learned routes right away.
+        assert_eq!(ac.route_info().control, vec![net("198.51.100.0/24")]);
+        assert_eq!(
+            ac.route_info().domains.get("app.example"),
+            Some(&vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))])
+        );
+        assert!(!rx.borrow().should_store);
+
+        // First netmap reconciles: keeps `app.example` & `sub.wc.example`, drops `stale.old.example`,
+        // and turns on `should_store` from `store-appc-routes`.
+        let mut node =
+            self_node_with_cap(&cap(&["app.example", "*.wc.example"], &["198.51.100.0/24"]));
+        node.cap_map.insert("store-appc-routes".into(), vec![]);
+        ac.reconfig_from_self_node(&node);
+
+        let snap = rx.borrow().clone();
+        assert!(snap.should_store);
+        assert_eq!(snap.route_info.control, vec![net("198.51.100.0/24")]);
+        assert_eq!(snap.route_info.wildcards, vec!["wc.example".to_owned()]);
+        assert_eq!(
+            snap.route_info.domains,
+            BTreeMap::from([
+                (
+                    "app.example".to_owned(),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
+                ),
+                (
+                    "sub.wc.example".to_owned(),
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))],
+                ),
+            ])
+        );
+        assert_eq!(
+            ac.routes(&[]),
+            vec![
+                net("198.51.100.0/24"),
+                net("192.0.2.10/32"),
+                net("192.0.2.20/32"),
+            ]
+        );
     }
 }
