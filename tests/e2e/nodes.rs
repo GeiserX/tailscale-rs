@@ -309,6 +309,68 @@ async fn a_rotated_node_key_reaches_the_peer() {
     round_trip(&mut client, &mut server, b"with the second key").await;
 }
 
+/// A node that runs logs in again, with a new key or the one it has, and an admin has to approve it.
+/// Its state says so until the approval. Then it runs again by itself: the program does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_waits_for_approval_goes_on_after_it() {
+    let net = Net::start().await;
+    let (a, b) = tokio::join!(net.join("a"), net.join("b"));
+    for (new_node_key, port) in [(true, 80), (false, 81)] {
+        let first = net.control.node("a");
+        net.control.hold_approvals(true);
+        let mut state = a.watch_state();
+        let _login = a.login(LoginFlags { new_node_key }).await.unwrap();
+        let waits = state.wait_for(|s| matches!(s, DeviceState::NeedsMachineAuth));
+        within("the wait for approval", waits).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(*state.borrow(), DeviceState::NeedsMachineAuth);
+
+        net.control.hold_approvals(false);
+        let runs = state.wait_for(|s| matches!(s, DeviceState::Running));
+        within("the approval", runs).await.unwrap();
+        let node = net.control.node("a");
+        assert_eq!(node.id, first.id);
+        assert_eq!(node.key != first.key, new_node_key);
+        let (mut client, mut server) = connect(&a, &b, port).await;
+        round_trip(&mut client, &mut server, b"approved").await;
+    }
+}
+
+/// Control refuses a login of a node that runs, or the connection breaks before the answer. The node
+/// never says that it waits for approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_fails_does_not_wait_for_approval() {
+    let net = Net::start().await;
+    let (a, b) = tokio::join!(net.join("a"), net.join("b"));
+    let mut state = a.watch_state();
+    let mut waits = a.watch_state();
+    let waits = tokio::spawn(async move {
+        let waited = waits.wait_for(|s| matches!(s, DeviceState::NeedsMachineAuth));
+        waited.await.is_ok()
+    });
+
+    net.control.refuse_logins("no");
+    let mut login = a.login(LoginFlags::INTERACTIVE).await.unwrap();
+    let end = login.wait_for(|e| matches!(e, Some(LoginEvent::Rejected(_))));
+    within("the refusal", end).await.unwrap();
+    let runs = state.wait_for(|s| matches!(s, DeviceState::Running));
+    within("the old key", runs).await.unwrap();
+    let (mut client, mut server) = connect(&a, &b, 80).await;
+    round_trip(&mut client, &mut server, b"refused").await;
+
+    net.control.refuse_logins("");
+    net.control.lose_logins(1);
+    let mut login = a.login(LoginFlags::INTERACTIVE).await.unwrap();
+    let end = login.wait_for(|e| matches!(e, Some(LoginEvent::Succeeded)));
+    within("the login after a lost one", end).await.unwrap();
+    assert!(!net.control.loses_logins());
+    let runs = state.wait_for(|s| matches!(s, DeviceState::Running));
+    within("the new key", runs).await.unwrap();
+    round_trip(&mut client, &mut server, b"cut off").await;
+    assert!(!waits.is_finished());
+    waits.abort();
+}
+
 /// A node whose key expired stays offline by default, though it has an auth key. The program logs in
 /// again.
 #[tokio::test(flavor = "multi_thread")]
