@@ -85,6 +85,26 @@ Record breaking or significant changes here. All dates are UTC.
 * **direct:** find a peer that started again when no relay works ([781837e](https://github.com/GeiserX/tailscale-rs/commit/781837ebc194cbea97ed1fe2ebbc99868edee045))
 * **packetfilter:** set the filter for block_incoming at the start ([c9ef309](https://github.com/GeiserX/tailscale-rs/commit/c9ef3094a6fcb605a5aba1f033370cfae5c6847f))
 
+<!-- changelog.d -->
+### Change details
+
+* **packetfilter:** With `block_incoming`, the packet filter is in place from the start.
+* **direct:** A peer whose program starts again is found again where no relay works. Before, a node that had a direct
+  path to it went on with the peer's old key, and could not reach it any more.
+* **control:** A node that control removed from the tailnet now says so: its state is `NodeRemoved`, or `Expired`
+  with a newer Headscale. It waits for a login, as a Go node does. Before, a node registered again each
+  time it connected to control again.
+  * With a valid auth key, a removed node came back by itself. This is now only so for an ephemeral node: it logs
+    in again one time for each removal. While Tailnet Lock is on, the auth key must be signed for the lock. To keep
+    such a node out, also revoke its auth key.
+  * Without one, it stayed in its old state and asked control for a new login URL again and again.
+* **control:** When an admin takes back the approval of a node that runs, its state is now `NeedsMachineAuth`.
+  Before, it stayed `Running`.
+* **exit node:** In TUN mode, a removed node gives the host its own routes and DNS servers back, as a node with
+  an expired key does. Its traffic then does not go through the selected exit node. `Status::health` has the new
+  warning `exit-node-bypassed` in both cases, and after a logout.
+<!-- /changelog.d -->
+
 ## [0.77.1](https://github.com/GeiserX/tailscale-rs/compare/v0.77.0...v0.77.1) (2027-01-02)
 
 
