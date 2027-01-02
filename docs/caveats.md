@@ -218,7 +218,7 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 ### Answering DNS for nodes that use this one as an exit node
 
 An exit node with `forward_exit_egress` and `peerapi_port` also answers the DNS questions of the nodes that
-use it, also with `accept_dns` off: that is about its own names.
+use it, also with `accept_dns` off: that is about its own names. With `block_incoming` it answers none.
 
 `exit_node_dns` sets the DNS server for these questions. The node then sends every name that it does not
 know itself to that server, as a Go exit node does with the DNS server of its host. This includes the names
